@@ -105,8 +105,7 @@ fn writable(a: &Bound<'_, PyAny>, np: &Bound<'_, PyAny>) -> PyResult<()> {
 }
 
 /// Move the selected axis last; basic indexing then exposes one native lane.
-/// `ndindex` avoids a separate Rust shape/stride interpreter. Flattened key
-/// callbacks use `NumPy`'s C-order ravel so negative-stride records stay live.
+/// `ndindex` avoids a separate Rust shape/stride interpreter.
 fn lanes<'py>(
     a: &Bound<'py, PyAny>,
     np: &Bound<'py, PyAny>,
@@ -130,12 +129,17 @@ fn keyed_lanes<'py>(
     axis: Option<usize>,
 ) -> PyResult<Box<dyn Iterator<Item = PyResult<Bound<'py, PyAny>>> + 'py>> {
     if axis.is_none() {
-        // `flat` uses NumPy's legacy iterator and rejects arrays above 32
-        // dimensions. `ravel` keeps traversal in NumPy while supporting the
-        // full ndarray dimensionality.
-        return Ok(Box::new(std::iter::once(Ok(
-            a.call_method1("ravel", ("C",))?
-        ))));
+        let ndim = a.cast::<PyUntypedArray>()?.ndim();
+        if ndim <= 32 {
+            return Ok(Box::new(std::iter::once(a.getattr("flat"))));
+        }
+        let shape = a.cast::<PyUntypedArray>()?.shape().to_vec();
+        let indices = np
+            .getattr("ndindex")?
+            .call1((PyTuple::new(a.py(), &shape[..])?,))?
+            .try_iter()?;
+        let source = a.clone();
+        return Ok(Box::new(indices.map(move |index| source.get_item(index?))));
     }
     lanes(a, np, axis)
 }

@@ -62,6 +62,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" dist/* --verify-tag --latest=false --title "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes/release-notes.md"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            release="$(gh release view "$RELEASE_TAG" --json isDraft,assets)"
+          else
+            gh release create "$RELEASE_TAG" --draft --verify-tag --latest=false \
+              --title "$RELEASE_TAG" \
+              --notes-file "$RUNNER_TEMP/release-notes/release-notes.md"
+            release="$(gh release view "$RELEASE_TAG" --json isDraft,assets)"
+          fi
+
+          while IFS= read -r -d '' artifact; do
+            name="${artifact##*/}"
+            if ! jq -e --arg name "$name" '.assets | any(.name == $name)' <<< "$release" >/dev/null; then
+              gh release upload "$RELEASE_TAG" "$artifact"
+            fi
+          done < <(find dist -maxdepth 1 -type f -print0)
+
+          if jq -e '.isDraft' <<< "$release" >/dev/null; then
+            gh release edit "$RELEASE_TAG" --draft=false --latest=false
           fi

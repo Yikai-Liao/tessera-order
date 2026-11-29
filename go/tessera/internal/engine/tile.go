@@ -18,9 +18,14 @@ func reserve[T any](storage []T, length int) []T {
 // avoiding another callback through Go's encoded-key binding.
 func countingPass[T any](source, destination []T, digit Digit, cursor, ids []uint16, e *extractor[T]) uint16 {
 	clear(cursor)
-	for i := range source {
-		bucket := keyDigit(e.get(&source[i]), digit)
-		ids[i] = uint16(bucket)
+	if e.bulk != nil {
+		e.bulk.classify(source, digit, ids)
+	} else {
+		for i := range source {
+			ids[i] = uint16(keyDigit(e.get(&source[i]), digit))
+		}
+	}
+	for _, bucket := range ids[:len(source)] {
 		cursor[bucket]++
 	}
 	largest := prefixSum(cursor)

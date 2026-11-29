@@ -26,6 +26,7 @@ func checkIntegerBulk[K integer](t *testing.T) {
 	codec := BindKey[K]()
 	width := uint(recordBytes[K]() * 8)
 	checkIntegerVariationBatches(t, codec)
+	checkIntegerTileClassification(t, codec)
 	for _, shift := range []uint{0, width - 8} {
 		original := make([]K, 1025)
 		window := uint64(255) << shift
@@ -85,6 +86,34 @@ func checkIntegerVariationBatches[K integer](t *testing.T, codec Codec[K]) {
 			gotFallback := scanVarying(records, mask, &fallback)
 			if gotNative != want || gotFallback != want {
 				t.Fatalf("length%d mask%v native%v fallback%v want%v", length, mask, gotNative, gotFallback, want)
+			}
+		}
+	}
+}
+
+func checkIntegerTileClassification[K integer](t *testing.T, codec Codec[K]) {
+	source := make([]K, 521)
+	for i := range source {
+		source[i] = K(uint64(i+1) * 0x9e3779b97f4a7c15)
+	}
+	width := uint(recordBytes[K]() * 8)
+	digits := []Digit{{Shift: 0, Width: 6}, {Shift: width - 6, Width: 6}}
+	if width >= 14 {
+		digits = append(digits, Digit{Shift: width - 14, Width: 14})
+	}
+	native := extractor[K]{get: func(value *K) Uint128 { return codec.Encode(*value) }, direct: true, mask: codec.VaryingMask, bulk: codec.bulk}
+	fallback := native
+	fallback.bulk = nil
+	for _, digit := range digits {
+		expected := slices.Clone(source)
+		slices.SortStableFunc(expected, func(a, b K) int { return cmp.Compare(digit.Bucket(codec.Encode(a)), digit.Bucket(codec.Encode(b))) })
+		for _, e := range []*extractor[K]{&native, &fallback} {
+			destination := make([]K, len(source))
+			cursor := make([]uint16, 1<<digit.Width)
+			ids := make([]uint16, len(source))
+			countingPass(source, destination, digit, cursor, ids, e)
+			if !slices.Equal(destination, expected) {
+				t.Fatalf("digit%v native%v changed stable distribution", digit, e.bulk != nil)
 			}
 		}
 	}

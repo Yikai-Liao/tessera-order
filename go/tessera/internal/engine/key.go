@@ -140,7 +140,7 @@ func integerEncoding[K integer](value K) Uint128 {
 
 func integerCodec[K integer]() Codec[K] {
 	codec := newCodec(uint(recordBytes[K]()*8), integerEncoding[K])
-	codec.bulk = &directOps[K]{varying: integerVarying[K], count: integerWindow[K]}
+	codec.bulk = &directOps[K]{varying: integerVarying[K], count: integerWindow[K], classify: integerClassify[K]}
 	return codec
 }
 

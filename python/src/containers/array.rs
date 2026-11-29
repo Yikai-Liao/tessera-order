@@ -85,7 +85,7 @@ fn execute_key<'py>(
             Ok(())
         }
     };
-    let scalars = keys::ScalarTypes::new(py)?;
+    let mut scalars = keys::ScalarTypes::new(py)?;
     let mut numeric = NumericKeys::Empty;
     for i in 0..len {
         if length.call1((a,))?.extract::<usize>()? != len {

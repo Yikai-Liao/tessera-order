@@ -21,30 +21,44 @@ pub(super) fn loaded_numpy(py: Python<'_>) -> PyResult<Option<Bound<'_, PyAny>>>
 
 /// Resolve optional `NumPy` scalar families once for one public call.
 pub(super) struct ScalarTypes<'py> {
+    py: Python<'py>,
+    checked_numpy: bool,
     numpy: Option<[Bound<'py, PyAny>; 3]>,
 }
 
 impl<'py> ScalarTypes<'py> {
     pub(super) fn new(py: Python<'py>) -> PyResult<Self> {
-        let numpy = loaded_numpy(py)?
-            .map(|np| {
-                Ok::<_, PyErr>([
-                    np.getattr("integer")?,
-                    np.getattr("bool_")?,
-                    np.getattr("floating")?,
-                ])
-            })
-            .transpose()?;
-        Ok(Self { numpy })
+        Ok(Self {
+            py,
+            checked_numpy: false,
+            numpy: None,
+        })
     }
 
     /// Admit only real scalar families, never arbitrary conversion protocols.
-    pub(super) fn push(&self, keys: &mut NumericKeys, obj: &Bound<'_, PyAny>) -> PyResult<()> {
+    pub(super) fn push(&mut self, keys: &mut NumericKeys, obj: &Bound<'_, PyAny>) -> PyResult<()> {
         let result = if obj.is_instance_of::<PyInt>() {
             push_int(keys, obj)?
         } else if obj.is_instance_of::<PyFloat>() {
             keys.push_f64(obj.extract()?)
-        } else if let Some([integer, boolean, floating]) = &self.numpy {
+        } else {
+            if !self.checked_numpy {
+                self.numpy = loaded_numpy(self.py)?
+                    .map(|np| {
+                        Ok::<_, PyErr>([
+                            np.getattr("integer")?,
+                            np.getattr("bool_")?,
+                            np.getattr("floating")?,
+                        ])
+                    })
+                    .transpose()?;
+                self.checked_numpy = true;
+            }
+            let Some([integer, boolean, floating]) = &self.numpy else {
+                return Err(PyTypeError::new_err(
+                    "keys must be real integer or float scalars",
+                ));
+            };
             if obj.is_instance(integer)? {
                 push_int(keys, obj)?
             } else if obj.is_instance(boolean)? {
@@ -66,10 +80,6 @@ impl<'py> ScalarTypes<'py> {
                     "keys must be real integer or float scalars",
                 ));
             }
-        } else {
-            return Err(PyTypeError::new_err(
-                "keys must be real integer or float scalars",
-            ));
         };
         result.map_err(|err| match err {
             NumericError::Overflow => {

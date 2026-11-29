@@ -27,7 +27,7 @@ pub(super) fn execute(
             Ok(())
         }
     };
-    let scalars = keys::ScalarTypes::new(py)?;
+    let mut scalars = keys::ScalarTypes::new(py)?;
     let mut numeric = NumericKeys::Empty;
     for item in &items {
         if let Some(key) = key {

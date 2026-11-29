@@ -385,6 +385,8 @@ def test_empty_argpartition_ranks_preserve_input_order():
                 values.shape,
             )
         np.testing.assert_array_equal(result, expected)
+        keyed = ts.argpartition(values, [], axis=axis, key=lambda value: -value)
+        np.testing.assert_array_equal(keyed, expected)
 
 
 def test_interleaved_nonoverlapping_inplace_layout():

@@ -216,7 +216,7 @@ pub(super) fn execute(
             }
             Ok(())
         };
-        let scalars = keys::ScalarTypes::new(py)?;
+        let mut scalars = keys::ScalarTypes::new(py)?;
         let mut numeric = Vec::new();
         for lane in lanes(&values, np, axis)? {
             let lane = lane?;

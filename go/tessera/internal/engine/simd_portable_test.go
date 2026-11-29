@@ -18,8 +18,8 @@ func TestNativeScanEligibility(t *testing.T) {
 	if _, used := nativeFirstInversion(values, false); used {
 		t.Fatal("native scan accepted a user-key slice")
 	}
-	if _, used := nativeFirstInversion(make([]float64, cutoff), true); used {
-		t.Fatal("native scan accepted a floating-point slice")
+	if _, used := nativeFirstInversion(make([]float64, cutoff), true); !used {
+		t.Fatal("native scan declined a floating-point slice")
 	}
 	if _, used := nativeFirstInversion(make([]int, cutoff), true); used {
 		t.Fatal("native scan accepted a machine-word slice")

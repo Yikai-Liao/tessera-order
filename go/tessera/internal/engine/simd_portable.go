@@ -13,25 +13,8 @@ const simdMin = 64
 const scanVectors = 4
 const maxVectorBytes = 64
 
-func scanFirstInversion[T any](records []T, e *extractor[T]) int {
-	if index, ok := nativeFirstInversion(records, e.direct); ok {
-		return index
-	}
-	return firstInversion(records, e)
-}
-
-func scanConfirmAscending[T any](records []T, e *extractor[T], previous Uint128) bool {
-	if len(records) >= simdMin && e.direct && less(e.get(&records[0]), previous) {
-		return false
-	}
-	if index, ok := nativeFirstInversion(records, e.direct); ok {
-		return index < 0
-	}
-	return confirmAscending(records, e, previous)
-}
-
-func nativeFirstInversion[T any](records []T, direct bool) (int, bool) {
-	if len(records) < simdMin || !direct {
+func nativeIntegerFirstInversion[T any](records []T) (int, bool) {
+	if len(records) < simdMin {
 		return -1, false
 	}
 	switch values := any(records).(type) {

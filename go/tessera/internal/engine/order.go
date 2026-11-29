@@ -2,6 +2,59 @@
 
 package engine
 
+import "math"
+
+func scanFirstInversion[T any](records []T, e *extractor[T]) int {
+	if index, ok := nativeFirstInversion(records, e.direct); ok {
+		return index
+	}
+	return firstInversion(records, e)
+}
+
+func scanConfirmAscending[T any](records []T, e *extractor[T], previous Uint128) bool {
+	if len(records) != 0 && e.direct && less(e.get(&records[0]), previous) {
+		return false
+	}
+	if index, ok := nativeFirstInversion(records, e.direct); ok {
+		return index < 0
+	}
+	return confirmAscending(records, e, previous)
+}
+
+func nativeFirstInversion[T any](records []T, direct bool) (int, bool) {
+	if !direct {
+		return -1, false
+	}
+	switch values := any(records).(type) {
+	case []float32:
+		return floatFirstInversion(values), true
+	case []float64:
+		return floatFirstInversion(values), true
+	default:
+		return nativeIntegerFirstInversion(records)
+	}
+}
+
+// Direct floats keep total-order bits in the scan rather than invoking the
+// extractor and codec for every record. This includes NaN payloads and -0.
+func floatFirstInversion[F float32 | float64](records []F) int {
+	// Zero is the least encoded key, so the first record cannot invert.
+	var previous uint64
+	for i, value := range records {
+		var current uint64
+		if recordBytes[F]() == 4 {
+			current = floatBits(math.Float32bits(float32(value))).Lo
+		} else {
+			current = floatBits(math.Float64bits(float64(value))).Lo
+		}
+		if current < previous {
+			return i - 1
+		}
+		previous = current
+	}
+	return -1
+}
+
 // firstInversion retains the previous key so a callback runs once per scanned
 // record. No records move during this scan.
 func firstInversion[T any](records []T, e *extractor[T]) int {

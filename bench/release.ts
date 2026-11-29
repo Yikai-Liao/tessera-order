@@ -3,7 +3,15 @@
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { command, diagnostic } from "../tools/process.ts";
-import { catalog, parseColumnId, referenceColumn } from "./catalog.ts";
+import {
+  catalog,
+  columnId,
+  criterionId,
+  type Execution,
+  type Operation,
+  parseColumnId,
+  referenceColumn,
+} from "./catalog.ts";
 import { buildGoWorker } from "./go.ts";
 import { loadPlan, type Plan, parsePlan, planFeatures, planOperations } from "./plan.ts";
 import { writeReport } from "./report/index.ts";
@@ -60,6 +68,49 @@ export function includeGoOpponents(plan: Plan): Plan {
   });
 }
 
+const goSmokeInputs = {
+  types: catalog.types.map((entry) => entry.id),
+  distributions: ["random", "d16"],
+  lengths: [32],
+};
+
+function goSmokeExecutions(operation: Operation): Execution[] {
+  return catalog.operations.find((entry) => entry.id === operation.kind)?.parallel_label
+    ? ["serial", "t1", "t4"]
+    : ["serial"];
+}
+
+/** Require the Go library's complete smoke matrix independently of worker capability replies. */
+export function validateGoInventory(operation: Operation, listed: string, timedIds: string) {
+  const routes = new Set(
+    listed
+      .split("\n")
+      .filter(Boolean)
+      .flatMap((line) => {
+        const [column, , types] = line.split("\t");
+        return (types ?? "").split(",").map((ty) => `${column}\t${ty}`);
+      }),
+  );
+  const timed = new Set(timedIds.split("\n").filter(Boolean));
+  if (!timed.size || [...timed].some((id) => !id.startsWith("go/")))
+    throw new Error("Shared Criterion coordinator returned invalid Go case identities");
+  for (const execution of goSmokeExecutions(operation)) {
+    const column = columnId({ implementation: "go-tessera", execution });
+    for (const ty of goSmokeInputs.types) {
+      if (!routes.has(`${column}\t${ty}`))
+        throw new Error(
+          `Comparison inventory omits supported Go route ${column}/${operation.kind}/${ty}`,
+        );
+      for (const distribution of goSmokeInputs.distributions)
+        for (const len of goSmokeInputs.lengths) {
+          const id = criterionId({ ty, distribution, len, operation }, execution, "go");
+          if (!timed.has(id))
+            throw new Error(`Shared Criterion inventory omits supported Go case ${id}`);
+        }
+    }
+  }
+}
+
 async function validateGoCases(
   root: string,
   out: string,
@@ -86,13 +137,8 @@ async function validateGoCases(
         operation: operation.kind,
         index: "index" in operation ? operation.index : undefined,
         bucketCount: "bucket_count" in operation ? operation.bucket_count : undefined,
-        types: catalog.types.map((entry) => entry.id),
-        distributions: ["random", "d16"],
-        lengths: [32],
-        executions:
-          operation.kind === "sort" || operation.kind === "argsort"
-            ? ["serial", "t1", "t2"]
-            : ["serial"],
+        ...goSmokeInputs,
+        executions: goSmokeExecutions(operation),
       }),
     );
     const planPath = join(out, `${operation.kind}.json`);
@@ -100,8 +146,6 @@ async function validateGoCases(
     const listed = await command(executable, ["list", "--plan", planPath, "--go-worker", worker], {
       capture: true,
     });
-    if (!listed.split("\n").some((line) => line.startsWith("go-tessera/serial\t")))
-      throw new Error(`Comparison inventory omits Go ${operation.kind} routes`);
     await command(executable, [
       "validate",
       "--plan",
@@ -117,14 +161,7 @@ async function validateGoCases(
       capture: true,
       env: { ...env, TESSERA_BENCH_LIST: "1" },
     });
-    if (
-      !timedIds.trim() ||
-      timedIds
-        .split("\n")
-        .filter(Boolean)
-        .some((id) => !id.startsWith("go/"))
-    )
-      throw new Error("Shared Criterion coordinator returned invalid Go case identities");
+    validateGoInventory(operation, listed, timedIds);
     await command(coordinator.executable, ["--test"], { env });
   }
 }

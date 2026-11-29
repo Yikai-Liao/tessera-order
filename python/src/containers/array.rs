@@ -47,6 +47,13 @@ pub(super) fn execute(
     let ty = array_type(py)?;
     let len: usize = ty.getattr("__len__")?.call1((a,))?.extract()?;
     let ranks = validate_1d(request, len)?;
+    if len == 0 {
+        return Ok(match request.output {
+            Output::Copy => ty.getattr("__copy__")?.call1((a,))?.unbind(),
+            Output::Inplace => py.None(),
+            Output::Indices => PyList::empty(py).into_any().unbind(),
+        });
+    }
     if let Some(key) = key {
         return execute_key(a, ty, request, key, ranks.as_deref());
     }

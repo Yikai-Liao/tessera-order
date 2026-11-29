@@ -191,11 +191,6 @@ pub(super) fn execute(
     }
     if let Some(key) = key {
         let (saved, raw) = snapshot(&source, np)?;
-        let values = if raw {
-            saved.call_method1("view", (&dtype,))?
-        } else {
-            saved.clone()
-        };
         let unchanged = || -> PyResult<()> {
             let live = base(a, np)?;
             let array = live.cast::<PyUntypedArray>()?;
@@ -218,7 +213,7 @@ pub(super) fn execute(
         };
         let mut scalars = keys::ScalarTypes::new(py)?;
         let mut numeric = Vec::new();
-        for lane in lanes(&values, np, axis)? {
+        for lane in lanes(&source, np, axis)? {
             let lane = lane?;
             let mut keys = NumericKeys::Empty;
             for value in lane.try_iter()? {

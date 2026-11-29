@@ -76,7 +76,10 @@ def check_key_operations(a, key, axis, descending=False, threads=1):
             assert result is None
             result = data
         else:
-            np.testing.assert_array_equal(data, before)
+            if not data.dtype.hasobject:
+                assert data.tobytes() == before.tobytes()
+            else:
+                np.testing.assert_array_equal(data, before)
         assert result.shape == source.shape
         assert result.dtype == (
             np.dtype(np.intp) if name.startswith("arg") else a.dtype
@@ -370,6 +373,19 @@ def test_keyed_inplace_moves_complete_records_from_negative_stride():
     expected = source[np.argsort(source["score"], kind="stable")].copy()
     assert ts.sort_inplace(source, key=lambda record: record["score"]) is None
     assert source.tobytes() == expected.tobytes()
+
+
+def test_key_callback_structured_record_edits_remain_in_input():
+    source = np.array([(2, 20), (1, 10)], dtype=[("score", "i4"), ("tag", "i4")])
+
+    def key(record):
+        record["tag"] = 99
+        return record["score"]
+
+    with pytest.raises(ValueError, match="array modified during sort"):
+        ts.sort_inplace(source, key=key)
+    np.testing.assert_array_equal(source["tag"], [99, 99])
+    np.testing.assert_array_equal(source["score"], [2, 1])
 
 
 def test_empty_argpartition_ranks_preserve_input_order():

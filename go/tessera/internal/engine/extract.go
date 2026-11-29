@@ -6,6 +6,7 @@ package engine
 // records; key widths are facts in masks, not another type hierarchy.
 type extractor[T any] struct {
 	get    func(*T) Uint128
+	first  func([]T) int
 	direct bool
 	mask   Uint128
 	bulk   *directOps[T]

@@ -5,6 +5,9 @@ package engine
 import "math"
 
 func scanFirstInversion[T any](records []T, e *extractor[T]) int {
+	if e.first != nil {
+		return e.first(records)
+	}
 	if index, ok := nativeFirstInversion(records, e.direct); ok {
 		return index
 	}
@@ -12,8 +15,11 @@ func scanFirstInversion[T any](records []T, e *extractor[T]) int {
 }
 
 func scanConfirmAscending[T any](records []T, e *extractor[T], previous Uint128) bool {
-	if len(records) != 0 && e.direct && less(e.get(&records[0]), previous) {
+	if len(records) != 0 && (e.direct || e.first != nil) && less(e.get(&records[0]), previous) {
 		return false
+	}
+	if e.first != nil {
+		return e.first(records) < 0
 	}
 	if index, ok := nativeFirstInversion(records, e.direct); ok {
 		return index < 0

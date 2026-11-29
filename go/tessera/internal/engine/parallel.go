@@ -20,7 +20,7 @@ func DirectParallel[K any](records []K, op Serial) []int {
 		return Direct(records, op, allRanks)
 	}
 	codec := BindKey[K]()
-	return runParallel(records, extractor[K]{get: func(record *K) Uint128 { return codec.Encode(*record) }, direct: true, mask: codec.VaryingMask}, op, workers)
+	return runParallel(records, extractor[K]{get: func(record *K) Uint128 { return codec.Encode(*record) }, direct: true, mask: codec.VaryingMask, bulk: codec.bulk}, op, workers)
 }
 
 func KeyedParallel[T, K any](records []T, key func(*T) K, op Serial) []int {

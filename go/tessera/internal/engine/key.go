@@ -14,10 +14,11 @@ type Codec[K any] struct {
 	Width       uint
 	VaryingMask Uint128
 	Encode      func(K) Uint128
+	bulk        *directOps[K]
 }
 
 func newCodec[K any](width uint, encode func(K) Uint128) Codec[K] {
-	return Codec[K]{width, lowMask(width), encode}
+	return Codec[K]{Width: width, VaryingMask: lowMask(width), Encode: encode}
 }
 
 var (
@@ -125,18 +126,22 @@ type integer interface {
 	uint8 | uint16 | uint32 | uint64 | uint | uintptr | int8 | int16 | int32 | int64 | int
 }
 
-func integerCodec[K integer]() Codec[K] {
-	width := uint(recordBytes[K]() * 8)
-	mask := lowMask(width).Lo
+// One static integer encoding is shared by value callbacks and bulk counting.
+// Signed encodings differ only in their sign bit; ordinary generic integer
+// arithmetic lets the compiler specialize this leaf without another key axis.
+func integerEncoding[K integer](value K) Uint128 {
 	var zero K
 	if ^zero >= zero {
-		return newCodec(width,
-			func(value K) Uint128 { return Uint128{Lo: uint64(value)} })
+		return Uint128{Lo: uint64(value)}
 	}
-	sign := uint64(1) << (width - 1)
-	return newCodec(width, func(value K) Uint128 {
-		return Uint128{Lo: (uint64(value) & mask) ^ sign}
-	})
+	sign := uint64(1) << (recordBytes[K]()*8 - 1)
+	return Uint128{Lo: uint64(value)&(sign|(sign-1)) ^ sign}
+}
+
+func integerCodec[K integer]() Codec[K] {
+	codec := newCodec(uint(recordBytes[K]()*8), integerEncoding[K])
+	codec.bulk = &directOps[K]{varying: integerVarying[K], count: integerWindow[K]}
+	return codec
 }
 
 func (Uint128) radixCodec() Codec[Uint128] {

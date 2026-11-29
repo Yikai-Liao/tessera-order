@@ -102,23 +102,48 @@ func tryCountWindow[T any](records []T, digit Digit, e *extractor[T]) bool {
 	if !e.direct || digit.Width < 1 || digit.Width > 8 {
 		return false
 	}
-	var counts [256]int
-	representatives := make([]T, 1<<digit.Width)
-	for i := range records {
-		bucket := keyDigit(e.get(&records[i]), digit)
-		if counts[bucket] == 0 {
-			representatives[bucket] = records[i]
+	var counts keyCounts[T]
+	if e.bulk != nil {
+		counts = e.bulk.count(records, digit)
+	} else {
+		counts = newKeyCounts[T](digit.Width)
+		for i := range records {
+			counts.add(byte(keyDigit(e.get(&records[i]), digit)), &records[i])
 		}
-		counts[bucket]++
 	}
+	counts.fill(records)
+	return true
+}
+
+// Like Rust key::KeyCounts, this summary owns the complete-window histogram
+// and final runs. Go retains representatives instead of inverse encoders.
+// Storage is allocated only after complete self-key admission.
+type keyCounts[T any] struct {
+	counts [256]int
+	values []T
+}
+
+func newKeyCounts[T any](width uint) keyCounts[T] {
+	return keyCounts[T]{values: make([]T, 1<<width)}
+}
+
+func (counts *keyCounts[T]) add(bucket byte, record *T) {
+	if counts.counts[bucket] == 0 {
+		counts.values[bucket] = *record
+	}
+	counts.counts[bucket]++
+}
+
+func (counts *keyCounts[T]) fill(records []T) {
 	start := 0
-	for bucket, count := range counts[:1<<digit.Width] {
-		for i := range records[start : start+count] {
-			records[start+i] = representatives[bucket]
+	for bucket, count := range counts.counts[:len(counts.values)] {
+		run := records[start : start+count]
+		value := counts.values[bucket]
+		for i := range run {
+			run[i] = value
 		}
 		start += count
 	}
-	return true
 }
 
 // A counting pass bounds the total by the cursor limit.

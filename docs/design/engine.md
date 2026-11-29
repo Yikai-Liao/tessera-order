@@ -182,7 +182,7 @@ Each tile-local MSD level keeps a cursor table of up to 32 KiB on the stack, at 
 
 ## Go engine
 
-The Go implementation in `go/tessera/internal/engine` uses one `Uint128` encoded-key representation and ordinary typed slices. Only the record type is generic; key widths and constant padding are facts in masks, so there are no encoded-width dispatchers, conversion hierarchy or half-key state. Each public entry binds its codec before observing records.
+The Go implementation in `go/tessera/internal/engine` uses one `Uint128` encoded-key representation and ordinary typed slices. Only the record type is generic; key widths and constant padding are facts in masks, so there are no encoded-width dispatchers, conversion hierarchy or half-key state. Each public entry binds its codec before observing records. Direct integer codecs also bind complete variation and histogram operations, matching Rust `order::scan_varying_bits` and `key::KeyCounts`. Their loops read native records without indirect per-key callbacks; the universal representation, shared batch schedule and count/fill meaning remain unchanged. User-key callbacks always retain the general extractor path.
 
 Full sorting, single-rank selection and argsort use the same preparation, node planning, stable block movement and tile finishing. Selection refines only the band containing its rank. Argsort caches the high varying key prefix in spare output-index bits, sorts those words through the ordinary engine and restores complete equal-prefix groups before refining their remaining keys. Both schedulers share the packing plan and tie restoration; there is no separate high-byte partition or parallel group directory.
 

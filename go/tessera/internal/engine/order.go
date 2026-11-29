@@ -78,23 +78,42 @@ func scanVarying[T any](records []T, candidate Uint128, e *extractor[T]) Uint128
 	if candidate == (Uint128{}) {
 		return Uint128{}
 	}
-	union := e.get(&records[0])
-	intersection := union
-	mask := candidate
-	for index, batch := 1, 64; index < len(records); {
-		end := index + min(batch, len(records)-index)
-		for i := index; i < end; i++ {
-			key := e.get(&records[i])
-			union = union.or(key)
-			intersection = intersection.and(key)
+	if e.bulk != nil {
+		return e.bulk.varying(records, candidate)
+	}
+	return scanVariationBatches(records, candidate, func(chunk []T) variationSummary {
+		first := e.get(&chunk[0])
+		summary := variationSummary{first, first}
+		for i := 1; i < len(chunk); i++ {
+			key := e.get(&chunk[i])
+			summary.union = summary.union.or(key)
+			summary.intersection = summary.intersection.and(key)
 		}
-		if union.xor(intersection).and(mask) == mask {
-			break
-		}
-		index = end
+		return summary
+	})
+}
+
+// The batch schedule and candidate mask belong to this complete scan, as in
+// Rust order::scan_varying_bits. Batch readers differ only in key access.
+type variationSummary struct{ union, intersection Uint128 }
+
+func scanVariationBatches[T any](records []T, candidate Uint128, scan func([]T) variationSummary) Uint128 {
+	if len(records) == 0 || candidate == (Uint128{}) {
+		return Uint128{}
+	}
+	end := min(len(records), 65) // first key plus the first 64-record batch
+	summary := scan(records[:end])
+	varying := summary.union.xor(summary.intersection).and(candidate)
+	for batch := 128; end < len(records) && varying != candidate; {
+		stop := end + min(batch, len(records)-end)
+		part := scan(records[end:stop])
+		summary.union = summary.union.or(part.union)
+		summary.intersection = summary.intersection.and(part.intersection)
+		varying = summary.union.xor(summary.intersection).and(candidate)
+		end = stop
 		batch += min(batch, max(0, len(records)-batch))
 	}
-	return union.xor(intersection).and(mask)
+	return varying
 }
 
 // A budget exit leaves a stable permutation. The lifted record is inserted

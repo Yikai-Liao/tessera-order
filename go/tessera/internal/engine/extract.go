@@ -8,6 +8,7 @@ type extractor[T any] struct {
 	get    func(*T) Uint128
 	direct bool
 	mask   Uint128
+	bulk   *directOps[T]
 }
 
 func less(a, b Uint128) bool                { return a.Hi < b.Hi || a.Hi == b.Hi && a.Lo < b.Lo }

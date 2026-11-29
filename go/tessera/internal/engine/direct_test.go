@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package engine
+
+import (
+	"cmp"
+	"slices"
+	"testing"
+)
+
+func TestIntegerBulkOperationsPreserveKeySemantics(t *testing.T) {
+	t.Run("u8", checkIntegerBulk[uint8])
+	t.Run("u16", checkIntegerBulk[uint16])
+	t.Run("u32", checkIntegerBulk[uint32])
+	t.Run("u64", checkIntegerBulk[uint64])
+	t.Run("uint", checkIntegerBulk[uint])
+	t.Run("uintptr", checkIntegerBulk[uintptr])
+	t.Run("i8", checkIntegerBulk[int8])
+	t.Run("i16", checkIntegerBulk[int16])
+	t.Run("i32", checkIntegerBulk[int32])
+	t.Run("i64", checkIntegerBulk[int64])
+	t.Run("int", checkIntegerBulk[int])
+}
+
+func checkIntegerBulk[K integer](t *testing.T) {
+	codec := BindKey[K]()
+	width := uint(recordBytes[K]() * 8)
+	for _, shift := range []uint{0, width - 8} {
+		original := make([]K, 1025)
+		window := uint64(255) << shift
+		outside := uint64(0xfedcba9876543210) & lowMask(width).Lo &^ window
+		for i := range original {
+			original[i] = K(outside | (uint64(i*61)&255)<<shift)
+		}
+		if got := codec.bulk.varying(original, codec.VaryingMask); got != (Uint128{Lo: window}) {
+			t.Fatalf("shift%d variation=%v", shift, got)
+		}
+		expected := slices.Clone(original)
+		slices.Sort(expected)
+		for _, parallel := range []bool{false, true} {
+			records := slices.Clone(original)
+			if parallel {
+				DirectParallel(records, Refine)
+			} else {
+				Direct(records, Refine, allRanks)
+			}
+			if !slices.Equal(records, expected) {
+				t.Fatalf("shift%d parallel%v native ordering", shift, parallel)
+			}
+		}
+		// The same record/key type with a user callback must retain ByKey behavior.
+		records := slices.Clone(original)
+		Keyed(records, func(value *K) K { return ^*value }, Refine, allRanks)
+		slices.SortFunc(expected, func(a, b K) int { return cmp.Compare(b, a) })
+		if !slices.Equal(records, expected) {
+			t.Fatalf("shift%d callback was bypassed", shift)
+		}
+	}
+}

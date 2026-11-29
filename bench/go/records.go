@@ -95,7 +95,7 @@ func prepare(c inputCase, req request, input *recordInput) (prepared, string) {
 	case "u64":
 		return direct(c, req, materialize(c, input, 8, u64), order64, append64)
 	case "u128":
-		return direct(c, req, materialize(c, input, 16, func(raw []byte) word { return word{Lo: u64(raw), Hi: u64(raw[8:])} }),
+		return direct(c, req, materialize(c, input, 16, decodeUint128),
 			func(v word) word { return v }, func(b []byte, v word) []byte { return append64(append64(b, v.Lo), v.Hi) })
 	case "f64":
 		return direct(c, req, materialize(c, input, 8, f64), orderFloat,
@@ -148,6 +148,11 @@ func prepare(c inputCase, req request, input *recordInput) (prepared, string) {
 	default:
 		return prepared{}, "unsupported record type"
 	}
+}
+
+// The canonical wire layout stores the low word first, both little-endian.
+func decodeUint128(raw []byte) word {
+	return word{Lo: binary.LittleEndian.Uint64(raw), Hi: binary.LittleEndian.Uint64(raw[8:])}
 }
 
 func direct[T comparable](c inputCase, req request, values []T, order func(T) word, appendRecord func([]byte, T) []byte) (prepared, string) {

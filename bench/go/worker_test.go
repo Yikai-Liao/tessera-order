@@ -16,8 +16,8 @@ import (
 	"testing"
 )
 
-// Literal record bytes make decoding independent of the Rust generator and
-// check every observable bit, including payload identity and float NaNs.
+// Literal records protect byte preservation, including payload and NaN bits.
+// The u128 oracle also checks word meaning independently of re-encoding.
 func TestCanonicalRecordDecoding(t *testing.T) {
 	wide := make([]byte, 128)
 	for i := range wide {
@@ -43,6 +43,12 @@ func TestCanonicalRecordDecoding(t *testing.T) {
 		{"owned", 32, owned},
 	} {
 		t.Run(tc.ty, func(t *testing.T) {
+			if tc.ty == "u128" {
+				decoded := decodeUint128(tc.data)
+				if decoded.Hi != 0x100f0e0d0c0b0a09 || decoded.Lo != 0x0807060504030201 {
+					t.Fatalf("decoded u128 words = %#v", decoded)
+				}
+			}
 			source := recordInput{reader: bytes.NewReader(tc.data)}
 			slot, route := prepare(inputCase{Type: tc.ty, Len: 1, Operation: operation{Kind: "sort"}},
 				request{Implementation: "go-tessera", Threads: 1, RecordBytes: tc.width}, &source)

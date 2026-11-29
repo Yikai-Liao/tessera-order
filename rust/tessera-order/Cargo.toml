@@ -20,7 +20,7 @@ rayon = ["dep:rayon"]
 trace = []
 
 [dependencies]
-fearless_simd = "1.2"
+fearless_simd = "1.3"
 rayon = { version = "1.12", optional = true }
 
 [package.metadata.docs.rs]

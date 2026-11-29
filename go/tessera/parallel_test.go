@@ -117,7 +117,7 @@ func TestParallelDirectWideKeys(t *testing.T) {
 func TestParallelKeyPanicAndReentry(t *testing.T) {
 	previous := runtime.GOMAXPROCS(4)
 	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
-	rows := testRows(1<<16, "random")
+	rows := testRows((1<<20)/(bits.UintSize/8)+137, "random")
 	// Random full-width keys end the serial variation scan near the start.
 	// These IDs also avoid the order probe's adjacent pairs. Each belongs
 	// to a different packing task.

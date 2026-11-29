@@ -13,36 +13,60 @@ type indexPrefix struct {
 	order              order
 }
 
-func packIndices[T any](records []T, e *extractor[T]) ([]int, indexPrefix) {
+func prepareIndexPrefix[T any](records []T, e *extractor[T]) indexPrefix {
 	if len(records) < 2 {
-		return identityIndices(len(records)), indexPrefix{}
+		return indexPrefix{}
 	}
 	varying, resolved := resolveVarying(records, e.mask, e, probeOrder(records, e))
-	return packPreparedIndices(records, e, varying, resolved)
+	return planIndexPrefix(len(records), varying, resolved)
+}
+
+func packIndices[T any](records []T, e *extractor[T]) ([]int, indexPrefix) {
+	p := prepareIndexPrefix(records, e)
+	return packIndexPrefix(records, e, p), p
 }
 
 // Required facts let cached observations use the same representation without
 // repeating source analysis. Refinement of words and remaining ties stays in
 // the ordinary engine, including its insertion probes.
 func packPreparedIndices[T any](records []T, e *extractor[T], varying Uint128, resolved order) ([]int, indexPrefix) {
+	p := planIndexPrefix(len(records), varying, resolved)
+	return packIndexPrefix(records, e, p), p
+}
+
+func planIndexPrefix(length int, varying Uint128, resolved order) indexPrefix {
 	p := indexPrefix{order: resolved}
 	if varying == (Uint128{}) || resolved != unordered {
-		return identityIndices(len(records)), p
+		return p
 	}
-	p.indexBits = uint(bits.Len(uint(len(records) - 1)))
+	p.indexBits = uint(bits.Len(uint(length - 1)))
 	spare := wordBits - p.indexBits
 	p.indexMask = int(^uint(0) >> spare)
 	prefixBits := min(uint(varying.bitLen())-trailingBits(varying), spare)
 	p.shift = uint(varying.bitLen()) - prefixBits
 	p.varying = varying.rsh(p.shift)
 	p.remaining = varying.and(lowMask(p.shift))
-	mask := uint(1)<<prefixBits - 1
-	words := make([]int, len(records))
-	for i := range records {
-		prefix := uint(e.get(&records[i]).rsh(p.shift).Lo) & mask
-		words[i] = int(prefix<<p.indexBits) | i
+	return p
+}
+
+func packIndexPrefix[T any](records []T, e *extractor[T], p indexPrefix) []int {
+	if p.varying == (Uint128{}) {
+		return identityIndices(len(records))
 	}
-	return words, p
+	words := make([]int, len(records))
+	fillIndexPrefix(words, records, e, p, 0)
+	return words
+}
+
+// Each disjoint output range keeps absolute source positions in its low bits.
+// The highest varying prefix bit determines the same packed mask in every task.
+func fillIndexPrefix[T any](words []int, records []T, e *extractor[T], p indexPrefix, start int) {
+	mask := uint(1)<<uint(p.varying.bitLen()) - 1
+	for i := range words {
+		at := start + i
+		prefix := uint(e.get(&records[at]).rsh(p.shift).Lo) & mask
+		words[i] = int(prefix<<p.indexBits) | at
+	}
 }
 
 func (p indexPrefix) prefix(word int) uint { return uint(word) >> p.indexBits }
@@ -88,7 +112,19 @@ func finishPackedIndices[T any](records []T, source extractor[T], words []int, p
 // Separate scheduling entries keep goroutine escapes out of ordered serial
 // sorts. Packing, tie restoration and all refinement rules have one owner.
 func argsortParallel[T any](records []T, source extractor[T], workers int) []int {
-	words, p := packIndices(records, &source)
+	p := prepareIndexPrefix(records, &source)
+	var words []int
+	if p.varying == (Uint128{}) || useSerial(len(records), recordBytes[int](), workers) {
+		words = packIndexPrefix(records, &source, p)
+	} else {
+		words = make([]int, len(records))
+		chunk := ceilDiv(len(records), workers)
+		runTasks(workers, ceilDiv(len(records), chunk), func(_, task int) {
+			start := task * chunk
+			end := start + min(chunk, len(records)-start)
+			fillIndexPrefix(words[start:end], records, &source, p, start)
+		})
+	}
 	indexed := extractor[int]{get: func(index *int) Uint128 { return source.get(&records[*index]) }, mask: p.remaining}
 	if p.varying == (Uint128{}) {
 		finishOrdered(words, p.order, &indexed)

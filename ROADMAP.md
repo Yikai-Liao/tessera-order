@@ -42,6 +42,7 @@ Do not reopen flat-state removal, fused order/variation, block-only tiles or rej
 ### Rayon
 
 - **Parallel `par_argsort` root preparation:** `par_sort` and `par_sort_by_key` parallelize order confirmation, varying-bit wave scans and strict descending reversal in `prepare_parallel`, while `par_argsort` and `par_argsort_by_key` still run root `probe_order` and `resolve_varying` serially on `&[T]`. Done when read-only parallel root preparation improves multi-core `par_argsort` scaling on ordered, constant or narrow-bit inputs under `T: Sync` and `Fn + Sync`, keeps zero workspace heap on already ordered/constant inputs, and does not regress random or serial controls.
+- **Unify serial and parallel preparation:** `prepare_parallel` currently mirrors serial `prepare_slice`/`resolve_varying` separately so serial `prepare`/`probe_order` monomorphization stays untouched for short serial sorts (`u64/sorted/48`, `u64/equal/48`). Done when a shared preparation preserves the flat-sample confirmation policy, `T: Send` (without `Sync`) in-place parallel support, zero heap allocation on ordered/constant inputs, and hosted paired benchmarks show no regression on short serial controls or multi-core `par_sort` cases.
 - **Wider host/workload coverage:** extend scaling and memory observations to additional hosts, wide records and expensive key extraction as real workloads demand.
 
 ## Python binding

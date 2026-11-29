@@ -34,13 +34,16 @@ pub(super) fn capacity<T>(tile_bytes: usize) -> usize {
 const FINISH_TILE_BYTES: usize = 1024 * 1024;
 
 /// Enlarges capacity only when the whole child fits both the byte budget and
-/// the cursor representation, and — when finishing needs an MSD pass — fits
-/// within `MAX_DIGIT_BUCKETS` records so average bucket occupancy stays <= 1.
-/// Larger nodes keep ordinary descendant tiles.
+/// the cursor representation, and — when finishing chooses an MSD pass — fits
+/// the `2 * MAX_DIGIT_BUCKETS` admission heuristic derived from the maximum
+/// cursor-table size. That cap does not guarantee per-bucket occupancy (sparse
+/// digits may choose a narrower window); it sends oversized MSD children back
+/// to ordinary descendant tiles while keeping flat 1–2 pass LSD children up to
+/// `FINISH_TILE_BYTES`.
 #[cfg(feature = "rayon")]
 pub(super) fn finishing_capacity<T>(len: usize, candidate: u128, ordinary: usize) -> usize {
     let fits = len <= capacity::<T>(FINISH_TILE_BYTES)
-        && (len <= MAX_DIGIT_BUCKETS
+        && (len <= 2 * MAX_DIGIT_BUCKETS
             || candidate == 0
             || !matches!(plan_tile::<T>(len, candidate, false), TilePlan::Msd(_)));
     if fits { ordinary.max(len) } else { ordinary }
@@ -368,7 +371,7 @@ mod tests {
         fn check<T>() {
             let ordinary = capacity::<T>(crate::engine::thresholds::TILE_BYTES);
             let limit = capacity::<T>(FINISH_TILE_BYTES);
-            let msd_limit = limit.min(MAX_DIGIT_BUCKETS);
+            let msd_limit = limit.min(2 * MAX_DIGIT_BUCKETS);
             for len in [
                 0,
                 ordinary,

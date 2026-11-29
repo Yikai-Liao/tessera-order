@@ -408,7 +408,45 @@ fn parallel_preparation_preserves_order_ties_and_send_only() {
             0
         );
 
-        // Inversion right across the midpoint seam.
+        // T1: flat-sampled ascending and descending inputs whose sole key step
+        // lies between sampled pairs must finish inside `prepare_parallel`
+        // (returning `None` before allocating partition scratch).
+        let mut flat_asc = mk(&|i| u64::from(i >= 50));
+        assert!(sample_order_pairs(&flat_asc, &mut ext) == Some(Order::Flat));
+        assert_eq!(
+            prepare_parallel::<true, _, _>(
+                &mut flat_asc,
+                u128::from(u64::MAX),
+                &mut ext,
+                tile_len,
+            ),
+            None
+        );
+        assert!(flat_asc.iter().enumerate().all(|(i, r)| r.1 == i));
+
+        let mut flat_desc = mk(&|i| u64::from(i < 50));
+        assert!(sample_order_pairs(&flat_desc, &mut ext) == Some(Order::Flat));
+        assert_eq!(
+            prepare_parallel::<true, _, _>(
+                &mut flat_desc,
+                u128::from(u64::MAX),
+                &mut ext,
+                tile_len,
+            ),
+            None
+        );
+        assert!(flat_desc.windows(2).all(|w| {
+            w[0].0.get() < w[1].0.get() || (w[0].0.get() == w[1].0.get() && w[0].1 < w[1].1)
+        }));
+
+        // Prefix inversion caught before parallel bisection, plus midpoint seam inversion.
+        let mut prefix_inv = mk(&|i| i as u64);
+        prefix_inv.swap(0, 1);
+        assert!(matches!(
+            confirm_order_parallel(&mut prefix_inv, &mut ext),
+            Order::Unsorted
+        ));
+
         let mut seam_inv = mk(&|i| i as u64);
         seam_inv[mid].0.set(0);
         assert!(matches!(

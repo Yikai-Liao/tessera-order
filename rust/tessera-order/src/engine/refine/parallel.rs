@@ -197,9 +197,9 @@ type Confirm<V> = Option<(bool, bool, bool, V, V)>;
 /// Confirms monotonic order via recursive bisection over disjoint `&mut [T]`
 /// leaves (requiring only `T: Send`), reusing serial `confirm_order`. Only runs
 /// after strided pair sampling passes, on flat-sampled nonconstant slices, or
-/// below `ORDER_SAMPLE_MIN_LEN`; extra reads past a serial early exit are
-/// bounded by one parallel pass plus two boundary key reads per confirmed leaf
-/// (`<= records.len() + 2 * leaves`).
+/// below `ORDER_SAMPLE_MIN_LEN`. A `<= 64`-record serial prefix check catches
+/// early inversions before spawning tasks; otherwise extra reads past a serial
+/// early exit stay within `<= records.len() + 64 + 2 * leaves`.
 fn confirm_order_parallel<T: Send, E: Extract<T> + Clone + Send + Sync>(
     records: &mut [T],
     extractor: &mut E,
@@ -220,18 +220,19 @@ fn confirm_order_parallel<T: Send, E: Extract<T> + Clone + Send + Sync>(
             return (asc || desc).then_some((asc, desc, s1 && s2 && l1 > f2, f1, l2));
         }
         let mut e = ext.clone();
-        let order = confirm_order(s, &mut e);
-        if order == Order::Unsorted {
-            return None;
-        }
+        let (asc, desc, strict) = match confirm_order(s, &mut e) {
+            Order::Ascending => (true, false, s.len() == 1),
+            Order::Descending { strict } => (false, true, strict),
+            _ => return None,
+        };
         let (f, l) = (e.key(&s[0]), e.key(&s[s.len() - 1]));
-        match order {
-            Order::Ascending => Some((true, f == l, s.len() == 1, f, l)),
-            Order::Descending { strict } => Some((f == l, true, strict, f, l)),
-            _ => None,
-        }
+        Some((asc || f == l, desc || f == l, strict, f, l))
     }
     let leaf = (MIN_TASK_BYTES / core::mem::size_of::<T>().max(1)).max(2);
+    if records.len() > leaf && confirm_order(&records[..leaf.min(64)], extractor) == Order::Unsorted
+    {
+        return Order::Unsorted;
+    }
     match run(records, extractor, leaf) {
         Some((true, _, _, _, _)) => Order::Ascending,
         Some((_, true, strict, _, _)) => Order::Descending { strict },
@@ -239,8 +240,10 @@ fn confirm_order_parallel<T: Send, E: Extract<T> + Clone + Send + Sync>(
     }
 }
 
-/// Parallel preparation matching serial `prepare_slice` without perturbing
-/// serial `prepare`/`probe_order` IR (see `evidence.md` #290).
+/// Parallel preparation mirroring serial `prepare_slice` while leaving serial
+/// `prepare`/`probe_order` monomorphization untouched so short serial sorts
+/// (`u64/sorted/48`, `u64/equal/48`) keep their codegen (an earlier generic
+/// wrapper regressed them on hosted CI; see `ROADMAP.md` for merge criteria).
 fn prepare_parallel<const ROOT: bool, T: Send, E: Extract<T> + Clone + Send + Sync>(
     records: &mut [T],
     candidate: u128,

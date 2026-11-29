@@ -2,72 +2,68 @@
 
 package engine
 
-import "math/bits"
+type cachedEntry struct {
+	key   Uint128
+	index int
+}
 
-// Cache one encoded key per record in source order. Key panics propagate
-// before any movement starts.
-func sortCached[T any, V encoded](records []T, e *extractor[T, V]) {
+// SortCached observes encoded keys once in source order, resolves a stable
+// source permutation through the shared engine, then applies its cycles.
+// The indexed key buffer is private until extraction and ordering complete;
+// a key panic happens before any source record moves.
+func SortCached[T, K any](records []T, key func(*T) K) {
+	codec := BindKey[K]()
 	if len(records) < 2 || recordBytes[T]() == 0 {
 		return
 	}
-	keys := make([]V, len(records))
-	first := e.get(&records[0])
-	keys[0] = first
+	entries := make([]cachedEntry, len(records))
+	first := codec.Encode(key(&records[0]))
+	entries[0] = cachedEntry{key: first}
 	previous := first
-	var differences V
-	ordered := true
+	var varying Uint128
+	ascending, descending, strict := true, true, true
 	for i := 1; i < len(records); i++ {
-		current := e.get(&records[i])
-		keys[i] = current
-		differences = or(differences, xor(current, first))
-		if less(current, previous) {
-			ordered = false
-		}
+		current := codec.Encode(key(&records[i]))
+		entries[i] = cachedEntry{key: current, index: i}
+		varying = varying.or(current.xor(first))
+		ascending = ascending && !less(current, previous)
+		descending = descending && !less(previous, current)
+		strict = strict && current != previous
 		previous = current
 	}
-	if ordered {
+	if ascending {
 		return
 	}
-	varying := keyBits(differences)
-	low := trailingBits(varying)
-	width := uint(varying.bitLen()) - low
-	if width <= uint(bits.Len(uint(maxPartitionBuckets))-1) {
-		distribute(records, keys, Digit{low, width})
-		return
-	}
-	indices, order := orderCached(keys, recordBytes[T](), e.mask)
-	keys = nil // The permutation no longer borrows the cached keys.
-	if order != nil {
-		applySpans(order, records)
+	e := extractor[cachedEntry]{get: func(entry *cachedEntry) Uint128 { return entry.key }, mask: varying}
+	if descending {
+		direction := descendingTies
+		if strict {
+			direction = descendingStrict
+		}
+		finishOrdered(entries, direction, &e)
 	} else {
-		applyCycles(records, indices)
+		tileLen := tileCapacity[cachedEntry](tileBytes)
+		if !insertionProbe(entries, &e, tileLen) {
+			var scratch workspace[cachedEntry]
+			sortNode(entries, varying, allRanks, tileLen, &scratch, &e)
+		}
 	}
+	applyCachedCycles(records, entries)
 }
 
-func orderCached[V encoded](keys []V, recordLen int, mask Uint128) ([]int, sourceOrder) {
-	e := extractor[V, V]{encode: func(key *V) Uint128 { return keyBits(*key) }, mask: mask}
-	indexed := extractor[int, V]{encode: func(index *int) Uint128 { return keyBits(keys[*index]) }, mask: mask}
-	return orderIndices(keys, recordLen, &e, &indexed)
-}
-
-const maxPartitionBuckets = min(1<<maxRadixBits, maxDigitBuckets, 1<<16)
-
-// A single distribution replays one cached classification per record, in
-// input order. It performs no probe or recursive finishing.
-func distribute[T any, V encoded](records []T, keys []V, digit Digit) {
-	next := 0
-	e := extractor[T, V]{encode: func(*T) Uint128 {
-		bits := keyBits(keys[next])
-		next++
-		return bits
-	}}
-	if len(records) <= tileCapacity[T](tileBytes) {
-		var scratch tileScratch[T]
-		var counts [maxDigitBuckets]uint16
-		countingPasses(&scratch, records, []Digit{digit}, &counts, &e)
-		return
+// Mark finished positions in the same indexed key buffer, so the cycles take
+// linear time together without another output or visitation allocation.
+func applyCachedCycles[T any](records []T, entries []cachedEntry) {
+	for start := range entries {
+		position := start
+		for {
+			source := entries[position].index
+			entries[position].index = position
+			if source == start {
+				break
+			}
+			records[position], records[source] = records[source], records[position]
+			position = source
+		}
 	}
-	var buffers blockBuffers[T]
-	size := blockSize(len(records), recordBytes[T](), 1<<digit.Width, serialDescriptorBytes())
-	partitionBlocks(records, digit.Width, size, &buffers, blockClassifier[V]{digit: digit}, &e, nil)
 }

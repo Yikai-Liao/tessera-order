@@ -20,7 +20,7 @@ func sampleIndex(length, stratum int) int {
 	return stratum*stride + int(offset)
 }
 
-func compareKey[V encoded](a, b V) int {
+func compareKey(a, b Uint128) int {
 	if less(a, b) {
 		return -1
 	}
@@ -30,17 +30,17 @@ func compareKey[V encoded](a, b V) int {
 	return 1
 }
 
-func sampleKeys[T any, V encoded](records []T, e *extractor[T, V], keys *[keySampleLen]V) []V {
+func sampleKeys[T any](records []T, e *extractor[T], keys *[keySampleLen]Uint128) []Uint128 {
 	sample := keys[:min(len(records), keySampleLen)]
 	for i := range sample {
 		sample[i] = e.get(&records[sampleIndex(len(records), i)])
 	}
-	slices.SortFunc(sample, compareKey[V])
+	slices.SortFunc(sample, compareKey)
 	return sample
 }
 
-func sampleMode[V encoded](sample []V) (V, bool) {
-	var mode V
+func sampleMode(sample []Uint128) (Uint128, bool) {
+	var mode Uint128
 	best := 0
 	for start := 0; start < len(sample); {
 		end := start + 1
@@ -56,7 +56,7 @@ func sampleMode[V encoded](sample []V) (V, bool) {
 	return mode, len(sample) > 0 && best*modeShareDenominator >= len(sample)
 }
 
-func topDigitOccupancy[V encoded](sample []V, digit Digit) int {
+func topDigitOccupancy(sample []Uint128, digit Digit) int {
 	previous := -1
 	occupied := 0
 	for _, key := range sample {
@@ -69,7 +69,7 @@ func topDigitOccupancy[V encoded](sample []V, digit Digit) int {
 	return occupied
 }
 
-func chooseSplitDigit[V encoded](length, tileLen int, varying Uint128, sample []V) Digit {
+func chooseSplitDigit(length, tileLen int, varying Uint128, sample []Uint128) Digit {
 	top := uint(varying.bitLen())
 	children := max(length/(max(tileLen, 64)/2), 2)
 	width := max(1, min(uint(max(bits.Len(uint(children-1)), 3)), splitBits, top))
@@ -88,19 +88,19 @@ func chooseSplitDigit[V encoded](length, tileLen int, varying Uint128, sample []
 }
 
 // A top bit already in two runs needs at most one stable rotation.
-func twoRuns[T any, V encoded](records []T, bit Uint128, e *extractor[T, V]) (int, bool) {
-	mask := fromBits[V](bit)
-	var zero V
-	first := and(e.get(&records[0]), mask) != zero
+func twoRuns[T any](records []T, bit Uint128, e *extractor[T]) (int, bool) {
+	mask := bit
+	var zero Uint128
+	first := e.get(&records[0]).and(mask) != zero
 	boundary := 1
-	for boundary < len(records) && ((and(e.get(&records[boundary]), mask) != zero) == first) {
+	for boundary < len(records) && e.get(&records[boundary]).and(mask) != zero == first {
 		boundary++
 	}
 	if boundary == len(records) {
 		return 0, false
 	}
 	for i := boundary + 1; i < len(records); i++ {
-		if (and(e.get(&records[i]), mask) != zero) == first {
+		if e.get(&records[i]).and(mask) != zero == first {
 			return 0, false
 		}
 	}
@@ -113,31 +113,31 @@ func completeDigit(varying Uint128) (Digit, bool) {
 	return Digit{low, width}, width <= splitBits
 }
 
-type nodePlan[V encoded] struct {
+type nodePlan struct {
 	digit    Digit
-	equal    V
+	equal    Uint128
 	mode     bool
 	boundary int
 	set      bool
 }
 
-func planNode[T any, V encoded](records []T, varying Uint128, tileLen int, e *extractor[T, V]) nodePlan[V] {
+func planNode[T any](records []T, varying Uint128, tileLen int, e *extractor[T]) nodePlan {
 	if digit, ok := completeDigit(varying); ok {
-		return nodePlan[V]{digit: digit}
+		return nodePlan{digit: digit}
 	}
-	var keys [keySampleLen]V
-	var sample []V
+	var keys [keySampleLen]Uint128
+	var sample []Uint128
 	if len(records)/4 >= tileLen {
 		sample = sampleKeys(records, e, &keys)
 		if equal, ok := sampleMode(sample); ok {
-			return nodePlan[V]{equal: equal, mode: true}
+			return nodePlan{equal: equal, mode: true}
 		}
 	}
 	if boundary, set := twoRuns(records, topBit(varying), e); boundary != 0 {
-		return nodePlan[V]{boundary: boundary, set: set}
+		return nodePlan{boundary: boundary, set: set}
 	}
 	if sample == nil {
 		sample = sampleKeys(records, e, &keys)
 	}
-	return nodePlan[V]{digit: chooseSplitDigit(len(records), tileLen, varying, sample)}
+	return nodePlan{digit: chooseSplitDigit(len(records), tileLen, varying, sample)}
 }

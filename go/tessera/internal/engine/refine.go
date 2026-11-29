@@ -19,40 +19,20 @@ func projectRank(rank, start, end int) (int, bool) {
 }
 
 func topBit(varying Uint128) Uint128 {
-	return (Uint128{Lo: 1}).lsh(uint(varying.bitLen() - 1))
+	return Uint128{Lo: 1}.lsh(uint(varying.bitLen() - 1))
 }
 
-func refine[T any, V encoded](records []T, e *extractor[T, V], rank, budgetBytes int) {
+func refine[T any](records []T, e *extractor[T], rank, budgetBytes int) {
 	if len(records) < 2 || recordBytes[T]() == 0 {
 		return
 	}
 	tileLen := tileCapacity[T](budgetBytes)
-	if rank != allRanks && len(records) > tileLen && finishCut(records, rank, e) {
-		return
-	}
 	varying := prepare(records, e.mask, e, tileLen, true)
 	if varying == (Uint128{}) {
 		return
 	}
 	var scratch workspace[T]
-	if half, narrowed, ok := narrowRoot(varying, e); ok {
-		sortNode(records, narrowed, rank, tileLen, &scratch, &half)
-		return
-	}
 	sortNode(records, varying, rank, tileLen, &scratch, e)
-}
-
-func narrowRoot[T any, V encoded](varying Uint128, e *extractor[T, V]) (extractor[T, uint64], Uint128, bool) {
-	if isWide[V]() && (varying.Hi == 0 || varying.Lo == 0) {
-		half := extractor[T, uint64]{encode: e.encode, decode: e.decode}
-		if varying.Lo == 0 {
-			half.half = 64
-			varying = Uint128{Lo: varying.Hi}
-		}
-		half.mask = e.mask.rsh(half.half).and(lowMask(64))
-		return half, varying, true
-	}
-	return extractor[T, uint64]{}, varying, false
 }
 
 type order uint8
@@ -65,7 +45,7 @@ const (
 	unordered
 )
 
-func prepare[T any, V encoded](records []T, candidate Uint128, e *extractor[T, V], tileLen int, probeInsertion bool) Uint128 {
+func prepare[T any](records []T, candidate Uint128, e *extractor[T], tileLen int, probeInsertion bool) Uint128 {
 	sampled := probeOrder(records, e)
 	if probeInsertion && sampled == unordered && insertionProbe(records, e, tileLen) {
 		return Uint128{}
@@ -78,7 +58,7 @@ func prepare[T any, V encoded](records []T, candidate Uint128, e *extractor[T, V
 }
 
 // Share deferred flat confirmation with the read-only argsort root.
-func resolveVarying[T any, V encoded](records []T, candidate Uint128, e *extractor[T, V], sampled order) (Uint128, order) {
+func resolveVarying[T any](records []T, candidate Uint128, e *extractor[T], sampled order) (Uint128, order) {
 	if sampled <= descendingTies {
 		return Uint128{}, sampled
 	}
@@ -95,24 +75,25 @@ func resolveVarying[T any, V encoded](records []T, candidate Uint128, e *extract
 	return varying, unordered
 }
 
-// A longer input estimates its insertion budget from one tile of encoded
-// keys. An ordered probe window says nothing about the rest of the input.
-func insertionProbe[T any, V encoded](records []T, e *extractor[T, V], tileLen int) bool {
+// A longer input estimates its insertion budget from encoded keys within
+// both the source tile capacity and the tile byte budget. An ordered probe
+// window says nothing about the rest of the input.
+func insertionProbe[T any](records []T, e *extractor[T], tileLen int) bool {
 	if len(records) <= min(insertionLimit[T](), tileLen) {
 		insertionLoop(records, maxInt, e)
 		return true
 	}
-	probeLen := min(max(tileLen, 2), len(records))
+	probeLen := min(max(tileLen, 2), tileCapacity[Uint128](tileBytes), len(records))
 	budget := probeLen / 4
 	if probeLen == len(records) {
 		_, ok := insertionLoop(records, budget, e)
 		return ok
 	}
-	keys := make([]V, probeLen)
+	keys := make([]Uint128, probeLen)
 	for i := range keys {
 		keys[i] = e.get(&records[i])
 	}
-	probe := extractor[V, V]{encode: func(key *V) Uint128 { return keyBits(*key) }}
+	probe := extractor[Uint128]{get: func(key *Uint128) Uint128 { return *key }}
 	swaps, ok := insertionLoop(keys, budget, &probe)
 	if swaps == 0 || !ok {
 		return false
@@ -131,7 +112,7 @@ const (
 
 // Short inputs confirm directly. Larger inputs sample adjacent pairs before
 // paying for the confirming scan.
-func probeOrder[T any, V encoded](records []T, e *extractor[T, V]) order {
+func probeOrder[T any](records []T, e *extractor[T]) order {
 	if len(records) < orderSampleMinLen {
 		return confirmOrder(records, e)
 	}
@@ -153,7 +134,7 @@ func probeOrder[T any, V encoded](records []T, e *extractor[T, V]) order {
 
 // Three records are the shortest mixed-direction witness. If they tie,
 // the endpoints decide which directional scan to start.
-func confirmOrder[T any, V encoded](records []T, e *extractor[T, V]) order {
+func confirmOrder[T any](records []T, e *extractor[T]) order {
 	first := e.get(&records[0])
 	if len(records) == 1 {
 		return ascending
@@ -177,11 +158,11 @@ func confirmOrder[T any, V encoded](records []T, e *extractor[T, V]) order {
 		if current == last {
 			middle := tail[:len(tail)-1]
 			for start := 0; start < len(middle); start += 64 {
-				var diff V
+				var diff Uint128
 				for i := start; i < min(start+64, len(middle)); i++ {
-					diff = or(diff, xor(e.get(&middle[i]), current))
+					diff = diff.or(e.get(&middle[i]).xor(current))
 				}
-				var zero V
+				var zero Uint128
 				if diff != zero {
 					return unordered
 				}
@@ -210,7 +191,7 @@ func confirmOrder[T any, V encoded](records []T, e *extractor[T, V]) order {
 	return descendingTies
 }
 
-func finishOrdered[T any, V encoded](records []T, order order, e *extractor[T, V]) {
+func finishOrdered[T any](records []T, order order, e *extractor[T]) {
 	if order == ascending {
 		return
 	}
@@ -235,7 +216,7 @@ func rotateLeft[T any](records []T, at int) {
 	slices.Reverse(records)
 }
 
-func sortChild[T any, V encoded](records []T, candidate Uint128, rank, tileLen int, scratch *workspace[T], e *extractor[T, V]) {
+func sortChild[T any](records []T, candidate Uint128, rank, tileLen int, scratch *workspace[T], e *extractor[T]) {
 	if len(records) < 2 || candidate == (Uint128{}) {
 		return
 	}
@@ -243,7 +224,7 @@ func sortChild[T any, V encoded](records []T, candidate Uint128, rank, tileLen i
 	sortNode(records, varying, rank, tileLen, scratch, e)
 }
 
-func sortNode[T any, V encoded](records []T, varying Uint128, rank, tileLen int, scratch *workspace[T], e *extractor[T, V]) {
+func sortNode[T any](records []T, varying Uint128, rank, tileLen int, scratch *workspace[T], e *extractor[T]) {
 	if len(records) < 2 || varying == (Uint128{}) {
 		return
 	}
@@ -251,15 +232,11 @@ func sortNode[T any, V encoded](records []T, varying Uint128, rank, tileLen int,
 		sortTile(&scratch.tile, records, varying, e)
 		return
 	}
-	if order := sourceOrderForNode(records, varying, rank, e, recordBytes[T]()); order != nil {
-		applySpans(order, records)
-		return
-	}
 	plan := planNode(records, varying, tileLen, e)
 	executeNode(records, varying, rank, tileLen, scratch, e, plan)
 }
 
-func executeNode[T any, V encoded](records []T, varying Uint128, rank, tileLen int, scratch *workspace[T], e *extractor[T, V], plan nodePlan[V]) {
+func executeNode[T any](records []T, varying Uint128, rank, tileLen int, scratch *workspace[T], e *extractor[T], plan nodePlan) {
 	if plan.boundary != 0 {
 		boundary := plan.boundary
 		if plan.set {
@@ -277,9 +254,6 @@ func executeNode[T any, V encoded](records []T, varying Uint128, rank, tileLen i
 	}
 
 	radix, cl, candidate, finished := splitNode(plan, varying)
-	if !plan.mode && candidate == (Uint128{}) && tryCountWindow(records, plan.digit, e) {
-		return
-	}
 	// Finish requested tile-size bands while their final ranges are cache hot.
 	visit := func(bucket, start, end int, band []T) {
 		if len(band) <= tileLen && bucket != finished {
@@ -302,17 +276,17 @@ func executeNode[T any, V encoded](records []T, varying Uint128, rank, tileLen i
 }
 
 // Both executors consume the same classifier and remaining candidate bits.
-func splitNode[V encoded](plan nodePlan[V], varying Uint128) (uint, blockClassifier[V], Uint128, int) {
+func splitNode(plan nodePlan, varying Uint128) (uint, blockClassifier, Uint128, int) {
 	radix := plan.digit.Width
-	cl := blockClassifier[V]{digit: plan.digit}
+	cl := blockClassifier{digit: plan.digit}
 	candidate := varying.andNot(plan.digit.Mask())
 	finished := -1
 	if plan.mode {
 		bit := topBit(varying)
 		radix = 2
 		candidate = varying.andNot(bit)
-		split := keyBits(plan.equal).andNot(lowMask(uint(varying.bitLen()))).or(bit)
-		cl = blockClassifier[V]{rank: true, equal: plan.equal, split: fromBits[V](split)}
+		split := plan.equal.andNot(lowMask(uint(varying.bitLen()))).or(bit)
+		cl = blockClassifier{rank: true, equal: plan.equal, split: split}
 		finished = cl.bucket(plan.equal)
 	}
 	return radix, cl, candidate, finished

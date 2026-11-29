@@ -4,10 +4,10 @@
 
 package engine
 
-func scanFirstInversion[T any, V encoded](records []T, e *extractor[T, V]) int {
+func scanFirstInversion[T any](records []T, e *extractor[T]) int {
 	return firstInversion(records, e)
 }
 
-func scanConfirmAscending[T any, V encoded](records []T, e *extractor[T, V], previous V) bool {
+func scanConfirmAscending[T any](records []T, e *extractor[T], previous Uint128) bool {
 	return confirmAscending(records, e, previous)
 }

@@ -3,19 +3,18 @@
 package engine
 
 import (
-	"reflect"
 	"slices"
 	"testing"
 )
 
-func testDirect[V encoded]() extractor[V, V] {
+func testDirect[V any]() extractor[V] {
 	codec := BindKey[V]()
-	return extractor[V, V]{encode: func(value *V) Uint128 { return codec.Encode(*value) }, decode: codec.Decode, mask: codec.VaryingMask}
+	return extractor[V]{get: func(value *V) Uint128 { return codec.Encode(*value) }, direct: true, mask: codec.VaryingMask}
 }
 
-func testKeyed[T any, V encoded](key func(*T) V) extractor[T, V] {
+func testKeyed[T, V any](key func(*T) V) extractor[T] {
 	codec := BindKey[V]()
-	return extractor[T, V]{encode: func(value *T) Uint128 { return codec.Encode(key(value)) }, mask: codec.VaryingMask}
+	return extractor[T]{get: func(value *T) Uint128 { return codec.Encode(key(value)) }, mask: codec.VaryingMask}
 }
 
 func caught(action func()) (value any) {
@@ -117,7 +116,7 @@ func checkBlockBands(t *testing.T, rows []ownedRow) {
 	e := testKeyed[ownedRow, uint64](func(r *ownedRow) uint64 { return r.key })
 	var buffers blockBuffers[ownedRow]
 	seen := make([]int, 0, len(want))
-	got := partitionBlocks(rows, 3, 7, &buffers, blockClassifier[uint64]{digit: Digit{Width: 3}}, &e,
+	got := partitionBlocks(rows, 3, 7, &buffers, blockClassifier{digit: Digit{Width: 3}}, &e,
 		func(bucket, start, end int, band []ownedRow) {
 			seen = append(seen, bucket)
 			if start != want[bucket]-len(band) || end != want[bucket] || !slices.Equal(band, expected[start:end]) {
@@ -153,7 +152,7 @@ func TestNodeRoutes(t *testing.T) {
 			rows[i] = uint64(i) * 307
 		}
 	}
-	if plan := planNode(rows[:], varying, 64, &e); !plan.mode || plan.equal != 3 {
+	if plan := planNode(rows[:], varying, 64, &e); !plan.mode || plan.equal != (Uint128{Lo: 3}) {
 		t.Fatalf("equality route = %+v", plan)
 	}
 	if plan := planNode(rows[:], Uint128{Lo: 0x700}, 64, &e); plan.digit != (Digit{8, 3}) {
@@ -203,25 +202,5 @@ func TestTileDigitPlansMatchExhaustiveOracle(t *testing.T) {
 				t.Fatalf("digits for %x width %d = %+v, expected %d passes and %d slots", varying, width, plan, passes, slots)
 			}
 		}
-	}
-}
-
-func TestIndexScatterRejectsChangingCounts(t *testing.T) {
-	keys := []uint64{0, 1, 1, 0}
-	indices := make([]int, len(keys))
-	calls := 0
-	e := testKeyed[uint64, uint64](func(key *uint64) uint64 {
-		calls++
-		if calls > len(keys) {
-			return 1
-		}
-		return *key
-	})
-	p := caught(func() { scatterIndices(keys, indices, &e, 0, 0, 0, false) })
-	if p != "tessera: inconsistent radix partition" {
-		t.Fatalf("panic = %v", p)
-	}
-	if !reflect.DeepEqual(keys, []uint64{0, 1, 1, 0}) {
-		t.Fatal("scatter moved source")
 	}
 }

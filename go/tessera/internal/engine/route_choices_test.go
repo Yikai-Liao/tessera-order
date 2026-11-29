@@ -124,7 +124,8 @@ func TestEndpointAndOneSidedCutsPreserveStablePositions(t *testing.T) {
 			}
 			expected := slices.Clone(indices)
 			slices.SortStableFunc(expected, compare)
-			if !finishCut(indices, rank, &e) || indices[rank] != expected[rank] {
+			refine(indices, &e, rank, tileBytes)
+			if indices[rank] != expected[rank] {
 				t.Fatalf("keys %v rank %d output %v", keys, rank, indices)
 			}
 			slices.SortStableFunc(indices[:rank], compare)
@@ -132,48 +133,6 @@ func TestEndpointAndOneSidedCutsPreserveStablePositions(t *testing.T) {
 			if !slices.Equal(indices, expected) {
 				t.Fatalf("keys %v rank %d membership %v, expected %v", keys, rank, indices, expected)
 			}
-		}
-	}
-}
-
-func TestSpanBoundedEndsAndDisjointWinners(t *testing.T) {
-	values := []uint8{6, 1, 4, 4, 2, 0, 5, 1, 6, 0, 3, 0, 1, 5, 4, 2, 3}
-	compare := func(a, b int) int { return int(values[a]) - int(values[b]) }
-	ids := make([]int, len(values))
-	for i := range ids {
-		ids[i] = i
-	}
-	expect := slices.Clone(ids)
-	slices.SortStableFunc(expect, compare)
-	e := testDirect[uint8]()
-	for count := 1; count <= len(values)/2; count++ {
-		for _, end := range []sourceRun{{0, count}, {len(values) - count, len(values)}} {
-			out := slices.Clone(ids)
-			orderedEnd(values, end, &e).writeIndices(out)
-			if !slices.Equal(out[end.start:end.end], expect[end.start:end.end]) {
-				t.Fatal(end, out)
-			}
-			slices.SortStableFunc(out[:end.start], compare)
-			slices.SortStableFunc(out[end.end:], compare)
-			if !slices.Equal(out, expect) {
-				t.Fatal(end, out)
-			}
-		}
-	}
-	type wide struct {
-		key     uint8
-		padding [128]byte
-	}
-	rows := make([]wide, 8)
-	for i, key := range []uint8{9, 9, 6, 2, 3, 2, 1, 1} {
-		rows[i].key = key
-	}
-	keyed := testKeyed[wide, uint8](func(r *wide) uint8 { return r.key })
-	for _, end := range []sourceRun{{0, 2}, {6, 8}} {
-		out := make([]int, len(rows))
-		orderedEnd(rows, end, &keyed).writeIndices(out)
-		if !slices.Equal(out, []int{6, 7, 2, 3, 4, 5, 0, 1}) {
-			t.Fatal(end, out)
 		}
 	}
 }
@@ -197,7 +156,7 @@ func TestConfirmationChecksGroupBoundaries(t *testing.T) {
 				e := testKeyed[ownedRow, uint64](func(row *ownedRow) uint64 {
 					return row.key
 				})
-				if got := confirmAscending(rows, &e, boundary); got != want {
+				if got := confirmAscending(rows, &e, Uint128{Lo: boundary}); got != want {
 					t.Fatalf("length %d inversion %d boundary %d: got %v", length, inverted, boundary, got)
 				}
 			}
@@ -230,7 +189,7 @@ func TestSparseExceptionsAndRunsProjectStableMembership(t *testing.T) {
 			rotateLeft(keys[:length/2], length/2-1)
 			rotateLeft(keys[length/2:], 1)
 		}
-		compare := func(a, b wideRow) int { return compareKey(keys[*a.id], keys[*b.id]) }
+		compare := func(a, b wideRow) int { return compareKey(Uint128{Lo: keys[*a.id]}, Uint128{Lo: keys[*b.id]}) }
 		for _, rank := range []int{allRanks, 0, 5, 18, 93, 167, 180, length - 1} {
 			rows := make([]wideRow, length)
 			for i := range rows {
@@ -240,14 +199,7 @@ func TestSparseExceptionsAndRunsProjectStableMembership(t *testing.T) {
 			want := slices.Clone(rows)
 			slices.SortStableFunc(want, compare)
 			e := testKeyed[wideRow, uint64](func(row *wideRow) uint64 { return keys[*row.id] })
-			order := sourceOrderForNode(rows, lowMask(64), rank, &e, recordBytes[wideRow]())
-			if order == nil {
-				if rank == allRanks || kind == "dominant" {
-					t.Fatalf("%s rank %d skipped span route", kind, rank)
-				}
-				continue
-			}
-			applySpans(order, rows)
+			refine(rows, &e, rank, tileBytes)
 			if rank != allRanks {
 				if rows[rank].id != want[rank].id {
 					t.Fatalf("%s rank %d: selected %d, want %d", kind, rank, *rows[rank].id, *want[rank].id)

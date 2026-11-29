@@ -5,26 +5,19 @@ package engine
 import (
 	"fmt"
 	"math"
-	"math/bits"
 	"unicode/utf8"
 )
 
-// Codec maps a key to unsigned order and back. Width is the effective bit
-// width, while StorageBits is the width of its covering unsigned integer.
+// Codec maps a key to unsigned order for sorting. Width counts effective bits;
+// every encoded key uses Uint128, independently of the caller's key layout.
 type Codec[K any] struct {
 	Width       uint
-	StorageBits uint
 	VaryingMask Uint128
 	Encode      func(K) Uint128
-	Decode      func(Uint128) K
 }
 
-func newCodec[K any](width uint, encode func(K) Uint128, decode func(Uint128) K) Codec[K] {
-	return Codec[K]{width, storageBits(width), lowMask(width), encode, decode}
-}
-
-func storageBits(width uint) uint {
-	return uint(8) << bits.Len((width-1)/8)
+func newCodec[K any](width uint, encode func(K) Uint128) Codec[K] {
+	return Codec[K]{width, lowMask(width), encode}
 }
 
 var (
@@ -40,11 +33,9 @@ var (
 	int64Codec   = integerCodec[int64]()
 	intCodec     = integerCodec[int]()
 	float32Codec = newCodec(32,
-		func(value float32) Uint128 { return floatBits(math.Float32bits(value)) },
-		func(encoded Uint128) float32 { return math.Float32frombits(rawFloatBits(uint32(encoded.Lo))) })
+		func(value float32) Uint128 { return floatBits(math.Float32bits(value)) })
 	float64Codec = newCodec(64,
-		func(value float64) Uint128 { return floatBits(math.Float64bits(value)) },
-		func(encoded Uint128) float64 { return math.Float64frombits(rawFloatBits(uint64(encoded.Lo))) })
+		func(value float64) Uint128 { return floatBits(math.Float64bits(value)) })
 )
 
 type sealedKey[K any] interface {
@@ -140,29 +131,22 @@ func integerCodec[K integer]() Codec[K] {
 	var zero K
 	if ^zero >= zero {
 		return newCodec(width,
-			func(value K) Uint128 { return Uint128{Lo: uint64(value)} },
-			func(encoded Uint128) K { return K(encoded.Lo) })
+			func(value K) Uint128 { return Uint128{Lo: uint64(value)} })
 	}
 	sign := uint64(1) << (width - 1)
 	return newCodec(width, func(value K) Uint128 {
 		return Uint128{Lo: (uint64(value) & mask) ^ sign}
-	}, func(encoded Uint128) K {
-		return K(encoded.Lo ^ sign)
 	})
 }
 
 func (Uint128) radixCodec() Codec[Uint128] {
-	return newCodec(128, func(value Uint128) Uint128 { return value }, func(encoded Uint128) Uint128 {
-		return encoded
-	})
+	return newCodec(128, func(value Uint128) Uint128 { return value })
 }
 
 func (Int128) radixCodec() Codec[Int128] {
 	const sign = uint64(1) << 63
 	return newCodec(128, func(value Int128) Uint128 {
 		return Uint128{Hi: uint64(value.Hi) ^ sign, Lo: value.Lo}
-	}, func(encoded Uint128) Int128 {
-		return Int128{Hi: int64(encoded.Hi ^ sign), Lo: encoded.Lo}
 	})
 }
 
@@ -175,22 +159,12 @@ func floatBits[U uint32 | uint64](raw U) Uint128 {
 	return Uint128{Lo: uint64(raw ^ sign)}
 }
 
-func rawFloatBits[U uint32 | uint64](encoded U) U {
-	sign := ^U(0) ^ (^U(0) >> 1)
-	if encoded&sign != 0 {
-		return encoded ^ sign
-	}
-	return ^encoded
-}
-
 func boolCodec() Codec[bool] {
 	codec := newCodec(8, func(value bool) Uint128 {
 		if value {
 			return Uint128{Lo: 1}
 		}
 		return Uint128{}
-	}, func(encoded Uint128) bool {
-		return encoded.Lo != 0
 	})
 	codec.VaryingMask = Uint128{Lo: 1}
 	return codec
@@ -210,8 +184,6 @@ func NewChar(value rune) CharKey {
 func (CharKey) radixCodec() Codec[CharKey] {
 	codec := newCodec(32, func(value CharKey) Uint128 {
 		return Uint128{Lo: uint64(value.value)}
-	}, func(encoded Uint128) CharKey {
-		return NewChar(rune(encoded.Lo))
 	})
 	codec.VaryingMask = Uint128{Lo: 0x001f_ffff}
 	return codec
@@ -224,7 +196,7 @@ type byteArray interface {
 
 func byteArrayCodec[K byteArray]() Codec[K] {
 	var zero K
-	return newCodec(uint(len(zero))*8, packArray[K], unpackArray[K])
+	return newCodec(uint(len(zero))*8, packArray[K])
 }
 
 type ReverseKey[K any] struct {
@@ -236,8 +208,6 @@ func (ReverseKey[K]) radixCodec() Codec[ReverseKey[K]] {
 	reverseMask := lowMask(inner.Width)
 	codec := newCodec(inner.Width, func(key ReverseKey[K]) Uint128 {
 		return inner.Encode(key.Value).xor(reverseMask)
-	}, func(encoded Uint128) ReverseKey[K] {
-		return ReverseKey[K]{Value: inner.Decode(encoded.xor(reverseMask))}
 	})
 	codec.VaryingMask = inner.VaryingMask
 	return codec
@@ -254,14 +224,8 @@ func (PairKey[A, B]) radixCodec() Codec[PairKey[A, B]] {
 	if width > 128 {
 		panic("tessera: composite key exceeds 128 encoded bits")
 	}
-	secondMask := lowMask(second.Width)
 	codec := newCodec(width, func(key PairKey[A, B]) Uint128 {
 		return first.Encode(key.First).lsh(second.Width).or(second.Encode(key.Second))
-	}, func(encoded Uint128) PairKey[A, B] {
-		return PairKey[A, B]{
-			First:  first.Decode(encoded.rsh(second.Width)),
-			Second: second.Decode(encoded.and(secondMask)),
-		}
 	})
 	codec.VaryingMask = first.VaryingMask.lsh(second.Width).or(second.VaryingMask)
 	return codec

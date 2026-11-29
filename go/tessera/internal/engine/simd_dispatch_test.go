@@ -3,56 +3,58 @@
 package engine
 
 import (
+	"math"
 	"slices"
 	"testing"
 )
 
 func TestScanDispatchBoundaries(t *testing.T) {
-	t.Run("u8", checkScanBoundaries[uint8, uint8])
-	t.Run("u16", checkScanBoundaries[uint16, uint16])
-	t.Run("u32", checkScanBoundaries[uint32, uint32])
-	t.Run("u64", checkScanBoundaries[uint64, uint64])
-	t.Run("uint", checkScanBoundaries[uint, uint64])
-	t.Run("i8", checkScanBoundaries[int8, uint8])
-	t.Run("i16", checkScanBoundaries[int16, uint16])
-	t.Run("i32", checkScanBoundaries[int32, uint32])
-	t.Run("i64", checkScanBoundaries[int64, uint64])
-	t.Run("int", checkScanBoundaries[int, uint64])
-	t.Run("f32", checkScanBoundaries[float32, uint32])
-	t.Run("f64", checkScanBoundaries[float64, uint64])
+	t.Run("u8", checkScanBoundaries(uint8(0), ^uint8(0)))
+	t.Run("u16", checkScanBoundaries(uint16(0), ^uint16(0)))
+	t.Run("u32", checkScanBoundaries(uint32(0), ^uint32(0)))
+	t.Run("u64", checkScanBoundaries(uint64(0), ^uint64(0)))
+	t.Run("uint", checkScanBoundaries(uint(0), ^uint(0)))
+	t.Run("i8", checkScanBoundaries(int8(math.MinInt8), int8(math.MaxInt8)))
+	t.Run("i16", checkScanBoundaries(int16(math.MinInt16), int16(math.MaxInt16)))
+	t.Run("i32", checkScanBoundaries(int32(math.MinInt32), int32(math.MaxInt32)))
+	t.Run("i64", checkScanBoundaries(int64(math.MinInt64), int64(math.MaxInt64)))
+	t.Run("int", checkScanBoundaries(-maxInt-1, maxInt))
+	t.Run("f32", checkScanBoundaries(math.Float32frombits(0xffffffff), math.Float32frombits(0x7fffffff)))
+	t.Run("f64", checkScanBoundaries(math.Float64frombits(0xffffffffffffffff), math.Float64frombits(0x7fffffffffffffff)))
 }
 
-func checkScanBoundaries[T any, V encoded](t *testing.T) {
-	codec := BindKey[T]()
-	e := extractor[T, V]{encode: func(record *T) Uint128 { return codec.Encode(*record) }, decode: codec.Decode}
-	lo, hi := codec.Decode(Uint128{}), codec.Decode(codec.VaryingMask)
-	var previous V
-	// Include a four-vector group after the four-pair peel, covering
-	// 0..3*lanes+1 for widths up to 512 bits and the 64-record cutoff.
-	maxLen := max(65, 4*64/recordBytes[V]()+6)
-	for n := 0; n <= maxLen; n++ {
-		records := make([]T, n)
-		for i := range records {
-			records[i] = hi
-		}
-		if got := scanFirstInversion(records, &e); got != -1 || !scanConfirmAscending(records, &e, previous) {
-			t.Fatalf("constant input of length %d failed, inversion %d", n, got)
-		}
-		for at := n - 2; at >= 0; at-- {
-			records[at+1] = lo
-			got := scanFirstInversion(records, &e)
-			want := firstInversion(records, &e)
-			if got != want || got != at {
-				t.Fatalf("length %d, inversion at %d: dispatch %d, scalar %d", n, at, got, want)
+func checkScanBoundaries[T any](lo, hi T) func(*testing.T) {
+	return func(t *testing.T) {
+		codec := BindKey[T]()
+		e := extractor[T]{get: func(record *T) Uint128 { return codec.Encode(*record) }, direct: true}
+		var previous Uint128
+		// Include a four-vector group after the four-pair peel, covering
+		// 0..3*lanes+1 for widths up to 512 bits and the 64-record cutoff.
+		maxLen := max(65, 4*64/recordBytes[T]()+6)
+		for n := 0; n <= maxLen; n++ {
+			records := make([]T, n)
+			for i := range records {
+				records[i] = hi
 			}
-			if got, want := scanConfirmAscending(records, &e, previous), confirmAscending(records, &e, previous); got || got != want {
-				t.Fatalf("length %d, inversion at %d: ascending dispatch %v, scalar %v", n, at, got, want)
+			if got := scanFirstInversion(records, &e); got != -1 || !scanConfirmAscending(records, &e, previous) {
+				t.Fatalf("constant input of length %d failed, inversion %d", n, got)
 			}
-		}
-		if n >= 2 {
-			high := fromBits[V](codec.VaryingMask)
-			if scanConfirmAscending(records[1:], &e, high) {
-				t.Fatalf("length %d: missed an inversion at the predecessor", n)
+			for at := n - 2; at >= 0; at-- {
+				records[at+1] = lo
+				got := scanFirstInversion(records, &e)
+				want := firstInversion(records, &e)
+				if got != want || got != at {
+					t.Fatalf("length %d, inversion at %d: dispatch %d, scalar %d", n, at, got, want)
+				}
+				if got, want := scanConfirmAscending(records, &e, previous), confirmAscending(records, &e, previous); got || got != want {
+					t.Fatalf("length %d, inversion at %d: ascending dispatch %v, scalar %v", n, at, got, want)
+				}
+			}
+			if n >= 2 {
+				high := codec.VaryingMask
+				if scanConfirmAscending(records[1:], &e, high) {
+					t.Fatalf("length %d: missed an inversion at the predecessor", n)
+				}
 			}
 		}
 	}

@@ -113,13 +113,13 @@ func (p *partition[T]) write(bucket int, record T) {
 	}
 }
 
-type blockClassifier[V encoded] struct {
+type blockClassifier struct {
 	digit        Digit
-	equal, split V
+	equal, split Uint128
 	rank         bool
 }
 
-func (c blockClassifier[V]) bucket(key V) int {
+func (c blockClassifier) bucket(key Uint128) int {
 	if !c.rank {
 		return keyDigit(key, c.digit)
 	}
@@ -139,7 +139,7 @@ func (c blockClassifier[V]) bucket(key V) int {
 // Keep setup and completion out of the scatter's optimization region.
 //
 //go:noinline
-func scatterBlocks[T any, V encoded](p *partition[T], classifier blockClassifier[V], e *extractor[T, V]) {
+func scatterBlocks[T any](p *partition[T], classifier blockClassifier, e *extractor[T]) {
 	// Four records per bucket-cursor reload, scaled down for wide records.
 	group := max(1, min(4, 4*(wordBits/8)/max(recordBytes[T](), 1)))
 	mask := len(p.buffers.writers) - 1
@@ -163,7 +163,7 @@ func scatterBlocks[T any, V encoded](p *partition[T], classifier blockClassifier
 
 type visitBand[T any] func(bucket, start, end int, band []T)
 
-func partitionBlocks[T any, V encoded](input []T, radix uint, size int, buffers *blockBuffers[T], classifier blockClassifier[V], e *extractor[T, V], visit visitBand[T]) []int {
+func partitionBlocks[T any](input []T, radix uint, size int, buffers *blockBuffers[T], classifier blockClassifier, e *extractor[T], visit visitBand[T]) []int {
 	p := newPartition(input, 1<<radix, size, buffers)
 	scatterBlocks(&p, classifier, e)
 	return completeSerial(&p, visit)

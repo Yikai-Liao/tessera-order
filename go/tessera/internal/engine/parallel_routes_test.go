@@ -9,7 +9,7 @@ import (
 )
 
 func TestParallelRootBoundaries(t *testing.T) {
-	e := extractor[uint64, uint64]{encode: func(key *uint64) Uint128 { return Uint128{Lo: *key} }, mask: lowMask(64)}
+	e := extractor[uint64]{get: func(key *uint64) Uint128 { return Uint128{Lo: *key} }, mask: lowMask(64)}
 	for _, test := range []struct {
 		name    string
 		length  int
@@ -41,7 +41,7 @@ func TestParallelRootBoundaries(t *testing.T) {
 			slices.Sort(want)
 			extract := e
 			if test.direct {
-				extract.decode = func(key Uint128) uint64 { return key.Lo }
+				extract.direct = true
 			}
 			varying := scanVarying(records, e.mask, &e)
 			var scratch workspace[uint64]
@@ -53,21 +53,20 @@ func TestParallelRootBoundaries(t *testing.T) {
 	}
 }
 
-func TestParallelArgsortPrefixTies(t *testing.T) {
+func TestParallelArgsortKeyShapes(t *testing.T) {
 	const length = 1 << 16
 	input := make([]Uint128, length)
-	e := extractor[Uint128, Uint128]{encode: func(key *Uint128) Uint128 { return *key }, mask: lowMask(128)}
+	e := extractor[Uint128]{get: func(key *Uint128) Uint128 { return *key }, mask: lowMask(128)}
 	rng := rand.New(rand.NewPCG(61, 3))
 	for _, test := range []struct {
 		name    string
 		makeKey func(int, uint64) Uint128
 	}{
 		{"ordered", func(i int, _ uint64) Uint128 { return Uint128{Lo: uint64(i / 2)} }},
-		{"packed only", func(_ int, key uint64) Uint128 { return Uint128{Lo: key & 127} }},
-		{"prefix ties", func(_ int, key uint64) Uint128 { return Uint128{Hi: key & 0xffff, Lo: key >> 16} }},
-		{"huge prefix ties", func(i int, key uint64) Uint128 {
-			// The first 64 tied words don't vary. A later wave must
-			// discover the low-word variation and the high bit.
+		{"narrow keys", func(_ int, key uint64) Uint128 { return Uint128{Lo: key & 127} }},
+		{"wide ties", func(_ int, key uint64) Uint128 { return Uint128{Hi: key & 0xffff, Lo: key >> 16} }},
+		{"late variation", func(i int, key uint64) Uint128 {
+			// A constant prefix cannot certify the rest of the input.
 			if i < 512 {
 				key = 0
 			}

@@ -22,10 +22,10 @@ func TestParallelShardTail(t *testing.T) {
 	}
 	want := slices.Clone(rows)
 	slices.SortStableFunc(want, func(a, b record) int { return a.key - b.key })
-	e := extractor[record, uint8]{encode: func(r *record) Uint128 { return Uint128{Lo: uint64(r.key)} }}
+	e := extractor[record]{get: func(r *record) Uint128 { return Uint128{Lo: uint64(r.key)} }}
 	var scratch blockBuffers[record]
 	part := make([]bool, 8)
-	partitionParallel(rows, 3, &scratch, blockClassifier[uint8]{digit: Digit{0, 3}}, &e, 4, 4, func(_, bucket int, band []record) {
+	partitionParallel(rows, 3, &scratch, blockClassifier{digit: Digit{0, 3}}, &e, 4, 4, func(_, bucket int, band []record) {
 		part[bucket] = true
 		first := sort.Search(len(want), func(i int) bool { return want[i].key >= bucket })
 		if cap(band) != len(band) || !slices.Equal(band, want[first:first+len(band)]) {
@@ -142,89 +142,22 @@ func TestParallelWorkerGoexitExitsCaller(t *testing.T) {
 }
 
 func TestParallelEntryGates(t *testing.T) {
-	indexGate := 4 * tileCapacity[int](tileBytes)
-	wordBytes := recordBytes[int]()
-	indexByteGate := ceilDiv(minParallelBytes, wordBytes)
 	for _, probe := range []struct {
-		name                    string
-		len, recordLen, workers int
-		op                      Serial
-		fallback                bool
+		name                       string
+		length, recordLen, workers int
+		fallback                   bool
 	}{
-		{"one worker", minParallelBytes, 1, 1, Refine, true},
-		{"one record", 1, minParallelBytes, 4, Refine, true},
-		{"zero-sized records", minParallelBytes, 0, 4, Refine, true},
-		{"sort below byte gate", minParallelBytes - 1, 1, 4, Refine, true},
-		{"sort at byte gate", minParallelBytes, 1, 4, Refine, false},
-		{"argsort below tile gate", indexGate - 1, 128, 4, Indices, true},
-		{"argsort at tile gate", indexGate, 128, 4, Indices, false},
-		{"argsort below byte gate", indexByteGate - 1, 1, 4, Indices, true},
-		{"argsort at byte gate via index width", indexByteGate, 1, 4, Indices, false},
+		{"one worker", minParallelBytes, 1, 1, true},
+		{"one record", 1, minParallelBytes, 4, true},
+		{"zero-sized records", minParallelBytes, 0, 4, true},
+		{"below byte budget", minParallelBytes - 1, 1, 4, true},
+		{"at byte budget", minParallelBytes, 1, 4, false},
+		{"index records below byte budget", minParallelBytes/8 - 1, 8, 4, true},
+		{"index records at byte budget", minParallelBytes / 8, 8, 4, false},
 	} {
 		t.Run(probe.name, func(t *testing.T) {
-			if got := useSerial(probe.len, probe.recordLen, probe.op, probe.workers); got != probe.fallback {
+			if got := useSerial(probe.length, probe.recordLen, probe.workers); got != probe.fallback {
 				t.Fatalf("serial fallback = %v, want %v", got, probe.fallback)
-			}
-		})
-	}
-}
-
-func TestParallelChildTileGate(t *testing.T) {
-	type wide [64]byte
-	ordinary := tileCapacity[wide](tileBytes)
-	limit := finishTileBytes / 64
-	if parallelTileCapacity[wide](ordinary-1, lowMask(64), ordinary) != ordinary ||
-		parallelTileCapacity[wide](limit, lowMask(64), ordinary) != limit ||
-		parallelTileCapacity[wide](limit+1, lowMask(64), ordinary) != ordinary {
-		t.Fatal("parallel tile allowance must fit the entire child")
-	}
-	if parallelTileCapacity[byte](maxTileRecords+1, lowMask(8), tileCapacity[byte](tileBytes)) != maxTileRecords {
-		t.Fatal("parallel tile allowance exceeded the cursor width")
-	}
-	length := 2*maxDigitBuckets + 1
-	ordinary = tileCapacity[uint64](tileBytes)
-	if parallelTileCapacity[uint64](length, lowMask(64), ordinary) != ordinary ||
-		parallelTileCapacity[uint64](length, lowMask(16), ordinary) != length {
-		t.Fatal("oversized MSD child must keep ordinary tiles, while flat passes may enlarge")
-	}
-
-}
-
-func TestParallelIndexVariationWaves(t *testing.T) {
-	const length = 4 * 8192
-	const indexMask = length - 1
-	const prefix = 1 << 24
-	for _, test := range []struct {
-		name      string
-		firstDiff int
-		maxReads  int
-	}{
-		{"serial probe", 1, 64},
-		{"first wave", 65, 64 + 2*8192},
-		{"last wave", length - 1, length},
-		{"no variation", -1, length},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			words := make([]int, length)
-			for i := range words {
-				words[i] = prefix | i
-			}
-			var reads atomic.Int32
-			e := extractor[int, uint64]{encode: func(i *int) Uint128 {
-				reads.Add(1)
-				if *i == test.firstDiff {
-					return Uint128{Lo: 1}
-				}
-				return Uint128{}
-			}}
-			got := unmaskAndScanVarying(words, indexMask, Uint128{Lo: 1}, &e, 2)
-			if (got.Lo != 0) != (test.firstDiff >= 0) || int(reads.Load()) > test.maxReads {
-				t.Fatalf("variation = %v and %d reads, want at most %d reads", got, reads.Load(), test.maxReads)
-			}
-			for i, word := range words {
-				if word != i {
-					t.Fatalf("word %d retained prefix: %#x", i, word)
-				}
 			}
 		})
 	}

@@ -19,11 +19,11 @@ func TestRankProjectsAfterRunRotation(t *testing.T) {
 			}
 		}
 		want := slices.Clone(rows)
-		compare := func(a, b ownedRow) int { return compareKey(a.key, b.key) }
+		compare := func(a, b ownedRow) int { return compareKey(Uint128{Lo: a.key}, Uint128{Lo: b.key}) }
 		slices.SortStableFunc(want, compare)
 		e := testKeyed[ownedRow, uint64](func(row *ownedRow) uint64 { return row.key })
 		var scratch workspace[ownedRow]
-		executeNode(rows, lowMask(64), rank, 2, &scratch, &e, nodePlan[uint64]{boundary: high, set: true})
+		executeNode(rows, lowMask(64), rank, 2, &scratch, &e, nodePlan{boundary: high, set: true})
 		if rows[rank] != want[rank] {
 			t.Fatalf("rank %d selected wrong stable record", rank)
 		}

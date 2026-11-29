@@ -12,56 +12,31 @@ const (
 	minParallelBytes = 1 << 20
 	// Nearby sizes showed no reliable win in the Rust root task experiment.
 	minTaskBytes = 256 * 1024
-	// Enlarge the tile only when the entire child fits this byte and cursor budget.
-	finishTileBytes = 1024 * 1024
 )
 
 func DirectParallel[K any](records []K, op Serial) []int {
 	workers := runtime.GOMAXPROCS(0)
-	if useSerial(len(records), recordBytes[K](), op, workers) {
+	if op != Indices && useSerial(len(records), recordBytes[K](), workers) {
 		return Direct(records, op, allRanks)
 	}
 	codec := BindKey[K]()
-	return dispatchParallel(records, func(record *K) Uint128 { return codec.Encode(*record) }, codec.Decode, codec.VaryingMask, codec.StorageBits, op, workers)
+	return runParallel(records, extractor[K]{get: func(record *K) Uint128 { return codec.Encode(*record) }, direct: true, mask: codec.VaryingMask}, op, workers)
 }
 
 func KeyedParallel[T, K any](records []T, key func(*T) K, op Serial) []int {
 	workers := runtime.GOMAXPROCS(0)
-	if useSerial(len(records), recordBytes[T](), op, workers) {
+	if op != Indices && useSerial(len(records), recordBytes[T](), workers) {
 		return Keyed(records, key, op, allRanks)
 	}
 	codec := BindKey[K]()
-	return dispatchParallel(records, func(record *T) Uint128 { return codec.Encode(key(record)) }, nil, codec.VaryingMask, codec.StorageBits, op, workers)
+	return runParallel(records, extractor[T]{get: func(record *T) Uint128 { return codec.Encode(key(record)) }, mask: codec.VaryingMask}, op, workers)
 }
 
-func useSerial(length, recordLen int, op Serial, workers int) bool {
-	minLen := 2
-	if op == Indices {
-		minLen = 4 * tileCapacity[int](tileBytes)
-		recordLen = max(recordLen, recordBytes[int]())
-	}
-	return workers == 1 || length < minLen || recordLen == 0 ||
-		length < ceilDiv(minParallelBytes, recordLen)
+func useSerial(length, recordLen, workers int) bool {
+	return workers == 1 || length < 2 || recordLen == 0 || length < ceilDiv(minParallelBytes, recordLen)
 }
 
-// Bind the same codec widths in a separate entry to keep goroutine escapes
-// out of the serial fast paths.
-func dispatchParallel[T any](records []T, encode func(*T) Uint128, decode func(Uint128) T, mask Uint128, width uint, op Serial, workers int) []int {
-	switch width {
-	case 8:
-		return runParallel(records, extractor[T, uint8]{encode: encode, decode: decode, mask: mask}, op, workers)
-	case 16:
-		return runParallel(records, extractor[T, uint16]{encode: encode, decode: decode, mask: mask}, op, workers)
-	case 32:
-		return runParallel(records, extractor[T, uint32]{encode: encode, decode: decode, mask: mask}, op, workers)
-	case 64:
-		return runParallel(records, extractor[T, uint64]{encode: encode, decode: decode, mask: mask}, op, workers)
-	default:
-		return runParallel(records, extractor[T, Uint128]{encode: encode, decode: decode, mask: mask}, op, workers)
-	}
-}
-
-func runParallel[T any, V encoded](records []T, e extractor[T, V], op Serial, workers int) []int {
+func runParallel[T any](records []T, e extractor[T], op Serial, workers int) []int {
 	if op == Indices {
 		return argsortParallel(records, e, workers)
 	}

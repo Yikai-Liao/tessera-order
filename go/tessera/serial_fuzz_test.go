@@ -159,5 +159,8 @@ func FuzzPanicPosition(f *testing.F) {
 		if p != marker || calls > at {
 			t.Fatal("callback panic did not propagate")
 		}
+		if mode%4 == 3 && !slices.Equal(rows, source) {
+			t.Fatal("cached extraction panic moved records")
+		}
 	})
 }

@@ -111,7 +111,7 @@ func prepare(c inputCase, req request, input *recordInput) (prepared, string) {
 			func(v tessera.ReverseKey[float64]) word { return order64(^orderFloat(v.Value).Lo) },
 			func(b []byte, v tessera.ReverseKey[float64]) []byte { return append64(b, math.Float64bits(v.Value)) })
 	case "row_u32":
-		values := materialize(c, input, 8, func(raw []byte) row32 { return row32{u32(raw), u32(raw[4:])} })
+		values := materialize(c, input, 8, decodeRow32)
 		return assemble(c, req, records[row32, uint32]{values: values, key: func(v *row32) uint32 { return v.key },
 			order: func(v row32) word { return order64(uint64(v.key)) }, append: func(b []byte, v row32) []byte {
 				return binary.LittleEndian.AppendUint32(binary.LittleEndian.AppendUint32(b, v.key), v.index)
@@ -153,6 +153,11 @@ func prepare(c inputCase, req request, input *recordInput) (prepared, string) {
 // The canonical wire layout stores the low word first, both little-endian.
 func decodeUint128(raw []byte) word {
 	return word{Lo: binary.LittleEndian.Uint64(raw), Hi: binary.LittleEndian.Uint64(raw[8:])}
+}
+
+// Canonical rows store the key before the source index, both little-endian.
+func decodeRow32(raw []byte) row32 {
+	return row32{key: binary.LittleEndian.Uint32(raw), index: binary.LittleEndian.Uint32(raw[4:])}
 }
 
 func direct[T comparable](c inputCase, req request, values []T, order func(T) word, appendRecord func([]byte, T) []byte) (prepared, string) {

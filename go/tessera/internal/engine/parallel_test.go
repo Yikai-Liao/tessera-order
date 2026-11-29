@@ -112,7 +112,11 @@ func TestParallelWorkerNilPanic(t *testing.T) {
 		exited := true
 		defer func() { done <- exited }()
 		func() {
-			defer func() { recover() }()
+			defer func() {
+				if value := recover(); value != nil {
+					t.Errorf("nil panic became %v", value)
+				}
+			}()
 			runTasks(2, 2, func(_, _ int) { panic(nil) })
 			t.Error("runTasks returned after panic")
 		}()

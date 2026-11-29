@@ -17,7 +17,7 @@ import (
 )
 
 // Literal records protect byte preservation, including payload and NaN bits.
-// The u128 oracle also checks word meaning independently of re-encoding.
+// Structured-key oracles check field meaning independently of re-encoding.
 func TestCanonicalRecordDecoding(t *testing.T) {
 	wide := make([]byte, 128)
 	for i := range wide {
@@ -37,7 +37,7 @@ func TestCanonicalRecordDecoding(t *testing.T) {
 		{"f64", 8, binary.LittleEndian.AppendUint64(nil, 0x7ff8000000000001)},
 		{"reverse_u64", 8, binary.LittleEndian.AppendUint64(nil, 0x800000000000000a)},
 		{"reverse_f64", 8, binary.LittleEndian.AppendUint64(nil, 0x8000000000000000)},
-		{"row_u32", 8, []byte{4, 3, 2, 1, 0, 0, 0, 0}},
+		{"row_u32", 8, []byte{4, 3, 2, 1, 8, 7, 6, 5}},
 		{"row_u64", 16, []byte{8, 7, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0}},
 		{"record128", 128, wide}, {"rec128_u64", 128, wide},
 		{"owned", 32, owned},
@@ -47,6 +47,11 @@ func TestCanonicalRecordDecoding(t *testing.T) {
 				decoded := decodeUint128(tc.data)
 				if decoded.Hi != 0x100f0e0d0c0b0a09 || decoded.Lo != 0x0807060504030201 {
 					t.Fatalf("decoded u128 words = %#v", decoded)
+				}
+			}
+			if tc.ty == "row_u32" {
+				if decoded := decodeRow32(tc.data); decoded != (row32{key: 0x01020304, index: 0x05060708}) {
+					t.Fatalf("decoded row_u32 fields = %#v", decoded)
 				}
 			}
 			source := recordInput{reader: bytes.NewReader(tc.data)}

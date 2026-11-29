@@ -20,5 +20,6 @@
 //
 // For fixed record and key widths, a serial call uses O(√n) workspace; the
 // Par functions use O(P√n) with P workers. Argsort functions also allocate
-// the returned indices, and [SortByCachedKey] caches one key per record.
+// the returned indices, and [SortByCachedKey] caches one encoded key and source
+// index per record.
 package tessera

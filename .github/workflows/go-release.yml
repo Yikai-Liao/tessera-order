@@ -68,13 +68,11 @@ jobs:
           version=$(jq -er .version "$RUNNER_TEMP/go-release.json")
           mkdir "$RUNNER_TEMP/go-release-consumer"
           cd "$RUNNER_TEMP/go-release-consumer"
-          go mod init example.test/tessera-release-consumer
-          for delay in 1 5 15; do
-            if go mod download -json "$module@$version" > download.json; then break; fi
+          # The Go tool owns version selection, proxy fetching and checksum validation.
+          printf 'module example.test/consumer\nrequire %s %s\n' "$module" "$version" > go.mod
+          printf 'package consumer\nimport "testing"\nimport tessera "%s"\nfunc TestSort(t *testing.T) { values := []uint64{3, 1, 2}; tessera.Sort(values); if values[0] != 1 { t.Fatal(values) } }\n' "$module" > consumer_test.go
+          for delay in 1 5 0; do
+            if go test -mod=mod ./...; then exit 0; fi
+            [ "$delay" != 0 ] || exit 1
             sleep "$delay"
           done
-          jq -e --arg path "$module" --arg version "$version" \
-            '.Path == $path and .Version == $version and (.Error | not) and (.Sum | startswith("h1:"))' download.json
-          go mod edit -require "$module@$version"
-          printf 'package consumer\nimport tessera "%s"\nvar _ = tessera.Sort[uint64]\n' "$module" > consumer.go
-          go test -mod=mod ./...

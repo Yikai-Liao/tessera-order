@@ -107,10 +107,11 @@ esac`,
     executable(
       "go",
       `printf '%s\\n' "$*" >> "$CALLS"
-case "$2" in
-download)
+case "$1" in
+test)
   if [ ! -e tried ]; then touch tried; exit 1; fi
-  printf '{"Path":"%s","Version":"%s","Sum":"h1:fixture"}\\n' "$MODULE" "$PROXY_VERSION";;
+  grep -q "^require $MODULE $PROXY_VERSION$" go.mod || exit 1
+  test -f consumer_test.go;;
 esac`,
     );
     executable("sleep", "exit 0");
@@ -143,8 +144,12 @@ esac`,
     bash("Request indexing and verify the public module", {});
     const calls = readFileSync(log, "utf8");
     assert.equal(calls.match(/release create/g)?.length, 1);
-    assert.equal(calls.match(/mod download/g)?.length, 2);
-    assert.ok(calls.includes(`${module}@v0.1.0`));
+    assert.equal(calls.match(/test -mod=mod/g)?.length, 2);
+    assert.ok(
+      readFileSync(join(directory, "go-release-consumer/go.mod"), "utf8").includes(
+        `require ${module} v0.1.0`,
+      ),
+    );
     rmSync(join(directory, "go-release-consumer"), { recursive: true });
     assert.throws(() =>
       bash("Request indexing and verify the public module", { PROXY_VERSION: "v1.0.0" }),

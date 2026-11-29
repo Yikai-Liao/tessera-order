@@ -48,7 +48,9 @@ pub(super) fn finishing_capacity<T>(len: usize, ordinary: usize) -> usize {
 pub(super) struct Scratch<T>(Vec<MaybeUninit<T>>);
 
 /// One stable counting pass: histogram, prefix sum, then scatter from `source`
-/// to `destination`. Returns the size of the largest bucket.
+/// to `destination`. Returns `(largest_bucket, total_outliers)`. When
+/// `outliers` is `Some(buf)`, records `(start, count)` for buckets exceeding
+/// `MSD_K3_CAP` up to `buf.len()` while still returning the total count.
 ///
 /// Without `E::DIRECT`, the histogram stores each record's bucket and the scatter
 /// reads it back, so a key function that changes its answer cannot send two
@@ -56,27 +58,28 @@ pub(super) struct Scratch<T>(Vec<MaybeUninit<T>>);
 ///
 /// # Safety
 ///
-/// - `0 < len <= Cursor::MAX`.
-/// - `source` holds `len` initialized records; `destination` has `len`
-///   writable slots in a separate allocation.
+/// - `0 < source.len() <= Cursor::MAX`.
+/// - `destination` has `source.len()` writable slots disjoint from `source`.
 /// - `cursor` has `MAX_DIGIT_BUCKETS` writable `Cursor` slots.
-/// - Without `E::DIRECT`, `bucket_ids` has `len` aligned `Cursor` slots
+/// - Without `E::DIRECT`, `bucket_ids` has `source.len()` aligned `Cursor` slots
 ///   disjoint from both record buffers and the cursor table.
 /// - If `key` panics, `destination` holds a partial copy that must be neither
 ///   read nor dropped.
 #[inline]
 unsafe fn counting_pass<T, E: Extract<T>>(
-    source: *const T,
+    source: &[T],
     destination: *mut T,
-    len: usize,
     digit: Digit,
     cursor: *mut Cursor,
     bucket_ids: *mut Cursor,
+    outliers: Option<&mut [MaybeUninit<(Cursor, Cursor)>]>,
     extractor: &mut E,
-) -> Cursor {
+) -> (Cursor, usize) {
     // SAFETY: the caller supplies initialized source records, disjoint writable
     // output and cursor/cache storage as specified by this function's contract.
     unsafe {
+        let len = source.len();
+        let src_ptr = source.as_ptr();
         let mask = digit.mask::<E::Value>();
         let shift = E::Value::from_usize(digit.shift);
         let buckets = 1usize << digit.width;
@@ -85,8 +88,8 @@ unsafe fn counting_pass<T, E: Extract<T>>(
             *cursor.add(slot) = 0;
         }
         for index in 0..len {
-            // SAFETY: the caller guarantees `len` initialized records.
-            let key = extractor.key(&*source.add(index));
+            // SAFETY: `index < len == source.len()`.
+            let key = extractor.key(&*src_ptr.add(index));
             let bucket = ((key & mask) >> shift).to_usize();
             if E::DIRECT.is_none() {
                 // SAFETY: the caller supplies len aligned Cursor slots.
@@ -98,9 +101,12 @@ unsafe fn counting_pass<T, E: Extract<T>>(
         }
         // SAFETY: the caller guarantees `buckets` writable cursor slots.
         let starts = core::slice::from_raw_parts_mut(cursor, buckets);
-        let largest = crate::engine::portable_simd::prefix_sum(starts);
+        let (largest, out_count) = match outliers {
+            Some(buf) => crate::engine::portable_simd::prefix_sum_and_outliers(starts, buf),
+            None => (crate::engine::portable_simd::prefix_sum(starts), 0),
+        };
         for index in 0..len {
-            let record = source.add(index);
+            let record = src_ptr.add(index);
             let bucket = if E::DIRECT.is_some() {
                 // Only sealed library encoders use the uncached path; their
                 // classification is deterministic and cannot panic.
@@ -117,7 +123,7 @@ unsafe fn counting_pass<T, E: Extract<T>>(
             // strictly below `len`.
             core::ptr::write(destination.add(slot as usize), core::ptr::read(record));
         }
-        largest
+        (largest, out_count)
     }
 }
 
@@ -277,14 +283,15 @@ impl<T> Scratch<T> {
             // re-evaluation whenever classification caching is disabled.
             largest = unsafe {
                 counting_pass::<T, E>(
-                    guard.source,
+                    core::slice::from_raw_parts(guard.source, len),
                     destination,
-                    len,
                     digit,
                     cursor,
                     bucket_ids,
+                    None,
                     extractor,
                 )
+                .0
             };
             // Only a completed pass makes its output the live record set.
             core::mem::swap(&mut guard.source, &mut destination);
@@ -307,52 +314,37 @@ impl<T> Scratch<T> {
             && (direct.can_finish_msd)()
         {
             const OUTLIER_CAP: usize = 512;
-            let mut outliers = MaybeUninit::<[(Cursor, Cursor); OUTLIER_CAP]>::uninit();
-            let (scratch, _) = self.reserve_scratch::<E>(len);
-            let cursor = counts.as_mut_ptr().cast::<Cursor>();
-            let buckets = 1usize << digit.width;
-            let mask = digit.mask::<E::Value>();
-            let shift = E::Value::from_usize(digit.shift);
-            // SAFETY: `counts` has `MAX_DIGIT_BUCKETS >= buckets` slots, `records`
-            // has `len` initialized elements, `scratch` is disjoint with `len`
-            // writable slots, and `E::DIRECT` guarantees deterministic panic-free
-            // key extraction over sealed `Copy` keys.
-            let (largest, out_count) = unsafe {
-                for slot in 0..buckets {
-                    *cursor.add(slot) = 0;
-                }
-                let src = records.as_ptr();
-                for index in 0..len {
-                    let key = extractor.key(&*src.add(index));
-                    let bucket = ((key & mask) >> shift).to_usize();
-                    *cursor.add(bucket) += 1;
-                }
-                let starts = core::slice::from_raw_parts_mut(cursor, buckets);
-                let out_slice = core::slice::from_raw_parts_mut(
-                    outliers.as_mut_ptr().cast::<(Cursor, Cursor)>(),
-                    OUTLIER_CAP,
-                );
-                let (largest, out_count) =
-                    crate::engine::portable_simd::prefix_sum_and_outliers(starts, out_slice);
-                for index in 0..len {
-                    let record = src.add(index);
-                    let bucket = ((extractor.key(&*record) & mask) >> shift).to_usize();
-                    let slot = *cursor.add(bucket);
-                    *cursor.add(bucket) = slot.wrapping_add(1);
-                    core::ptr::write(scratch.add(slot as usize), core::ptr::read(record));
-                }
-                (largest, out_count)
+            let mut outliers = [MaybeUninit::<(Cursor, Cursor)>::uninit(); OUTLIER_CAP];
+            let (scratch, bucket_ids) = self.reserve_scratch::<E>(len);
+            let tile = records.as_mut_ptr();
+            let mut guard = RestoreTile {
+                tile,
+                len,
+                source: tile,
             };
+            // SAFETY: `tile` holds `len` initialized sealed `Copy` keys, `scratch`
+            // is disjoint with `len` writable slots, and `counts` has `MAX_DIGIT_BUCKETS`
+            // writable `Cursor` slots.
+            let (largest, out_count) = unsafe {
+                counting_pass::<T, E>(
+                    records,
+                    scratch,
+                    digit,
+                    counts.as_mut_ptr().cast::<Cursor>(),
+                    bucket_ids,
+                    Some(&mut outliers),
+                    extractor,
+                )
+            };
+            guard.source = scratch;
             if largest <= 1 {
-                // SAFETY: `scratch` holds all `len` initialized records disjoint from `records`.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(scratch, records.as_mut_ptr(), len);
-                }
                 return;
             }
             if out_count <= OUTLIER_CAP {
-                // SAFETY: `scratch` holds `len` initialized records disjoint from `records`,
-                // and `prefix_sum_and_outliers` initialized `outliers[..out_count]`.
+                // SAFETY: `counting_pass` initialized all `len` slots of `scratch`
+                // (disjoint from `records`), and `prefix_sum_and_outliers` initialized
+                // `outliers[..out_count]`. `E::DIRECT` guarantees `T` is a sealed `Copy`
+                // key, so `records` remains initialized and safe to borrow mutably.
                 let (scratch_slice, out_slice) = unsafe {
                     (
                         core::slice::from_raw_parts(scratch, len),
@@ -364,6 +356,8 @@ impl<T> Scratch<T> {
                 };
                 if let Some(handled_cap) = (direct.finish_msd_k3)(scratch_slice, records, out_slice)
                 {
+                    guard.source = tile;
+                    drop(guard);
                     if largest as usize > handled_cap {
                         let candidate = varying & !digit.mask::<E::Value>().to_u128();
                         for &(start, count) in out_slice {
@@ -380,10 +374,7 @@ impl<T> Scratch<T> {
                     return;
                 }
             }
-            // SAFETY: `scratch` holds all `len` initialized records disjoint from `records`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(scratch, records.as_mut_ptr(), len);
-            }
+            drop(guard);
             largest
         } else {
             let largest = self.counting_passes(records, &[digit], &mut counts, extractor);

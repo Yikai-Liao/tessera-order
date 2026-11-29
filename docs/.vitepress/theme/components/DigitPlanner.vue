@@ -37,7 +37,7 @@ const tileLeafReason = computed(() => {
     return "At most two flat passes finish this tile; their split minimizes table slots.";
   }
   return simdMsd.value
-    ? "One top-digit partition exposes child variation. Direct-key SIMD finishing is a whole-tile option only when every bucket fits within the overlap limit; if any bucket exceeds it, buckets finish ordinarily by insertion or nested tile plans."
+    ? "One top-digit partition exposes child variation. Direct-key SIMD finishing runs a fixed three-phase K=3 sweep from scratch into the tile (streaming when the tile holds at least 8 * lanes records, otherwise copying first) and finishes up to 512 outlier buckets via register bitonic networks or ordinary child plans; exceeding 512 outliers falls back to ordinary finishing."
     : "One top-digit partition exposes child variation, and each bucket finishes ordinarily by insertion or nested tile plans with SIMD finishing unavailable.";
 });
 /** Fixed windows of the full width from the top bit down, for comparison. */
@@ -69,7 +69,7 @@ const xOf = (bit: number) => LEFT + (BITS - 1 - bit) * CW;
       </label>
       <label>
         <input v-model="simdMsd" type="checkbox" />
-        Direct-key SIMD MSD (8+ lanes)
+        Direct-key SIMD MSD (4+ lanes)
       </label>
       <span>Presets:</span>
       <button v-for="[name, mask] in presets" :key="name" type="button" class="preset" @click="varying = mask">

@@ -562,25 +562,27 @@ fn insertion_sort_simd<K: RadixKey>(keys: &mut [K], budget: usize) -> Option<usi
 /// tracking the maximum count with one SIMD max per chunk.
 /// Counting passes bound the total count by `u16::MAX`, so every start fits.
 pub(crate) fn prefix_sum(counts: &mut [u16]) -> u16 {
-    dispatch!(Level::new(), simd => prefix_sum_with(simd, counts))
+    dispatch!(Level::new(), simd => prefix_sum_core::<_, false>(simd, counts, &mut []).0)
 }
 
-/// Converts per-bucket counts to starts in place while recording `(start, count)`
-/// for every bucket whose count exceeds [`MSD_K3_CAP`]. Returns `(largest, total_outliers)`.
-/// When `total_outliers > outliers.len()`, only the first `outliers.len()` entries
-/// are written and the caller falls back to full bucket finishing.
+/// Converts per-bucket counts to starts in place while writing `(start, count)`
+/// into `outliers` for every bucket whose count exceeds [`MSD_K3_CAP`].
+/// Returns `(largest, total_outliers)`. When `total_outliers <= outliers.len()`,
+/// `outliers[..total_outliers]` is initialized; when `total_outliers > outliers.len()`,
+/// only `outliers[..outliers.len()]` is initialized and the caller falls back to
+/// full bucket finishing.
 pub(crate) fn prefix_sum_and_outliers(
     counts: &mut [u16],
-    outliers: &mut [(u16, u16)],
+    outliers: &mut [core::mem::MaybeUninit<(u16, u16)>],
 ) -> (u16, usize) {
-    dispatch!(Level::new(), simd => prefix_sum_and_outliers_with(simd, counts, outliers))
+    dispatch!(Level::new(), simd => prefix_sum_core::<_, true>(simd, counts, outliers))
 }
 
 #[inline(always)]
-fn prefix_sum_and_outliers_with<S: Simd>(
+fn prefix_sum_core<S: Simd, const RECORD_OUTLIERS: bool>(
     simd: S,
     counts: &mut [u16],
-    outliers: &mut [(u16, u16)],
+    outliers: &mut [core::mem::MaybeUninit<(u16, u16)>],
 ) -> (u16, usize) {
     const SHIFT1: [u8; 16] = [0xFF, 0xFF, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
     const SHIFT2: [u8; 16] = [0xFF, 0xFF, 0xFF, 0xFF, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
@@ -603,21 +605,25 @@ fn prefix_sum_and_outliers_with<S: Simd>(
     for chunk in chunks {
         let raw = u16x8::<S>::from_slice(simd, chunk);
         max_vec = max_vec.max(raw);
-        let gt_mask = raw.simd_gt(cap_v).to_bitmask();
+        let gt_mask = if RECORD_OUTLIERS {
+            raw.simd_gt(cap_v).to_bitmask()
+        } else {
+            0
+        };
         let mut scan = raw + raw.swizzle_dyn_precise(shift1);
         scan = scan + scan.swizzle_dyn_precise(shift2);
         scan = scan + scan.swizzle_dyn_precise(shift4);
         let starts = scan.swizzle_dyn_precise(shift1) + carry;
         starts.store_slice(chunk);
         carry += scan.swizzle_dyn_precise(last);
-        if gt_mask != 0 {
+        if RECORD_OUTLIERS && gt_mask != 0 {
             let mut bits = gt_mask;
             let raw_arr = raw.to_array();
             while bits != 0 {
                 let lane = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 if out_len < out_cap {
-                    outliers[out_len] = (chunk[lane], raw_arr[lane]);
+                    outliers[out_len].write((chunk[lane], raw_arr[lane]));
                 }
                 out_len += 1;
             }
@@ -628,9 +634,9 @@ fn prefix_sum_and_outliers_with<S: Simd>(
     for slot in remainder {
         let count = *slot;
         largest = largest.max(count);
-        if count > MSD_K3_CAP {
+        if RECORD_OUTLIERS && count > MSD_K3_CAP {
             if out_len < out_cap {
-                outliers[out_len] = (offset, count);
+                outliers[out_len].write((offset, count));
             }
             out_len += 1;
         }
@@ -638,44 +644,6 @@ fn prefix_sum_and_outliers_with<S: Simd>(
         offset = offset.wrapping_add(count);
     }
     (largest, out_len)
-}
-
-#[inline(always)]
-fn prefix_sum_with<S: Simd>(simd: S, counts: &mut [u16]) -> u16 {
-    const SHIFT1: [u8; 16] = [0xFF, 0xFF, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
-    const SHIFT2: [u8; 16] = [0xFF, 0xFF, 0xFF, 0xFF, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
-    const SHIFT4: [u8; 16] = [
-        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 1, 2, 3, 4, 5, 6, 7,
-    ];
-    const LAST: [u8; 16] = [
-        14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15,
-    ];
-    let shift1 = u8x16::<S>::from_slice(simd, &SHIFT1);
-    let shift2 = u8x16::<S>::from_slice(simd, &SHIFT2);
-    let shift4 = u8x16::<S>::from_slice(simd, &SHIFT4);
-    let last = u8x16::<S>::from_slice(simd, &LAST);
-    let mut carry = u16x8::<S>::splat(simd, 0);
-    let mut max_vec = u16x8::<S>::splat(simd, 0);
-    let (chunks, remainder) = counts.as_chunks_mut::<8>();
-    for chunk in chunks {
-        let raw = u16x8::<S>::from_slice(simd, chunk);
-        max_vec = max_vec.max(raw);
-        let mut scan = raw + raw.swizzle_dyn_precise(shift1);
-        scan = scan + scan.swizzle_dyn_precise(shift2);
-        scan = scan + scan.swizzle_dyn_precise(shift4);
-        let starts = scan.swizzle_dyn_precise(shift1) + carry;
-        starts.store_slice(chunk);
-        carry += scan.swizzle_dyn_precise(last);
-    }
-    let mut largest = max_vec.reduce_max();
-    let mut offset = carry.to_array()[0];
-    for slot in remainder {
-        let count = *slot;
-        largest = largest.max(count);
-        *slot = offset;
-        offset = offset.wrapping_add(count);
-    }
-    largest
 }
 
 /// Confirms ascending direct keys after an already encoded predecessor.
@@ -1194,7 +1162,7 @@ mod tests {
                     .collect();
                 for level in [Level::baseline(), Level::new()] {
                     let mut actual = counts.clone();
-                    let largest = dispatch!(level, simd => prefix_sum_with(simd, &mut actual));
+                    let largest = dispatch!(level, simd => prefix_sum_core::<_, false>(simd, &mut actual, &mut []).0);
                     assert_eq!(
                         actual, expected,
                         "level={level:?} len={length} shape={shape}"
@@ -1310,7 +1278,13 @@ mod tests {
         if eligible {
             expected.sort();
         }
-        let mut dst = src.to_vec();
+        // Seed `dst` independently of `src` so short eligible tiles must actually
+        // transfer records from `src`, and declined calls must leave `dst` intact.
+        let mut dst: Vec<K> = src.iter().rev().copied().collect();
+        if dst.len() >= 2 {
+            dst.rotate_left(1);
+        }
+        let original_dst = encoded(&dst);
         let result = dispatch!(level, simd => finish_msd_k3_with(simd, src, &mut dst, outliers));
         assert_eq!(
             result.is_some(),
@@ -1323,7 +1297,7 @@ mod tests {
         if eligible {
             assert_eq!(encoded(&dst), expected);
         } else {
-            assert_eq!(encoded(&dst), encoded(src));
+            assert_eq!(encoded(&dst), original_dst);
         }
     }
 
@@ -1413,17 +1387,24 @@ mod tests {
                 expected_starts.push(offset);
                 offset = offset.wrapping_add(c);
             }
-            for level in msd_levels() {
-                let mut actual = counts.clone();
-                let mut out_buf = vec![(0u16, 0u16); length];
-                let (largest, total) = dispatch!(
-                    level,
-                    simd => prefix_sum_and_outliers_with(simd, &mut actual, &mut out_buf)
-                );
-                assert_eq!(actual, expected_starts);
-                assert_eq!(largest, expected_max);
-                assert_eq!(total, expected_outliers.len());
-                assert_eq!(&out_buf[..total], expected_outliers.as_slice());
+            for cap in [length, 3, 0] {
+                for level in msd_levels() {
+                    let mut actual = counts.clone();
+                    let mut out_buf = vec![core::mem::MaybeUninit::<(u16, u16)>::uninit(); cap];
+                    let (largest, total) = dispatch!(
+                        level,
+                        simd => prefix_sum_core::<_, true>(simd, &mut actual, &mut out_buf)
+                    );
+                    assert_eq!(actual, expected_starts);
+                    assert_eq!(largest, expected_max);
+                    assert_eq!(total, expected_outliers.len());
+                    let stored = total.min(cap);
+                    // SAFETY: `prefix_sum_core` initializes `out_buf[..total.min(cap)]`.
+                    let recorded = unsafe {
+                        core::slice::from_raw_parts(out_buf.as_ptr().cast::<(u16, u16)>(), stored)
+                    };
+                    assert_eq!(recorded, &expected_outliers[..stored]);
+                }
             }
         }
     }

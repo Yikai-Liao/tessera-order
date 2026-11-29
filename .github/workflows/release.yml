@@ -55,9 +55,13 @@ jobs:
           name: python-release-notes
           path: ${{ runner.temp }}/release-notes
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
       - name: Create Python release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$RELEASE_TAG" dist/* --verify-tag --latest=false --title "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes/release-notes.md"
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" dist/* --verify-tag --latest=false --title "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes/release-notes.md"
+          fi

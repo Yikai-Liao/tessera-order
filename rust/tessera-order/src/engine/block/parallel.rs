@@ -119,7 +119,7 @@ fn scatter_shard<'a, 'w, T, C: Classify<T>>(
 /// and optional serial execution under Miri.
 #[cfg(test)]
 #[expect(clippy::too_many_arguments, reason = "test geometry helper")]
-pub(super) fn partition_for_test<'records, T: Send, C: Classify<T> + Clone + Send>(
+pub(crate) fn partition_for_test<'records, T: Send, C: Classify<T> + Clone + Send>(
     records: &'records mut [T],
     radix: usize,
     classifier: C,

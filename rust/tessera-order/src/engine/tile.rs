@@ -34,14 +34,19 @@ pub(super) fn capacity<T>(tile_bytes: usize) -> usize {
 const FINISH_TILE_BYTES: usize = 1024 * 1024;
 
 /// Enlarges capacity only when the whole child fits both the byte budget and
-/// the cursor representation. Larger nodes keep ordinary descendant tiles.
+/// the cursor representation, and — when finishing chooses an MSD pass — fits
+/// the `2 * MAX_DIGIT_BUCKETS` admission heuristic derived from the maximum
+/// cursor-table size. That cap does not guarantee per-bucket occupancy (sparse
+/// digits may choose a narrower window); it sends oversized MSD children back
+/// to ordinary descendant tiles while keeping flat 1–2 pass LSD children up to
+/// `FINISH_TILE_BYTES`.
 #[cfg(feature = "rayon")]
-pub(super) fn finishing_capacity<T>(len: usize, ordinary: usize) -> usize {
-    if len <= capacity::<T>(FINISH_TILE_BYTES) {
-        ordinary.max(len)
-    } else {
-        ordinary
-    }
+pub(super) fn finishing_capacity<T>(len: usize, candidate: u128, ordinary: usize) -> usize {
+    let fits = len <= capacity::<T>(FINISH_TILE_BYTES)
+        && (len <= 2 * MAX_DIGIT_BUCKETS
+            || candidate == 0
+            || !matches!(plan_tile::<T>(len, candidate, false), TilePlan::Msd(_)));
+    if fits { ordinary.max(len) } else { ordinary }
 }
 
 /// Reusable record scratch; each sort restores its complete record set before return.
@@ -366,13 +371,31 @@ mod tests {
         fn check<T>() {
             let ordinary = capacity::<T>(crate::engine::thresholds::TILE_BYTES);
             let limit = capacity::<T>(FINISH_TILE_BYTES);
-            for len in [0, ordinary, ordinary + 1, limit, limit + 1] {
-                let expected = if len <= limit {
+            let msd_limit = limit.min(2 * MAX_DIGIT_BUCKETS);
+            for len in [
+                0,
+                ordinary,
+                ordinary + 1,
+                msd_limit,
+                msd_limit + 1,
+                limit,
+                limit + 1,
+            ] {
+                let expected_flat = if len <= limit {
                     ordinary.max(len)
                 } else {
                     ordinary
                 };
-                assert_eq!(finishing_capacity::<T>(len, ordinary), expected);
+                assert_eq!(finishing_capacity::<T>(len, 0xff, ordinary), expected_flat);
+                let expected_msd = if len <= msd_limit {
+                    ordinary.max(len)
+                } else {
+                    ordinary
+                };
+                assert_eq!(
+                    finishing_capacity::<T>(len, u64::MAX as u128, ordinary),
+                    expected_msd
+                );
             }
         }
         check::<u64>();

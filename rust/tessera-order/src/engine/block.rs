@@ -57,6 +57,8 @@ pub(crate) const MAX_RADIX_BITS: usize = 12;
 mod finish;
 #[cfg(feature = "rayon")]
 mod parallel;
+#[cfg(all(test, feature = "rayon"))]
+pub(crate) use parallel::partition_for_test;
 #[cfg(feature = "rayon")]
 pub(crate) use parallel::partition_parallel;
 

@@ -185,23 +185,24 @@ fn refine_with_tile_bytes<T, E: Extract<T>>(
     {
         return;
     }
-    dispatch_root(records, extractor, tile_len, required);
+    let Some(varying) = prepare::<_, _>(records, &mut extractor, tile_len) else {
+        return;
+    };
+    dispatch_root(records, extractor, varying, tile_len, required);
 }
 
-/// Runs root preparation, allocates reusable scratch lazily, and narrows a
-/// 128-bit key through one `KeyHalf` when only one 64-bit half varies.
+/// Allocates reusable scratch lazily, and narrows a 128-bit key through one
+/// `KeyHalf` when only one 64-bit half varies.
 #[inline(always)]
 fn dispatch_root<T, E: Extract<T>, R>(
     records: &mut [T],
     mut extractor: E,
+    varying: u128,
     tile_len: usize,
     runner: R,
 ) where
     R: RefineRoot<T, E> + RefineRoot<T, KeyHalf<E, 0>> + RefineRoot<T, KeyHalf<E, 64>>,
 {
-    let Some(varying) = prepare::<_, _>(records, &mut extractor, tile_len) else {
-        return;
-    };
     let scratch = &mut Workspace::new();
     // Keep the existing narrow kernels when only one half of a 128-bit key varies.
     if E::Value::BITS > 64 {
@@ -378,16 +379,15 @@ const ORDER_SAMPLE_MIN_STRIDE: usize = 128;
 /// and could save at most part of one short scan.
 const ORDER_SAMPLE_MIN_LEN: usize = 8192;
 
-/// Confirms short inputs directly; larger inputs sample adjacent pairs before
-/// confirming candidate order with a full scan.
-#[inline(never)]
-fn probe_order<T, E: Extract<T>>(records: &[T], extractor: &mut E) -> Order {
+/// Samples strided adjacent pairs on large inputs; returns `None` when a full
+/// confirmation scan is needed.
+#[inline(always)]
+fn sample_order_pairs<T, E: Extract<T>>(records: &[T], extractor: &mut E) -> Option<Order> {
     if records.len() < ORDER_SAMPLE_MIN_LEN {
-        return confirm_order(records, extractor);
+        return None;
     }
     let stride = (records.len() / ORDER_SAMPLES).max(ORDER_SAMPLE_MIN_STRIDE);
-    let mut ascending = true;
-    let mut descending = true;
+    let (mut ascending, mut descending) = (true, true);
     for index in (stride..records.len()).step_by(stride) {
         // SAFETY: the range starts at `stride >= 1`, so `index - 1` is in bounds.
         let before = extractor.key(unsafe { records.get_unchecked(index - 1) });
@@ -396,13 +396,17 @@ fn probe_order<T, E: Extract<T>>(records: &[T], extractor: &mut E) -> Order {
         ascending &= before <= after;
         descending &= before >= after;
         if !ascending && !descending {
-            return Order::Unsorted;
+            return Some(Order::Unsorted);
         }
     }
-    if ascending && descending {
-        return Order::Flat;
-    }
-    confirm_order(records, extractor)
+    (ascending && descending).then_some(Order::Flat)
+}
+
+/// Confirms short inputs directly; larger inputs sample adjacent pairs before
+/// confirming candidate order with a full scan.
+#[inline(never)]
+fn probe_order<T, E: Extract<T>>(records: &[T], extractor: &mut E) -> Order {
+    sample_order_pairs(records, extractor).unwrap_or_else(|| confirm_order(records, extractor))
 }
 
 /// Rejects a mixed prefix, then confirms one direction while preserving strictness.

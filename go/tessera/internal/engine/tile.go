@@ -14,25 +14,18 @@ func reserve[T any](storage []T, length int) []T {
 	return storage[:length]
 }
 
-// Histogram caches callback classifications. Scatter calls only sealed direct
-// encoders, whose classifications cannot change between passes.
+// Classify once per pass for every key family. The scatter reuses those IDs,
+// avoiding another callback through Go's encoded-key binding.
 func countingPass[T any](source, destination []T, digit Digit, cursor, ids []uint16, e *extractor[T]) uint16 {
 	clear(cursor)
 	for i := range source {
 		bucket := keyDigit(e.get(&source[i]), digit)
-		if !e.direct {
-			ids[i] = uint16(bucket)
-		}
+		ids[i] = uint16(bucket)
 		cursor[bucket]++
 	}
 	largest := prefixSum(cursor)
 	for i := range source {
-		var bucket int
-		if e.direct {
-			bucket = keyDigit(e.get(&source[i]), digit)
-		} else {
-			bucket = int(ids[i])
-		}
+		bucket := int(ids[i])
 		slot := cursor[bucket]
 		cursor[bucket]++
 		destination[slot] = source[i]
@@ -44,9 +37,7 @@ func countingPass[T any](source, destination []T, digit Digit, cursor, ids []uin
 // leaves the result in scratch, so copy it back on normal completion.
 func countingPasses[T any](scratch *tileScratch[T], records []T, digits []Digit, counts *[maxDigitBuckets]uint16, e *extractor[T]) uint16 {
 	scratch.records = reserve(scratch.records, len(records))
-	if !e.direct {
-		scratch.ids = reserve(scratch.ids, len(records))
-	}
+	scratch.ids = reserve(scratch.ids, len(records))
 	source, destination := records, scratch.records
 	var largest uint16
 	for i := len(digits) - 1; i >= 0; i-- {

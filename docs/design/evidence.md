@@ -217,7 +217,7 @@ Evaluated against the merged source-ledger engine; [ROADMAP.md](../../ROADMAP.md
 | T2 | MSD-only tile finishing | **Rejected** ([#138](https://github.com/Yikai-Liao/tessera-order/pull/138)); see [above](#rejected-or-on-hold). |
 | X1/X2 | Reconstruct direct keys from counts; single `Extract::DIRECT` fact | **Done** ([#146](https://github.com/Yikai-Liao/tessera-order/pull/146), −0.3% hosted; solo `u64/random/1000` +7.4% alert unreproduced locally or on rerun). See below. |
 | P4 | In-place `Partition` directory; retire `ends` pool | **Done** ([#144](https://github.com/Yikai-Liao/tessera-order/pull/144), −0.3% hosted). Returning `Vec<usize>` avoids stacking parent+child block scratch during compaction callbacks. |
-| P5 | Deferred parallel child continuation | **Shipped.** Oversized unfinished children (`> max(len / shards, MIN_PARALLEL_BYTES / size_of::<T>(), 4 * tile_len)`) skip the movement callback and continue sequentially after parent scratch drops; see resource model below. |
+| P5 | Deferred parallel child continuation | **Shipped.** Oversized unfinished children skip the movement callback and continue sequentially after parent scratch drops ([parallel root completion](engine.md#parallel-root-completion)); see resource model below. |
 
 #### Equality digit consumes the top bit
 
@@ -229,7 +229,7 @@ Sealed `RadixKey` encodings are bitwise bijections (preserving NaN payloads, sig
 
 #### P5: Recursive parallel nodes
 
-A restricted schedule stays within O(P√n) space: finish balanced siblings in the movement callbacks, join all parent jobs, drop the extra shard `local_buffers`, the ledger and the finisher `pool` while reusing shard 0's single `Buffers`, and then continue sequentially in DFS order on each deferred oversized unfinished child (`<= shards - 1` children per level with `len > max(len / shards, MIN_PARALLEL_BYTES / size_of::<T>(), 4 * tile_len)`), retaining only `ends: Vec<usize>` (`<= R` entries per level) and candidate masks across transitions. Key-width depth (N6) bounds recursion depth (`<= 128`) and retained boundary vectors (`O(W·R)`), only one parallel phase is live per public invocation, and no lock or permit spans user code; broader concurrent frontiers would need a new space proof.
+A restricted schedule stays within O(P√n) space: finish balanced siblings in the movement callbacks, join all parent jobs, drop the extra shard `local_buffers`, the ledger and the finisher `pool` while reusing shard 0's single `Buffers`, and then continue sequentially in DFS order on each deferred unfinished child chosen by [parallel root completion](engine.md#parallel-root-completion). Because every deferred child exceeds `len / shards`, at most `shards - 1` children defer per level, retaining only `ends: Vec<usize>` (`<= R` entries per level) and candidate masks across transitions. Key-width depth (N6) bounds recursion depth (`<= 128`) and retained boundary vectors (`O(W·R)`), only one parallel phase is live per public invocation, and no lock or permit spans user code; broader concurrent frontiers would need a new space proof.
 
 #### Structural acceptance needs calibration
 

@@ -57,6 +57,8 @@ pub(crate) const MAX_RADIX_BITS: usize = 12;
 mod finish;
 #[cfg(feature = "rayon")]
 mod parallel;
+#[cfg(all(test, feature = "rayon"))]
+pub(crate) use parallel::partition_for_test;
 #[cfg(feature = "rayon")]
 pub(crate) use parallel::partition_parallel;
 
@@ -113,18 +115,6 @@ pub(super) fn block_size(
     let balanced = balanced_size(len, record_bytes, buckets, directory_bytes);
     let floors = (BLOCK_BYTES_FLOOR / record_bytes).max(BLOCK_RECORDS_FLOOR);
     balanced.saturating_mul(BLOCK_SCALE).max(floors).max(1)
-}
-
-/// Widest radix in bits whose sharded double-buffered block-floor scratch fits
-/// within half of `len` records; unsharded nodes (`shards <= 1`) are uncapped.
-pub(crate) fn max_sharded_bits(len: usize, record_bytes: usize, shards: usize) -> usize {
-    if shards <= 1 {
-        return usize::MAX;
-    }
-    let floor = (BLOCK_BYTES_FLOOR / record_bytes.max(1)).max(BLOCK_RECORDS_FLOOR);
-    (len / shards.saturating_mul(4 * floor).max(1))
-        .checked_ilog2()
-        .unwrap_or(0) as usize
 }
 
 /// Solves `ceil(sqrt(d n / (2 B s)))` for `B` scratch buckets and `d` directory
@@ -880,23 +870,6 @@ mod tests {
                         balanced_block_size_integer(len, record_bytes, radix),
                         "len {len}, {record_bytes}-byte records, {radix} bits"
                     );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn max_sharded_bits_bounds_block_floor_scratch() {
-        assert_eq!(max_sharded_bits(1_000, 8, 1), usize::MAX);
-        for record_bytes in [4, 8, 24, 128] {
-            let floor = (BLOCK_BYTES_FLOOR / record_bytes).max(BLOCK_RECORDS_FLOOR);
-            for shards in [2, 4, 8] {
-                for len in [10_000, 1_000_000, 10_000_000] {
-                    let bits = max_sharded_bits(len, record_bytes, shards);
-                    if bits > 0 {
-                        assert!(2 * shards * (1usize << bits) * floor <= len / 2);
-                    }
-                    assert!(2 * shards * (1usize << (bits + 1)) * floor > len / 2);
                 }
             }
         }

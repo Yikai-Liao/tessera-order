@@ -13,7 +13,10 @@ const MIN_PARALLEL_BYTES: usize = 1 << 20;
 const MIN_TASK_BYTES: usize = 256 * 1024;
 
 /// Sorts large inputs by handing complete root buckets to Rayon's current pool.
-pub(crate) fn sort<T: Send, E: Extract<T> + Clone + Send + Sync>(records: &mut [T], extractor: E) {
+pub(crate) fn sort<T: Send, E: Extract<T> + Clone + Send + Sync>(
+    records: &mut [T],
+    mut extractor: E,
+) {
     let record_bytes = core::mem::size_of::<T>();
     let bytes = records.len().saturating_mul(record_bytes);
     if records.len() < 2 || record_bytes == 0 {
@@ -24,7 +27,11 @@ pub(crate) fn sort<T: Send, E: Extract<T> + Clone + Send + Sync>(records: &mut [
         return;
     }
     let tile_len = tile_capacity::<T>(TILE_BYTES);
-    dispatch_root(records, extractor, tile_len, ParallelRoot);
+    if let Some(varying) =
+        prepare_parallel::<true, _, _>(records, E::KEY_MASK, &mut extractor, tile_len)
+    {
+        dispatch_root(records, extractor, varying, tile_len, ParallelRoot);
+    }
 }
 
 struct ParallelRoot;
@@ -44,13 +51,8 @@ pub(crate) fn argsort<T: Sync, K: RadixKey>(
     }
     let indexed = ByKey(|i: &usize| key(&values[*i]));
     let mut extract = ByKey(&key);
-    let sampled = probe_order::<Requirement, _, _, _>(values, &mut extract);
-    let varying = match resolve_varying::<Requirement, _, _, _>(
-        values,
-        sampled,
-        K::VARYING_MASK,
-        &mut extract,
-    ) {
+    let sampled = probe_order(values, &mut extract);
+    let varying = match resolve_varying(values, sampled, K::VARYING_MASK, &mut extract) {
         Ok(varying) => varying,
         Err(order) => {
             let mut out: Vec<usize> = (0..len).into_par_iter().collect();
@@ -190,63 +192,92 @@ fn reverse_pair<T: Send>(a: &mut [T], b: &mut [T], leaf: usize) {
     }
 }
 
-impl<T: Send, E: Extract<T> + Clone + Send + Sync> ScanOrder<T, E, &mut [T]> for ParallelRoot {
-    /// Confirms monotonic order via recursive bisection over disjoint `&mut [T]`
-    /// leaves (requiring only `T: Send`), reusing serial `confirm_order`. Only
-    /// runs after `probe_order` passes, on flat-sampled nonconstant slices, or
-    /// below `ORDER_SAMPLE_MIN_LEN`; extra reads past a serial early exit are
-    /// bounded by at most one full parallel pass (`<= records.len()`).
-    fn confirm_order(records: &mut [T], extractor: &mut E) -> Order {
-        fn run<T: Send, E: Extract<T> + Clone + Send + Sync>(
-            s: &mut [T],
-            ext: &E,
-            leaf: usize,
-        ) -> Option<(bool, bool, bool, E::Value, E::Value)> {
-            if s.len() > leaf {
-                let (l, r) = s.split_at_mut(s.len() / 2);
-                let (Some((a1, d1, s1, f1, l1)), Some((a2, d2, s2, f2, l2))) =
-                    rayon::join(|| run(l, ext, leaf), || run(r, ext, leaf))
-                else {
-                    return None;
-                };
-                let (asc, desc) = (a1 && a2 && l1 <= f2, d1 && d2 && l1 >= f2);
-                return (asc || desc).then_some((asc, desc, s1 && s2 && l1 > f2, f1, l2));
-            }
-            let mut e = ext.clone();
-            let (f, l) = (e.key(&s[0]), e.key(&s[s.len() - 1]));
-            match confirm_order(s, &mut e) {
-                Order::Ascending => Some((true, f == l, s.len() == 1, f, l)),
-                Order::Descending { strict } => Some((f == l, true, strict, f, l)),
-                _ => None,
-            }
-        }
-        let leaf = (MIN_TASK_BYTES / core::mem::size_of::<T>().max(1)).max(2);
-        match run(records, extractor, leaf) {
-            Some((true, _, _, _, _)) => Order::Ascending,
-            Some((_, true, strict, _, _)) => Order::Descending { strict },
-            _ => Order::Unsorted,
-        }
-    }
+type Confirm<V> = Option<(bool, bool, bool, V, V)>;
 
-    fn scan_varying(records: &mut &mut [T], candidate: u128, extractor: &mut E) -> u128 {
-        scan_varying_waves(records, candidate, extractor.clone(), |e, r| e.key(r)).0
+/// Confirms monotonic order via recursive bisection over disjoint `&mut [T]`
+/// leaves (requiring only `T: Send`), reusing serial `confirm_order`. Only runs
+/// after strided pair sampling passes, on flat-sampled nonconstant slices, or
+/// below `ORDER_SAMPLE_MIN_LEN`; extra reads past a serial early exit are
+/// bounded by one parallel pass plus two boundary key reads per confirmed leaf
+/// (`<= records.len() + 2 * leaves`).
+fn confirm_order_parallel<T: Send, E: Extract<T> + Clone + Send + Sync>(
+    records: &mut [T],
+    extractor: &mut E,
+) -> Order {
+    fn run<T: Send, E: Extract<T> + Clone + Send + Sync>(
+        s: &mut [T],
+        ext: &E,
+        leaf: usize,
+    ) -> Confirm<E::Value> {
+        if s.len() > leaf {
+            let (l, r) = s.split_at_mut(s.len() / 2);
+            let (Some((a1, d1, s1, f1, l1)), Some((a2, d2, s2, f2, l2))) =
+                rayon::join(|| run(l, ext, leaf), || run(r, ext, leaf))
+            else {
+                return None;
+            };
+            let (asc, desc) = (a1 && a2 && l1 <= f2, d1 && d2 && l1 >= f2);
+            return (asc || desc).then_some((asc, desc, s1 && s2 && l1 > f2, f1, l2));
+        }
+        let mut e = ext.clone();
+        let order = confirm_order(s, &mut e);
+        if order == Order::Unsorted {
+            return None;
+        }
+        let (f, l) = (e.key(&s[0]), e.key(&s[s.len() - 1]));
+        match order {
+            Order::Ascending => Some((true, f == l, s.len() == 1, f, l)),
+            Order::Descending { strict } => Some((f == l, true, strict, f, l)),
+            _ => None,
+        }
     }
+    let leaf = (MIN_TASK_BYTES / core::mem::size_of::<T>().max(1)).max(2);
+    match run(records, extractor, leaf) {
+        Some((true, _, _, _, _)) => Order::Ascending,
+        Some((_, true, strict, _, _)) => Order::Descending { strict },
+        _ => Order::Unsorted,
+    }
+}
+
+/// Parallel preparation matching serial `prepare_slice` without perturbing
+/// serial `prepare`/`probe_order` IR (see `evidence.md` #290).
+fn prepare_parallel<const ROOT: bool, T: Send, E: Extract<T> + Clone + Send + Sync>(
+    records: &mut [T],
+    candidate: u128,
+    extractor: &mut E,
+    tile_len: usize,
+) -> Option<u128> {
+    let mut order = sample_order_pairs(records, extractor)
+        .unwrap_or_else(|| confirm_order_parallel(records, extractor));
+    if ROOT && order == Order::Unsorted && insertion_probe(records, extractor, tile_len) {
+        return None;
+    }
+    if matches!(order, Order::Unsorted | Order::Flat) {
+        let varying = scan_varying_waves(records, candidate, extractor.clone(), |e, r| e.key(r)).0;
+        if varying == 0 {
+            return None;
+        }
+        if order == Order::Flat {
+            order = confirm_order_parallel(records, extractor);
+        }
+        if matches!(order, Order::Unsorted | Order::Flat) {
+            return Some(varying);
+        }
+    }
+    if order == (Order::Descending { strict: true }) {
+        let half = records.len() / 2;
+        let (left, right) = records.split_at_mut(half);
+        let skip = right.len() - half;
+        reverse_pair(left, &mut right[skip..], tile_len);
+    } else {
+        finish_ordered(records, order, extractor);
+    }
+    None
 }
 
 impl<T: Send, E: Extract<T> + Clone + Send + Sync> RefineRoot<T, E> for ParallelRoot {
     fn refine(self, sorter: &mut Sorter<'_, T, E>, records: &mut [T], varying: u128) {
         sorter.sort_root(records, varying, Requirement::All);
-    }
-    fn finish_ordered(records: &mut [T], order: Order, extractor: &mut E, tile_len: usize) {
-        match order {
-            Order::Descending { strict: true } => {
-                let half = records.len() / 2;
-                let (left, right) = records.split_at_mut(half);
-                let skip = right.len() - half;
-                reverse_pair(left, &mut right[skip..], tile_len);
-            }
-            other => finish_ordered(records, other, extractor),
-        }
     }
 }
 
@@ -260,7 +291,7 @@ impl<T: Send, E: Extract<T> + Clone + Send + Sync> Sorter<'_, T, E> {
             return;
         }
         let shards = rayon::current_num_threads().min((node_bytes / MIN_TASK_BYTES).max(1));
-        match plan_node(records, varying, self.tile_len, shards, self.extractor) {
+        match plan_node(records, varying, self.tile_len, self.extractor) {
             NodePlan::Equal(equal) => {
                 let rank = Rank::new(self.extractor.clone(), equal, varying);
                 let split = Split::equality(&rank, varying);
@@ -321,15 +352,20 @@ impl<T: Send, E: Extract<T> + Clone + Send + Sync> Sorter<'_, T, E> {
             };
             // Movement retired every source and released its locks before lending
             // this final band. Finish in that task instead of handing it to a second
-            // queue. Tile storage owns whether the whole child fits one tile.
+            // queue. Resolve the child's actual variation before checking tile allowance.
             let mut key = extractor.clone();
+            let Some(varying) =
+                prepare_slice::<false, _, _>(child, split.candidate, &mut key, tile_len)
+            else {
+                return;
+            };
             let mut scratch = lock().pop().unwrap_or_else(Workspace::new);
             Sorter::<T, E> {
                 scratch: &mut scratch,
                 extractor: &mut key,
-                tile_len: tile::finishing_capacity::<T>(child.len(), split.candidate, tile_len),
+                tile_len: tile::finishing_capacity::<T>(child.len(), varying, tile_len),
             }
-            .sort_child(child, split.candidate, required);
+            .sort_node(child, varying, required);
             lock().push(scratch);
         };
         let ends = block::partition_parallel(
@@ -348,7 +384,7 @@ impl<T: Send, E: Extract<T> + Clone + Send + Sync> Sorter<'_, T, E> {
             if e - s > defer_len
                 && split.finished != Some(bucket)
                 && let Some(req) = required.project(s..e)
-                && let Some(varying) = prepare_slice::<false, ParallelRoot, _, _>(
+                && let Some(varying) = prepare_parallel::<false, _, _>(
                     &mut records[s..e],
                     split.candidate,
                     self.extractor,

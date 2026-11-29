@@ -108,8 +108,8 @@ A node may already consist of two runs separated by its top varying bit: all key
 Otherwise the node is split on the digit under its highest varying bit, with the [stable block partition](block-partition.md). The width is chosen in two steps:
 
 1. Aim for children of half a tile: enough bits for `n / (tile records / 2)` children, clamped to 3–8 bits. Wider splits measured slower on 10 million records because of page and TLB pressure.
-2. Check the key sample against the digit. If it hits fewer than a quarter of the digit's buckets, the keys are concentrated: widen by 2 bits and check again, up to 12 bits (sharded parallel partitions cap widening above 8 bits per the [block-size floor budget](block-partition.md#choosing-the-block-size)). Beyond 9 bits, 128 keys cannot fill a quarter of the buckets, so widening continues without the check. Widening stops at bits no key varies in, which would add empty buckets without separating any keys.
+2. Check the key sample against the digit. If it hits fewer than a quarter of the digit's buckets, the keys are concentrated: widen by 2 bits and check again, up to 12 bits. Beyond 9 bits, 128 keys cannot fill a quarter of the buckets, so widening continues without the check. Widening stops at bits no key varies in, which would add empty buckets without separating any keys.
 
 While the partition completes, each child that fits a tile is finished at once, while its records are still in cache. Larger children are routed again afterwards.
 
-Serial and parallel roots share the same decision pipeline (with the sharded widening cap above). A parallel root shards equality and digit partitions across threads and splits existing runs serially.
+Serial and parallel roots make the same decision. A parallel root shards equality and digit partitions across threads and splits existing runs serially.

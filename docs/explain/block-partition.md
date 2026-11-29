@@ -71,7 +71,7 @@ The floors:
 - at least **1,024 bytes** of records per block, so one copy is worth its overhead;
 - at least **32 records** per block, because a block's bookkeeping costs the same whatever the record width.
 
-Neither floor depends on n, so the bound stays O(√n). The floors' scratch grows with R instead: 2R·max(1024, 32s) bytes, so a 12-bit digit reserves 8 MiB at any n. [Routing](routing.md) therefore widens a digit only over bits some key varies in, and sharded partitions (`q > 1`) cap widening above 8 bits (`block::max_sharded_bits`) so `2qR·floor <= n / 2` records. A parallel root balances the same metadata against the scratch of all shards, b\* = √(dn / (2qRs)) for q shards, with the same scale and floors.
+Neither floor depends on n, so the bound stays O(√n). The floors' scratch grows with R instead: 2R·max(1024, 32s) bytes, so a 12-bit digit reserves 8 MiB at any n. [Routing](routing.md) therefore widens a digit only over bits some key varies in. A parallel root balances the same metadata against the scratch of all shards, b\* = √(dn / (2qRs)) for q shards, with the same scale and floors.
 
 <BlockSizeChart />
 

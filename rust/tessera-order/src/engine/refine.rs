@@ -128,28 +128,9 @@ impl Split {
     }
 }
 
-/// Order-confirmation and varying-bit scan hooks shared across serial and
-/// parallel preparation, preserving one analysis for `&[T]` and `&mut [T]`.
-trait ScanOrder<T, E: Extract<T>, S: core::ops::Deref<Target = [T]>> {
-    #[inline(always)]
-    fn confirm_order(records: S, extractor: &mut E) -> Order {
-        confirm_order(&records, extractor)
-    }
-    #[inline(always)]
-    fn scan_varying(records: &mut S, candidate: u128, extractor: &mut E) -> u128 {
-        scan_varying_bits(records, candidate, extractor)
-    }
-}
-
-impl<T, E: Extract<T>, S: core::ops::Deref<Target = [T]>> ScanOrder<T, E, S> for Requirement {}
-
 /// Consumes a prepared root after optional 128-bit half-key narrowing.
-trait RefineRoot<T, E: Extract<T>>: for<'a> ScanOrder<T, E, &'a mut [T]> {
+trait RefineRoot<T, E: Extract<T>> {
     fn refine(self, sorter: &mut Sorter<'_, T, E>, records: &mut [T], varying: u128);
-    #[inline(always)]
-    fn finish_ordered(records: &mut [T], order: Order, extractor: &mut E, _tile_len: usize) {
-        finish_ordered(records, order, extractor);
-    }
 }
 
 impl<T, E: Extract<T>> RefineRoot<T, E> for Requirement {
@@ -204,23 +185,24 @@ fn refine_with_tile_bytes<T, E: Extract<T>>(
     {
         return;
     }
-    dispatch_root(records, extractor, tile_len, required);
+    let Some(varying) = prepare::<_, _>(records, &mut extractor, tile_len) else {
+        return;
+    };
+    dispatch_root(records, extractor, varying, tile_len, required);
 }
 
-/// Runs root preparation, allocates reusable scratch lazily, and narrows a
-/// 128-bit key through one `KeyHalf` when only one 64-bit half varies.
+/// Allocates reusable scratch lazily, and narrows a 128-bit key through one
+/// `KeyHalf` when only one 64-bit half varies.
 #[inline(always)]
 fn dispatch_root<T, E: Extract<T>, R>(
     records: &mut [T],
     mut extractor: E,
+    varying: u128,
     tile_len: usize,
     runner: R,
 ) where
     R: RefineRoot<T, E> + RefineRoot<T, KeyHalf<E, 0>> + RefineRoot<T, KeyHalf<E, 64>>,
 {
-    let Some(varying) = prepare::<R, _, _>(records, &mut extractor, tile_len) else {
-        return;
-    };
     let scratch = &mut Workspace::new();
     // Keep the existing narrow kernels when only one half of a 128-bit key varies.
     if E::Value::BITS > 64 {
@@ -260,34 +242,34 @@ fn sort_with_tile_bytes<T, E: Extract<T>>(records: &mut [T], extractor: E, tile_
 
 /// Finishes ordered or small roots, otherwise returns their varying bits.
 /// Shared by serial, parallel and index roots before allocating partition scratch.
-fn prepare<R: RefineRoot<T, E>, T, E: Extract<T>>(
+fn prepare<T, E: Extract<T>>(
     records: &mut [T],
     extractor: &mut E,
     tile_len: usize,
 ) -> Option<u128> {
-    prepare_slice::<true, R, _, _>(records, E::KEY_MASK, extractor, tile_len)
+    prepare_slice::<true, _, _>(records, E::KEY_MASK, extractor, tile_len)
 }
 
 /// Finishes ordered, constant, or (at the root) small/near-ordered slices;
 /// otherwise returns the varying bits within `candidate`.
 #[inline(always)]
-fn prepare_slice<const INSERTION_PROBE: bool, R: RefineRoot<T, E>, T, E: Extract<T>>(
+fn prepare_slice<const INSERTION_PROBE: bool, T, E: Extract<T>>(
     records: &mut [T],
     candidate: u128,
     extractor: &mut E,
     tile_len: usize,
 ) -> Option<u128> {
-    let sampled = probe_order::<R, _, _, _>(&mut *records, extractor);
+    let sampled = probe_order(records, extractor);
     if INSERTION_PROBE
         && sampled == Order::Unsorted
         && insertion_probe::<_, _>(records, extractor, tile_len)
     {
         return None;
     }
-    match resolve_varying::<R, _, _, _>(&mut *records, sampled, candidate, extractor) {
+    match resolve_varying(records, sampled, candidate, extractor) {
         Ok(varying) => Some(varying),
         Err(order) => {
-            R::finish_ordered(records, order, extractor, tile_len);
+            finish_ordered(records, order, extractor);
             None
         }
     }
@@ -298,8 +280,8 @@ fn prepare_slice<const INSERTION_PROBE: bool, R: RefineRoot<T, E>, T, E: Extract
 /// (`Err`). Owns the flat-sample confirmation rule shared by in-place
 /// preparation and read-only parallel argsort.
 #[inline(always)]
-fn resolve_varying<M: ScanOrder<T, E, S>, T, E: Extract<T>, S: core::ops::Deref<Target = [T]>>(
-    mut records: S,
+fn resolve_varying<T, E: Extract<T>>(
+    records: &[T],
     sampled: Order,
     candidate: u128,
     extractor: &mut E,
@@ -307,12 +289,12 @@ fn resolve_varying<M: ScanOrder<T, E, S>, T, E: Extract<T>, S: core::ops::Deref<
     if matches!(sampled, Order::Ascending | Order::Descending { .. }) {
         return Err(sampled);
     }
-    let varying = M::scan_varying(&mut records, candidate, extractor);
+    let varying = scan_varying_bits(records, candidate, extractor);
     if varying == 0 {
         return Err(Order::Ascending);
     }
     if sampled == Order::Flat {
-        let order = M::confirm_order(records, extractor);
+        let order = confirm_order(records, extractor);
         if matches!(order, Order::Ascending | Order::Descending { .. }) {
             return Err(order);
         }
@@ -397,15 +379,12 @@ const ORDER_SAMPLE_MIN_STRIDE: usize = 128;
 /// and could save at most part of one short scan.
 const ORDER_SAMPLE_MIN_LEN: usize = 8192;
 
-/// Confirms short inputs directly; larger inputs sample adjacent pairs before
-/// confirming candidate order with a full scan.
-#[inline(never)]
-fn probe_order<M: ScanOrder<T, E, S>, T, E: Extract<T>, S: core::ops::Deref<Target = [T]>>(
-    records: S,
-    extractor: &mut E,
-) -> Order {
+/// Samples strided adjacent pairs on large inputs; returns `None` when a full
+/// confirmation scan is needed.
+#[inline(always)]
+fn sample_order_pairs<T, E: Extract<T>>(records: &[T], extractor: &mut E) -> Option<Order> {
     if records.len() < ORDER_SAMPLE_MIN_LEN {
-        return M::confirm_order(records, extractor);
+        return None;
     }
     let stride = (records.len() / ORDER_SAMPLES).max(ORDER_SAMPLE_MIN_STRIDE);
     let (mut ascending, mut descending) = (true, true);
@@ -417,13 +396,17 @@ fn probe_order<M: ScanOrder<T, E, S>, T, E: Extract<T>, S: core::ops::Deref<Targ
         ascending &= before <= after;
         descending &= before >= after;
         if !ascending && !descending {
-            return Order::Unsorted;
+            return Some(Order::Unsorted);
         }
     }
-    if ascending && descending {
-        return Order::Flat;
-    }
-    M::confirm_order(records, extractor)
+    (ascending && descending).then_some(Order::Flat)
+}
+
+/// Confirms short inputs directly; larger inputs sample adjacent pairs before
+/// confirming candidate order with a full scan.
+#[inline(never)]
+fn probe_order<T, E: Extract<T>>(records: &[T], extractor: &mut E) -> Order {
+    sample_order_pairs(records, extractor).unwrap_or_else(|| confirm_order(records, extractor))
 }
 
 /// Rejects a mixed prefix, then confirms one direction while preserving strictness.
@@ -546,12 +529,9 @@ impl<T, E: Extract<T>> Sorter<'_, T, E> {
         if records.len() < 2 || candidate == 0 {
             return;
         }
-        if let Some(varying) = prepare_slice::<false, Requirement, _, _>(
-            records,
-            candidate,
-            self.extractor,
-            self.tile_len,
-        ) {
+        if let Some(varying) =
+            prepare_slice::<false, _, _>(records, candidate, self.extractor, self.tile_len)
+        {
             self.sort_node(records, varying, required);
         }
     }
@@ -574,7 +554,7 @@ impl<T, E: Extract<T>> Sorter<'_, T, E> {
             order.apply(records);
             return;
         }
-        let plan = plan_node(records, varying, self.tile_len, 1, self.extractor);
+        let plan = plan_node(records, varying, self.tile_len, self.extractor);
         self.execute_node(records, varying, plan, required);
     }
 
@@ -946,7 +926,7 @@ mod tests {
             let tile_len = tile_capacity::<Owned>(128);
             // Select the real equality plan, then change keys at its execution
             // boundary. No fixture needs to count probes, samples or scans.
-            let plan = plan_node(&records, 0x1ff, tile_len, 1, &mut extractor);
+            let plan = plan_node(&records, 0x1ff, tile_len, &mut extractor);
             assert!(matches!(plan, NodePlan::Equal(equal) if equal == pivot));
             planning.set(false);
             Sorter::<_, _> {

@@ -48,7 +48,7 @@ fn order_indices<T, K: RadixKey>(
     }
     let tile_len = tile_capacity::<usize>(TILE_BYTES);
     let mut extract = ByKey(|i: &usize| key(&values[*i]));
-    let varying = prepare::<Requirement, _, _>(indices, &mut extract, tile_len)?;
+    let varying = prepare(indices, &mut extract, tile_len)?;
     let mut scratch = Workspace::new();
     if len <= tile_len {
         scratch.tile.sort(indices, varying, &mut extract);

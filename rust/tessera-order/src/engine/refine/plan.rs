@@ -72,14 +72,12 @@ impl<V: Unsigned> KeySample<V> {
     }
 }
 
-/// Chooses an initial width targeting half-tile children, then widens within
-/// `max_split_bits` if the sample is concentrated.
+/// Chooses an initial width targeting half-tile children, then widens if needed.
 fn choose_split_digit<V: Unsigned>(
     len: usize,
     top: usize,
     varying: u128,
     tile_len: usize,
-    max_split_bits: usize,
     sample: &KeySample<V>,
 ) -> Digit {
     let tile_records = tile_len.max(64);
@@ -90,7 +88,7 @@ fn choose_split_digit<V: Unsigned>(
     let mut width = (bits as usize).clamp(3, SPLIT_BITS).min(top).max(1);
 
     // Widen a concentrated top window until a quarter of its buckets are sampled.
-    while width < top && width + 2 <= max_split_bits {
+    while width < top && width + 2 <= MAX_SPLIT_BITS {
         // At larger widths the sample cannot fill a quarter of the buckets.
         if (1usize << width) <= 4 * sample.len {
             let probe = Digit {
@@ -159,13 +157,10 @@ pub(super) fn complete_digit(varying: u128) -> Option<Digit> {
 }
 
 /// Chooses a partition for a nonconstant node larger than its tile budget.
-/// Sharded partitions (`shards > 1`) cap widening so block-floor scratch stays
-/// at most half the node.
 pub(super) fn plan_node<T, E: Extract<T>>(
     records: &[T],
     varying: u128,
     tile_len: usize,
-    shards: usize,
     extractor: &mut E,
 ) -> NodePlan<E::Value> {
     if let Some(digit) = complete_digit(varying) {
@@ -180,14 +175,11 @@ pub(super) fn plan_node<T, E: Extract<T>>(
         NodePlan::Runs { boundary, set }
     } else {
         let sample = sample.unwrap_or_else(|| KeySample::collect(records, extractor));
-        let max_bits = block::max_sharded_bits(records.len(), core::mem::size_of::<T>(), shards)
-            .clamp(SPLIT_BITS, MAX_SPLIT_BITS);
         NodePlan::Digit(choose_split_digit(
             records.len(),
             top,
             varying,
             tile_len,
-            max_bits,
             &sample,
         ))
     }
@@ -232,7 +224,7 @@ mod tests {
         let records: Vec<u64> = (0..65536).collect();
         let sample = KeySample::collect(&records, &mut Direct);
         assert_eq!(
-            choose_split_digit(records.len(), 16, 0xffff, 512, MAX_SPLIT_BITS, &sample).width,
+            choose_split_digit(records.len(), 16, 0xffff, 512, &sample).width,
             8
         );
     }
@@ -254,7 +246,7 @@ mod tests {
         let varying = (1u128 << 63) | ((1 << 40) - 1);
         let sample = KeySample::collect(&records, &mut Direct);
         assert_eq!(
-            choose_split_digit(records.len(), 64, varying, 512, MAX_SPLIT_BITS, &sample).width,
+            choose_split_digit(records.len(), 64, varying, 512, &sample).width,
             8
         );
     }

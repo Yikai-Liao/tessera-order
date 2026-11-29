@@ -241,5 +241,5 @@ func (digit Digit) Mask() Uint128 {
 }
 
 func (digit Digit) Bucket(encoded Uint128) uint {
-	return uint(encoded.rsh(digit.Shift).Lo & lowMask(digit.Width).Lo)
+	return uint(encoded.rsh(digit.Shift).Lo & (uint64(1)<<digit.Width - 1))
 }

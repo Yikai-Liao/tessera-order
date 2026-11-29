@@ -70,11 +70,6 @@ func sortTile[T any, V encoded](scratch *tileScratch[T], records []T, varying Ui
 	}
 	plan := planDigits(varying, tileDigitBits(len(records), recordBytes[T]()))
 	digit := plan.digits[0]
-	if observeRoutes {
-		for i, digit := range plan.digits[:plan.passes] {
-			emitRoute(routeEvent{stage: routeTileDigits, a: i, b: plan.passes, mask: varying, digit: digit})
-		}
-	}
 	if !plan.msd && plan.passes == 1 && tryCountWindow(records, digit, e) {
 		return
 	}
@@ -116,15 +111,9 @@ func tryCountWindow[T any, V encoded](records []T, digit Digit, e *extractor[T, 
 	}
 	var counts [256]int
 	histogramWindow(records, digit, e, &counts)
-	if observeRoutes {
-		emitRoute(routeEvent{stage: routeCountWindow, a: len(records), digit: digit})
-	}
-	window := Digit{digit.Shift + e.half, digit.Width}
-	outside := e.encode(&records[0]).andNot(window.Mask())
-	start := 0
-	for bucket, count := range counts[:1<<digit.Width] {
-		fillWindowRun(records[start:start+count], bucket, window.Shift, outside, e.decode)
-		start += count
+	window := reconstructWindow(records, digit, e, counts[:1<<digit.Width])
+	for bucket := range window.ends[:1<<digit.Width] {
+		window.fill(bucket)
 	}
 	return true
 }
@@ -139,11 +128,33 @@ func histogramWindow[T any, V encoded](records []T, digit Digit, e *extractor[T,
 	}
 }
 
-func fillWindowRun[T any](run []T, bucket int, shift uint, outside Uint128, decode func(Uint128) T) {
+// A complete histogram reconstructs direct keys from the common outside
+// bits. This operation owns bucket bounds and key reconstruction for both
+// executors; parallel code only schedules its disjoint fill calls.
+type countedWindow[T any] struct {
+	records []T
+	ends    [257]int
+	shift   uint
+	outside Uint128
+	decode  func(Uint128) T
+}
+
+func reconstructWindow[T any, V encoded](records []T, digit Digit, e *extractor[T, V], counts []int) countedWindow[T] {
+	digit.Shift += e.half
+	window := countedWindow[T]{records: records, shift: digit.Shift,
+		outside: e.encode(&records[0]).andNot(digit.Mask()), decode: e.decode}
+	for bucket, count := range counts {
+		window.ends[bucket+1] = window.ends[bucket] + count
+	}
+	return window
+}
+
+func (window *countedWindow[T]) fill(bucket int) {
+	run := window.records[window.ends[bucket]:window.ends[bucket+1]]
 	if len(run) == 0 {
 		return
 	}
-	key := decode(outside.or(Uint128{Lo: uint64(bucket)}.lsh(shift)))
+	key := window.decode(window.outside.or(Uint128{Lo: uint64(bucket)}.lsh(window.shift)))
 	for i := range run {
 		run[i] = key
 	}

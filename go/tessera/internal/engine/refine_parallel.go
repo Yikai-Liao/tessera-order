@@ -20,21 +20,14 @@ func refineParallel[T any, V encoded](records []T, e extractor[T, V], workers in
 // still finish through the serial executor.
 func sortParallelRoot[T any, V encoded](records []T, varying Uint128, tileLen int, scratch *workspace[T], e *extractor[T, V], workers int) {
 	if len(records) < 4*tileLen {
-		if observeRoutes {
-			emitRoute(routeEvent{stage: routeParallelRoot, a: 0})
-		}
 		sortNode(records, varying, allRanks, tileLen, scratch, e)
 		return
-	}
-	if observeRoutes {
-		emitRoute(routeEvent{stage: routeParallelRoot, a: 1})
 	}
 	plan := planNode(records, varying, tileLen, e)
 	if plan.boundary != 0 {
 		executeNode(records, varying, allRanks, tileLen, scratch, e, plan)
 		return
 	}
-	traceNodePlan(plan, varying)
 	radix, classifier, candidate, finished := splitNode(plan, varying)
 	if !plan.mode && candidate == (Uint128{}) && countParallelWindow(records, plan.digit, e, workers) {
 		return
@@ -42,19 +35,42 @@ func sortParallelRoot[T any, V encoded](records []T, varying Uint128, tileLen in
 	// Rust uses a saturating byte product for the root task budget.
 	recordLen := recordBytes[T]()
 	shards := min(workers, max(1, min(len(records), maxInt/recordLen)*recordLen/minTaskBytes))
+	deferLen := maxInt
+	if shards > 1 && candidate != (Uint128{}) {
+		deferLen = max(len(records)/shards, minParallelBytes/recordLen, 4*tileLen)
+	}
 	finishers := make([]workspace[T], min(workers, 1<<radix))
-	partitionParallel(records, radix, &scratch.block, classifier, e, shards, workers, func(worker, bucket int, band []T) {
-		if candidate == (Uint128{}) || bucket == finished {
+	ends := partitionParallel(records, radix, &scratch.block, classifier, e, shards, workers, func(worker, bucket int, band []T) {
+		if candidate == (Uint128{}) || bucket == finished || len(band) > deferLen {
 			return
 		}
-		capacity := parallelTileCapacity[T](len(band), tileLen)
-		sortChild(band, candidate, allRanks, capacity, &finishers[worker], e)
+		varying := prepare(band, candidate, e, tileLen, false)
+		capacity := parallelTileCapacity[T](len(band), varying, tileLen)
+		sortNode(band, varying, allRanks, capacity, &finishers[worker], e)
 	})
+	// Parent movement and finishers have joined. Release their capacities before
+	// descending into oversized buckets, keeping one active parallel root and
+	// O(P√n) workspace instead of nesting root storage.
+	*scratch = workspace[T]{}
+	finishers = nil
+	start := 0
+	for bucket, end := range ends {
+		band := records[start:end:end]
+		start = end
+		if len(band) > deferLen && bucket != finished {
+			varying := prepare(band, candidate, e, tileLen, false)
+			if varying != (Uint128{}) {
+				sortParallelRoot(band, varying, tileLen, scratch, e, workers)
+			}
+		}
+	}
 }
 
-// Enlarge the tile only when the whole child fits the byte and cursor budgets.
-func parallelTileCapacity[T any](length, ordinary int) int {
-	if length <= tileCapacity[T](finishTileBytes) {
+// Enlarge flat-pass children within the byte and cursor budgets. Cap MSD
+// children by the cursor-table admission heuristic before enlarging them.
+func parallelTileCapacity[T any](length int, varying Uint128, ordinary int) int {
+	if length <= tileCapacity[T](finishTileBytes) &&
+		(length <= 2*maxDigitBuckets || varying == (Uint128{}) || !planDigits(varying, tileDigitBits(length, recordBytes[T]())).msd) {
 		return max(ordinary, length)
 	}
 	return ordinary
@@ -63,9 +79,6 @@ func parallelTileCapacity[T any](length, ordinary int) int {
 func countParallelWindow[T any, V encoded](records []T, digit Digit, e *extractor[T, V], workers int) bool {
 	if !canCountWindow(digit, e) {
 		return false
-	}
-	if observeRoutes {
-		emitRoute(routeEvent{stage: routeCountWindow, a: len(records), b: workers, digit: digit})
 	}
 	chunk := ceilDiv(len(records), workers)
 	shards := ceilDiv(len(records), chunk)
@@ -82,17 +95,7 @@ func countParallelWindow[T any, V encoded](records []T, digit Digit, e *extracto
 		}
 	}
 
-	window := Digit{digit.Shift + e.half, digit.Width}
-	outside := e.encode(&records[0]).andNot(window.Mask())
-	var ends [256]int
-	end := 0
-	for bucket, count := range counts[:buckets] {
-		end += count
-		ends[bucket] = end
-	}
-	runTasks(workers, buckets, func(_, bucket int) {
-		end := ends[bucket]
-		fillWindowRun(records[end-counts[bucket]:end], bucket, window.Shift, outside, e.decode)
-	})
+	window := reconstructWindow(records, digit, e, counts[:buckets])
+	runTasks(workers, buckets, func(_, bucket int) { window.fill(bucket) })
 	return true
 }

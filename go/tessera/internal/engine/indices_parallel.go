@@ -10,13 +10,10 @@ func argsortParallel[T any, V encoded](values []T, e extractor[T, V], workers in
 	length := len(values)
 	tileLen := tileCapacity[int](tileBytes)
 	indexed := extractor[int, V]{encode: func(index *int) Uint128 { return e.encode(&values[*index]) }}
-	varying, resolved := resolveVarying(values, e.mask, &e, probe(values, &e))
+	varying, resolved := resolveVarying(values, e.mask, &e, probeOrder(values, &e))
 	words := make([]int, length)
 	chunk := ceilDiv(length, workers)
 	if varying == (Uint128{}) {
-		if observeRoutes {
-			emitRoute(routeEvent{stage: routeParallelTies, a: 0})
-		}
 		runTasks(workers, ceilDiv(length, chunk), func(_, task int) {
 			start := task * chunk
 			for i := range words[start : start+min(chunk, length-start)] {
@@ -27,12 +24,11 @@ func argsortParallel[T any, V encoded](values []T, e extractor[T, V], workers in
 		return words
 	}
 
-	indexBits := uint((Uint128{Lo: uint64(length - 1)}).bitLen())
-	spareBits := wordBits - indexBits
+	packed := packIndices(length)
 	high := uint(varying.bitLen())
-	prefixBits := min(high-trailingBits(varying), spareBits)
+	prefixBits := min(high-trailingBits(varying), packed.spare())
 	prefixShift := high - prefixBits
-	indexMask := int(^uint(0) >> spareBits)
+	indexMask := packed.mask()
 	prefixMask := uint(1)<<prefixBits - 1
 	remaining := varying.and(lowMask(prefixShift))
 	runTasks(workers, ceilDiv(length, chunk), func(_, task int) {
@@ -40,16 +36,13 @@ func argsortParallel[T any, V encoded](values []T, e extractor[T, V], workers in
 		for i := range words[start : start+min(chunk, length-start)] {
 			at := start + i
 			prefix := shiftedWord(e.get(&values[at]), prefixShift) & prefixMask
-			words[at] = int(prefix<<indexBits) | at
+			words[at] = int(prefix<<uint(packed)) | at
 		}
 	})
-	prefix := extractor[int, uint64]{encode: func(word *int) Uint128 { return Uint128{Lo: uint64(uint(*word) >> indexBits)} }}
+	prefix := packed.extractor()
 	var scratch workspace[int]
 	sortParallelRoot(words, varying.rsh(prefixShift), tileLen, &scratch, &prefix, workers)
 	if remaining == (Uint128{}) {
-		if observeRoutes {
-			emitRoute(routeEvent{stage: routeParallelTies, a: 1})
-		}
 		unmaskIndices(words, indexMask, workers)
 		return words
 	}
@@ -60,9 +53,9 @@ func argsortParallel[T any, V encoded](values []T, e extractor[T, V], workers in
 	var huge [][]int
 	rest := words
 	for len(rest) > chunk {
-		key := uint(rest[chunk-1]) >> indexBits
-		end := chunk + sort.Search(len(rest)-chunk, func(i int) bool { return uint(rest[chunk+i])>>indexBits != key })
-		start := sort.Search(chunk, func(i int) bool { return uint(rest[i])>>indexBits >= key })
+		key := packed.prefix(rest[chunk-1])
+		end := chunk + sort.Search(len(rest)-chunk, func(i int) bool { return packed.prefix(rest[chunk+i]) != key })
+		start := sort.Search(chunk, func(i int) bool { return packed.prefix(rest[i]) >= key })
 		if end-start >= chunk {
 			huge = append(huge, rest[start:end:end])
 		} else {
@@ -72,25 +65,14 @@ func argsortParallel[T any, V encoded](values []T, e extractor[T, V], workers in
 		rest = rest[end:]
 	}
 	bands = append(bands, rest)
-	if observeRoutes {
-		emitRoute(routeEvent{stage: routeParallelTies, a: 2, b: len(huge)})
-	}
 
 	finishers := make([]workspace[int], min(workers, len(bands)))
 	runTasks(workers, len(bands), func(worker, task int) {
 		band := bands[task]
-		for start := 0; start < len(band); {
-			end := start + 1
-			key := uint(band[start]) >> indexBits
-			for end < len(band) && uint(band[end])>>indexBits == key {
-				end++
-			}
-			ties := band[start:end:end]
-			for i := range ties {
-				ties[i] &= indexMask
-			}
+		for len(band) != 0 {
+			ties, rest := packed.takeTies(band)
 			sortChild(ties, remaining, allRanks, tileLen, &finishers[worker], &indexed)
-			start = end
+			band = rest
 		}
 	})
 	for _, ties := range huge {

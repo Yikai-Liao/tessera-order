@@ -58,6 +58,8 @@ A pure Go port in [`go/tessera/`](go/tessera/), following the [Go rules](go/AGEN
 Divergences from the Rust engine, each kept until hosted benchmarks show a large loss on a complete operation:
 
 - **SIMD coverage.** Go 1.27's portable `simd` package has no lane shuffles, slides or mask-to-bitmask extraction, so the `u16` prefix network and SIMD MSD tile finishing stay scalar. Only order scans over direct fixed-width integer slices are vectorized; `int` and `uint` slices stay scalar because loading them as 64-bit lanes needs a copy or `unsafe` reinterpretation. Revisit when the package gains these operations.
+- **Parallel preparation.** Go still confirms root order, scans root variation and prepares oversized continuations serially. Rust's latest parallel preparation is not copied into a second Go analysis protocol; generalize the existing bounded tie scan and ordinary order confirmation only with representative Go measurements, preserving ordered-input allocation behavior and documented extra-read bounds.
+- **Cached analysis reuse.** Collection already knows ascending order and variation, while index preparation also handles descending completion and bounded insertion. Replace rediscovery only through one analysis result consumed by both paths; preserve those savings without optional root flags or a cached-only preparation implementation.
 - **Parallel ledger movement** runs under one mutex instead of Rust's per-owner locks; shard scatter and bucket refinement still run in parallel. Split the lock if the benchmarks show movement limiting scaling.
 
 ## C++

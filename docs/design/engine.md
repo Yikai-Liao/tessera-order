@@ -179,3 +179,15 @@ The slice then holds every record once, in an unspecified order. Every build use
 ## Stack usage
 
 Each tile-local MSD level keeps a cursor table of up to 32 KiB on the stack, at most ⌈key bits / 6⌉ levels (22 for 128-bit keys). Node recursion is bounded by the key width too: equality, run and digit splits remove the top varying bit from every unfinished child, so a node nests at most once per key bit, with its frame and boundary vector. Actual frame sizes depend on the compiler.
+
+## Go engine
+
+The Go engine in `go/tessera/internal/engine` follows these stages using ordinary typed slices and generics. Integer codecs derive signed and unsigned encoding from one width rule; concrete codecs are bound before record access. Narrow encoded slices retain their native width. Serial and parallel dispatch remain separate to keep goroutine escapes out of the serial entry path; collapsing every encoded width to `Uint128` would lose the narrow-key storage saving.
+
+Index packing owns the machine-word split, unsigned prefix reads and restoration of each complete equal-prefix group. Serial high-byte scattering and parallel root scheduling choose their prefix widths independently, then use that same representation and tie finisher. Sparse placement streams its ordered exclusions directly into source spans, retaining the monotone background and bounded exceptional records without separate positioned-exception or background-run arrays. Near-order discovery still builds runs because it must compare their keys before merging them.
+
+A complete direct-key histogram is consumed by one counted-window operation: it derives the common outside bits, final bucket ranges and reconstructed values. Serial and parallel callers differ only in how they schedule disjoint bucket fills. Parallel finishing resolves actual child variation before applying the whole-child allowance; enlarged MSD children retain the cursor-table admission cap. Oversized skewed buckets continue after parent movement and finisher capacities are released, so only one parallel root owns scratch at a time.
+
+Cached collection's exact variation is still rediscovered on the index path. Passing only that mask would not replace direction confirmation or the bounded insertion probe; introducing optional preparation state or a callback solely for that case adds another interpretation of the root protocol. Revisit with a common analysis result that preserves descending and near-order completion, rather than bypassing preparation. The [roadmap](../../ROADMAP.md#go) tracks this and parallel preparation.
+
+Go has no route-event observer: behavioral tests call complete internal operations or public APIs. Its optional SIMD files implement neutral scan operations with scalar fallbacks; consumers do not select a backend.

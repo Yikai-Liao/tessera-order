@@ -50,7 +50,7 @@ func insertionLoop[T any, V encoded](records []T, budget int, e *extractor[T, V]
 	var value T
 	swaps := 0
 	for start := 0; start < len(records); {
-		offset := scalarFirstInversion(records[start:], e)
+		offset := scanFirstInversion(records[start:], e)
 		if offset < 0 {
 			break
 		}

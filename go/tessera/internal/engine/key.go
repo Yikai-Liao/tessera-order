@@ -28,39 +28,17 @@ func storageBits(width uint) uint {
 }
 
 var (
-	uint8Codec = newCodec(8,
-		func(value uint8) Uint128 { return Uint128{Lo: uint64(value)} },
-		func(encoded Uint128) uint8 { return uint8(encoded.Lo) })
-	uint16Codec = newCodec(16,
-		func(value uint16) Uint128 { return Uint128{Lo: uint64(value)} },
-		func(encoded Uint128) uint16 { return uint16(encoded.Lo) })
-	uint32Codec = newCodec(32,
-		func(value uint32) Uint128 { return Uint128{Lo: uint64(value)} },
-		func(encoded Uint128) uint32 { return uint32(encoded.Lo) })
-	uint64Codec = newCodec(64,
-		func(value uint64) Uint128 { return Uint128{Lo: uint64(value)} },
-		func(encoded Uint128) uint64 { return uint64(encoded.Lo) })
-	uintCodec = newCodec(bits.UintSize,
-		func(value uint) Uint128 { return Uint128{Lo: uint64(value)} },
-		func(encoded Uint128) uint { return uint(encoded.Lo) })
-	uintptrCodec = newCodec(bits.UintSize,
-		func(value uintptr) Uint128 { return Uint128{Lo: uint64(value)} },
-		func(encoded Uint128) uintptr { return uintptr(encoded.Lo) })
-	int8Codec = newCodec(8,
-		func(value int8) Uint128 { return signedBits(uint64(value), 8) },
-		func(encoded Uint128) int8 { return int8(signedBits(encoded.Lo, 8).Lo) })
-	int16Codec = newCodec(16,
-		func(value int16) Uint128 { return signedBits(uint64(value), 16) },
-		func(encoded Uint128) int16 { return int16(signedBits(encoded.Lo, 16).Lo) })
-	int32Codec = newCodec(32,
-		func(value int32) Uint128 { return signedBits(uint64(value), 32) },
-		func(encoded Uint128) int32 { return int32(signedBits(encoded.Lo, 32).Lo) })
-	int64Codec = newCodec(64,
-		func(value int64) Uint128 { return signedBits(uint64(value), 64) },
-		func(encoded Uint128) int64 { return int64(signedBits(encoded.Lo, 64).Lo) })
-	intCodec = newCodec(bits.UintSize,
-		func(value int) Uint128 { return signedBits(uint64(value), bits.UintSize) },
-		func(encoded Uint128) int { return int(signedBits(encoded.Lo, bits.UintSize).Lo) })
+	uint8Codec   = integerCodec[uint8]()
+	uint16Codec  = integerCodec[uint16]()
+	uint32Codec  = integerCodec[uint32]()
+	uint64Codec  = integerCodec[uint64]()
+	uintCodec    = integerCodec[uint]()
+	uintptrCodec = integerCodec[uintptr]()
+	int8Codec    = integerCodec[int8]()
+	int16Codec   = integerCodec[int16]()
+	int32Codec   = integerCodec[int32]()
+	int64Codec   = integerCodec[int64]()
+	intCodec     = integerCodec[int]()
 	float32Codec = newCodec(32,
 		func(value float32) Uint128 { return floatBits(math.Float32bits(value)) },
 		func(encoded Uint128) float32 { return math.Float32frombits(rawFloatBits(uint32(encoded.Lo))) })
@@ -150,9 +128,25 @@ func codecAs[K, T any](codec Codec[T]) Codec[K] {
 	return any(codec).(Codec[K])
 }
 
-func signedBits(raw uint64, width uint) Uint128 {
-	flip := uint64(1) << (width - 1)
-	return Uint128{Lo: raw&(flip|(flip-1)) ^ flip}
+// Integer encodings share one rule: narrow the raw bits and flip the sign
+// bit for signed types. Codecs are bound once, outside record access.
+type integer interface {
+	uint8 | uint16 | uint32 | uint64 | uint | uintptr | int8 | int16 | int32 | int64 | int
+}
+
+func integerCodec[K integer]() Codec[K] {
+	width := uint(recordBytes[K]() * 8)
+	mask := lowMask(width).Lo
+	var zero K
+	var sign uint64
+	if ^zero < zero {
+		sign = uint64(1) << (width - 1)
+	}
+	return newCodec(width, func(value K) Uint128 {
+		return Uint128{Lo: (uint64(value) & mask) ^ sign}
+	}, func(encoded Uint128) K {
+		return K(encoded.Lo ^ sign)
+	})
 }
 
 func (Uint128) radixCodec() Codec[Uint128] {

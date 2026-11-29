@@ -12,9 +12,6 @@ import (
 const allRanks = -1
 
 func projectRank(rank, start, end int) (int, bool) {
-	if observeRoutes && rank != allRanks {
-		emitRoute(routeEvent{stage: routeRank, a: rank, b: start, c: end})
-	}
 	if rank == allRanks {
 		return allRanks, start < end
 	}
@@ -53,9 +50,6 @@ func narrowRoot[T any, V encoded](varying Uint128, e *extractor[T, V]) (extracto
 			varying = Uint128{Lo: varying.Hi}
 		}
 		half.mask = e.mask.rsh(half.half).and(lowMask(64))
-		if observeRoutes {
-			emitRoute(routeEvent{stage: routeNarrow, a: int(half.half), mask: varying})
-		}
 		return half, varying, true
 	}
 	return extractor[T, uint64]{}, varying, false
@@ -71,16 +65,8 @@ const (
 	unordered
 )
 
-func probe[T any, V encoded](records []T, e *extractor[T, V]) order {
-	sampled := probeOrder(records, e)
-	if observeRoutes {
-		emitRoute(routeEvent{stage: routeProbe, a: int(sampled), b: len(records)})
-	}
-	return sampled
-}
-
 func prepare[T any, V encoded](records []T, candidate Uint128, e *extractor[T, V], tileLen int, probeInsertion bool) Uint128 {
-	sampled := probe(records, e)
+	sampled := probeOrder(records, e)
 	if probeInsertion && sampled == unordered && insertionProbe(records, e, tileLen) {
 		return Uint128{}
 	}
@@ -102,9 +88,6 @@ func resolveVarying[T any, V encoded](records []T, candidate Uint128, e *extract
 	}
 	if sampled == flatSample {
 		confirmed := confirmOrder(records, e)
-		if observeRoutes {
-			emitRoute(routeEvent{stage: routeProbe, a: int(confirmed), b: len(records)})
-		}
 		if confirmed <= descendingTies {
 			return Uint128{}, confirmed
 		}
@@ -203,15 +186,12 @@ func confirmOrder[T any, V encoded](records []T, e *extractor[T, V]) order {
 					return unordered
 				}
 			}
-			if observeRoutes {
-				emitRoute(routeEvent{stage: routeConstant, a: len(records)})
-			}
 			return ascending
 		}
 		up = less(current, last)
 	}
 	if up {
-		if scalarConfirmAscending(tail, e, current) {
+		if scanConfirmAscending(tail, e, current) {
 			return ascending
 		}
 		return unordered
@@ -268,9 +248,6 @@ func sortNode[T any, V encoded](records []T, varying Uint128, rank, tileLen int,
 		return
 	}
 	if len(records) <= tileLen {
-		if observeRoutes {
-			emitRoute(routeEvent{stage: routeTile, a: len(records)})
-		}
 		sortTile(&scratch.tile, records, varying, e)
 		return
 	}
@@ -283,7 +260,6 @@ func sortNode[T any, V encoded](records []T, varying Uint128, rank, tileLen int,
 }
 
 func executeNode[T any, V encoded](records []T, varying Uint128, rank, tileLen int, scratch *workspace[T], e *extractor[T, V], plan nodePlan[V]) {
-	traceNodePlan(plan, varying)
 	if plan.boundary != 0 {
 		boundary := plan.boundary
 		if plan.set {
@@ -313,9 +289,6 @@ func executeNode[T any, V encoded](records []T, varying Uint128, rank, tileLen i
 		}
 	}
 	size := blockSize(len(records), recordBytes[T](), 1<<radix, serialDescriptorBytes())
-	if observeRoutes {
-		emitRoute(routeEvent{stage: routeBlock, a: len(records), b: int(radix), c: size})
-	}
 	ends := partitionBlocks(records, radix, size, &scratch.block, cl, e, visit)
 	start := 0
 	for bucket, end := range ends {
@@ -343,19 +316,6 @@ func splitNode[V encoded](plan nodePlan[V], varying Uint128) (uint, blockClassif
 		finished = cl.bucket(plan.equal)
 	}
 	return radix, cl, candidate, finished
-}
-
-func traceNodePlan[V encoded](plan nodePlan[V], varying Uint128) {
-	if observeRoutes {
-		kind := 0
-		if plan.mode {
-			kind = 1
-		}
-		if plan.boundary != 0 {
-			kind = 2
-		}
-		emitRoute(routeEvent{stage: routeNodeDigit, a: kind, b: plan.boundary, digit: plan.digit, mask: varying})
-	}
 }
 
 // Workspace reuses capacity across the nodes and tiles of one refinement.

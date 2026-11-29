@@ -35,23 +35,23 @@ func checkScanBoundaries[T any, V encoded](t *testing.T) {
 		for i := range records {
 			records[i] = hi
 		}
-		if got := scalarFirstInversion(records, &e); got != -1 || !scalarConfirmAscending(records, &e, previous) {
+		if got := scanFirstInversion(records, &e); got != -1 || !scanConfirmAscending(records, &e, previous) {
 			t.Fatalf("constant input of length %d failed, inversion %d", n, got)
 		}
 		for at := n - 2; at >= 0; at-- {
 			records[at+1] = lo
-			got := scalarFirstInversion(records, &e)
+			got := scanFirstInversion(records, &e)
 			want := firstInversion(records, &e)
 			if got != want || got != at {
 				t.Fatalf("length %d, inversion at %d: dispatch %d, scalar %d", n, at, got, want)
 			}
-			if got, want := scalarConfirmAscending(records, &e, previous), confirmAscending(records, &e, previous); got || got != want {
+			if got, want := scanConfirmAscending(records, &e, previous), confirmAscending(records, &e, previous); got || got != want {
 				t.Fatalf("length %d, inversion at %d: ascending dispatch %v, scalar %v", n, at, got, want)
 			}
 		}
 		if n >= 2 {
 			high := fromBits[V](codec.VaryingMask)
-			if scalarConfirmAscending(records[1:], &e, high) {
+			if scanConfirmAscending(records[1:], &e, high) {
 				t.Fatalf("length %d: missed an inversion at the predecessor", n)
 			}
 		}

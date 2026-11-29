@@ -13,14 +13,14 @@ const simdMin = 64
 const scanVectors = 4
 const maxVectorBytes = 64
 
-func scalarFirstInversion[T any, V encoded](records []T, e *extractor[T, V]) int {
+func scanFirstInversion[T any, V encoded](records []T, e *extractor[T, V]) int {
 	if index, ok := nativeFirstInversion(records, e.direct()); ok {
 		return index
 	}
 	return firstInversion(records, e)
 }
 
-func scalarConfirmAscending[T any, V encoded](records []T, e *extractor[T, V], previous V) bool {
+func scanConfirmAscending[T any, V encoded](records []T, e *extractor[T, V], previous V) bool {
 	if len(records) >= simdMin && e.direct() && less(e.get(&records[0]), previous) {
 		return false
 	}

@@ -85,40 +85,53 @@ func runTasks(workers, tasks int, run func(worker, task int)) {
 	var group sync.WaitGroup
 	var queue sync.Mutex
 	var panicValue any
-	exited := false
+	panicked, exited := false, false
 	next := 0
 	for worker := range min(workers, tasks) {
 		group.Go(func() {
-			finished := false
+			finished, recovered := false, false
+			var value any
 			defer func() {
-				value := recover()
 				if finished {
 					return
 				}
 				queue.Lock()
-				if value == nil {
+				if recovered {
+					if !panicked {
+						panicValue = value
+					}
+					panicked = true
+				} else {
 					exited = true
-				} else if panicValue == nil {
-					panicValue = value
 				}
 				queue.Unlock()
 			}()
-			for {
-				queue.Lock()
-				if next == tasks || panicValue != nil || exited {
+			// Recovery returns from this inner call even for panic(nil) with
+			// GODEBUG=panicnil=1. Goexit runs defers but never reaches recovered.
+			func() {
+				defer func() {
+					if !finished {
+						value = recover()
+					}
+				}()
+				for {
+					queue.Lock()
+					if next == tasks || panicked || exited {
+						queue.Unlock()
+						finished = true
+						return
+					}
+					task := next
+					next++
 					queue.Unlock()
-					finished = true
-					return
+					run(worker, task)
 				}
-				task := next
-				next++
-				queue.Unlock()
-				run(worker, task)
-			}
+			}()
+			recovered = true
 		})
 	}
 	group.Wait()
-	if panicValue != nil {
+	if panicked {
 		panic(panicValue)
 	}
 	if exited {

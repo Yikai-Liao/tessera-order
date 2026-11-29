@@ -26,23 +26,14 @@ func sortCached[T any, V encoded](records []T, e *extractor[T, V]) {
 		previous = current
 	}
 	if ordered {
-		if observeRoutes {
-			emitRoute(routeEvent{stage: routeCached, a: 0})
-		}
 		return
 	}
 	varying := keyBits(differences)
 	low := trailingBits(varying)
 	width := uint(varying.bitLen()) - low
 	if width <= uint(bits.Len(uint(maxPartitionBuckets))-1) {
-		if observeRoutes {
-			emitRoute(routeEvent{stage: routeCached, a: 1, digit: Digit{low, width}})
-		}
 		distribute(records, keys, Digit{low, width})
 		return
-	}
-	if observeRoutes {
-		emitRoute(routeEvent{stage: routeCached, a: 2, mask: varying})
 	}
 	indices, order := orderCached(keys, recordBytes[T](), e.mask)
 	keys = nil // The permutation no longer borrows the cached keys.
@@ -71,16 +62,10 @@ func distribute[T any, V encoded](records []T, keys []V, digit Digit) {
 		return bits
 	}}
 	if len(records) <= tileCapacity[T](tileBytes) {
-		if observeRoutes {
-			emitRoute(routeEvent{stage: routeDistribution, a: 0, digit: digit})
-		}
 		var scratch tileScratch[T]
 		var counts [maxDigitBuckets]uint16
 		countingPasses(&scratch, records, []Digit{digit}, &counts, &e)
 		return
-	}
-	if observeRoutes {
-		emitRoute(routeEvent{stage: routeDistribution, a: 1, digit: digit})
 	}
 	var buffers blockBuffers[T]
 	size := blockSize(len(records), recordBytes[T](), 1<<digit.Width, serialDescriptorBytes())

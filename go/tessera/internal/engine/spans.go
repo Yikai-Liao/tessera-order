@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"cmp"
 	"math"
 	"slices"
 	"sort"
@@ -21,13 +22,7 @@ func compareEntry[V encoded](a, b sourceEntry[V]) int {
 	if byKey := compareKey(a.key, b.key); byKey != 0 {
 		return byKey
 	}
-	if a.index < b.index {
-		return -1
-	}
-	if a.index > b.index {
-		return 1
-	}
-	return 0
+	return cmp.Compare(a.index, b.index)
 }
 
 func exceptionLimit[V encoded](length, recordLen int) int {
@@ -400,35 +395,45 @@ func reduceEnd[V encoded](entries []sourceEntry[V], rank int) sourceEntry[V] {
 	return entries[rank]
 }
 
-type positionedSource struct{ slot, index int }
-
-// Clamp exceptional slots to the sides of the reserved background band.
+// Place exceptional records around the reserved band while streaming the
+// remaining source intervals in their original order. The sorted exclusions
+// are the interval directory; no second list of runs or positioned copies is
+// needed.
 func aroundBand(length int, sources, ordered []int, before int, band sourceRun) sourceOrder {
-	runs := make([]sourceRun, 0, len(sources)+1)
-	exceptions := make([]positionedSource, len(sources))
-	start := 0
-	for i, source := range sources {
-		runs = append(runs, sourceRun{start, source})
-		start = source + 1
-		slot := source
+	order := make(sourceOrder, 0, 2*len(sources)+1)
+	source, excluded := 0, 0
+	background := func(count int) {
+		for count > 0 {
+			for excluded < len(sources) && sources[excluded] == source {
+				source++
+				excluded++
+			}
+			end := length
+			if excluded < len(sources) {
+				end = sources[excluded]
+			}
+			take := min(count, end-source)
+			order.push(source, take)
+			source += take
+			count -= take
+		}
+	}
+	for i, original := range sources {
+		slot := original
 		if i < before {
 			slot = min(slot, band.start-(before-i))
 		} else {
 			slot = max(slot, band.end+i-before)
 		}
-		exceptions[i] = positionedSource{slot, ordered[i]}
+		background(max(0, slot-order.length()))
+		order.push(ordered[i], 1)
 	}
-	runs = append(runs, sourceRun{start, length})
-	return mergeSpans(runs, exceptions, func(run sourceRun, entry positionedSource, written int) int {
-		return min(entry.slot-written, run.end-run.start)
-	})
+	background(length - order.length())
+	return order
 }
 
-func (entry sourceEntry[V]) getSource() int   { return entry.index }
-func (entry positionedSource) getSource() int { return entry.index }
-
 // Merge the exceptions into the disjoint runs of the ordered source stream.
-func mergeSpans[E interface{ getSource() int }](runs []sourceRun, exceptions []E, prefix func(sourceRun, E, int) int) sourceOrder {
+func mergeSpans[V encoded](runs []sourceRun, exceptions []sourceEntry[V], prefix func(sourceRun, sourceEntry[V], int) int) sourceOrder {
 	order := make(sourceOrder, 0, len(runs)+len(exceptions))
 	at := 0
 	for _, entry := range exceptions {
@@ -446,7 +451,7 @@ func mergeSpans[E interface{ getSource() int }](runs []sourceRun, exceptions []E
 			}
 			at++
 		}
-		order.push(entry.getSource(), 1)
+		order.push(entry.index, 1)
 	}
 	for _, run := range runs[at:] {
 		if run.start < run.end {

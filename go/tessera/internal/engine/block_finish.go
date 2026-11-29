@@ -74,9 +74,6 @@ func buildCompletion[T any](input []T, partitions []partition[T]) completion[T] 
 						physical = scratchBlocks + firstBlock + local - p.scratchBlocks
 					}
 					c.owners[physical] = len(c.sources)
-					if observeRoutes {
-						emitRoute(routeEvent{stage: routeSource, a: len(c.sources), b: prefix})
-					}
 					c.sources = append(c.sources, blockSource{physical, prefix})
 					length += prefix
 				}
@@ -135,9 +132,6 @@ func (c *completion[T]) protect(physical int) {
 // source overlaps the output, memmove transfers it before it becomes final.
 func (c *completion[T]) transfer(logical, start int) int {
 	source := c.sources[logical]
-	if observeRoutes {
-		emitRoute(routeEvent{stage: routeTransfer, a: logical})
-	}
 	first := start / c.blockSize
 	last := min((start+source.length-1)/c.blockSize+1, len(c.input)/c.blockSize)
 	overlaps := false
@@ -165,9 +159,6 @@ func (c *completion[T]) moveBand(bucket int) {
 	start := band.start
 	for logical := band.first; logical < band.end; logical++ {
 		start += c.transfer(logical, start)
-	}
-	if observeRoutes {
-		emitRoute(routeEvent{stage: routeBand, a: bucket, b: start - band.start})
 	}
 }
 

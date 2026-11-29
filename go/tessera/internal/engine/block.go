@@ -150,17 +150,11 @@ func scatterBlocks[T any, V encoded](p *partition[T], classifier blockClassifier
 		for start := 0; start < complete; start += group {
 			for i := start; i < start+group; i++ {
 				bucket := classifier.bucket(e.get(&source[i])) & mask
-				if observeRoutes {
-					emitRoute(routeEvent{stage: routeScatter, a: bucket})
-				}
 				p.write(bucket, source[i])
 			}
 		}
 		for i := complete; i < len(source); i++ {
 			bucket := classifier.bucket(e.get(&source[i])) & mask
-			if observeRoutes {
-				emitRoute(routeEvent{stage: routeScatter, a: bucket})
-			}
 			p.write(bucket, source[i])
 		}
 		p.inputBlock++

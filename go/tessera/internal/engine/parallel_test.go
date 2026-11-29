@@ -3,6 +3,8 @@
 package engine
 
 import (
+	"os"
+	"os/exec"
 	"runtime"
 	"slices"
 	"sort"
@@ -72,6 +74,33 @@ func TestParallelWorkerPanicStopsClaimingAndJoins(t *testing.T) {
 	}
 }
 
+// panic(nil) is distinguishable from Goexit even when the legacy runtime
+// setting makes recover return nil for both.
+func TestParallelWorkerNilPanic(t *testing.T) {
+	if os.Getenv("TESSERA_TEST_PANICNIL") != "1" {
+		command := exec.Command(os.Args[0], "-test.run=^TestParallelWorkerNilPanic$")
+		command.Env = append(os.Environ(), "GODEBUG=panicnil=1", "TESSERA_TEST_PANICNIL=1")
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("legacy nil panic: %v\n%s", err, output)
+		}
+		return
+	}
+	done := make(chan bool)
+	go func() {
+		exited := true
+		defer func() { done <- exited }()
+		func() {
+			defer func() { recover() }()
+			runTasks(2, 2, func(_, _ int) { panic(nil) })
+			t.Error("runTasks returned after panic")
+		}()
+		exited = false
+	}()
+	if <-done {
+		t.Fatal("nil panic became Goexit")
+	}
+}
+
 func TestParallelWorkerGoexitExitsCaller(t *testing.T) {
 	var returned atomic.Bool
 	done := make(chan struct{})
@@ -122,14 +151,21 @@ func TestParallelChildTileGate(t *testing.T) {
 	type wide [64]byte
 	ordinary := tileCapacity[wide](tileBytes)
 	limit := finishTileBytes / 64
-	if parallelTileCapacity[wide](ordinary-1, ordinary) != ordinary ||
-		parallelTileCapacity[wide](limit, ordinary) != limit ||
-		parallelTileCapacity[wide](limit+1, ordinary) != ordinary {
+	if parallelTileCapacity[wide](ordinary-1, lowMask(64), ordinary) != ordinary ||
+		parallelTileCapacity[wide](limit, lowMask(64), ordinary) != limit ||
+		parallelTileCapacity[wide](limit+1, lowMask(64), ordinary) != ordinary {
 		t.Fatal("parallel tile allowance must fit the entire child")
 	}
-	if parallelTileCapacity[byte](maxTileRecords+1, tileCapacity[byte](tileBytes)) != maxTileRecords {
+	if parallelTileCapacity[byte](maxTileRecords+1, lowMask(8), tileCapacity[byte](tileBytes)) != maxTileRecords {
 		t.Fatal("parallel tile allowance exceeded the cursor width")
 	}
+	length := 2*maxDigitBuckets + 1
+	ordinary = tileCapacity[uint64](tileBytes)
+	if parallelTileCapacity[uint64](length, lowMask(64), ordinary) != ordinary ||
+		parallelTileCapacity[uint64](length, lowMask(16), ordinary) != length {
+		t.Fatal("oversized MSD child must keep ordinary tiles, while flat passes may enlarge")
+	}
+
 }
 
 func TestParallelIndexVariationWaves(t *testing.T) {

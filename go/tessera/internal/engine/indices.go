@@ -2,6 +2,8 @@
 
 package engine
 
+import "math/bits"
+
 const indexBands = 1 << 8
 
 // Fill the output permutation, or describe source spans that the caller can
@@ -19,49 +21,34 @@ func orderIndices[T any, V encoded](values []T, recordLen int, e *extractor[T, V
 	tileLen := tileCapacity[int](tileBytes)
 	varying := prepare(indices, e.mask, indexed, tileLen, true)
 	if varying == (Uint128{}) {
-		if observeRoutes {
-			emitRoute(routeEvent{stage: routeIndices, a: 0})
-		}
 		return indices, nil
 	}
 	var scratch workspace[int]
 	if length <= tileLen {
-		if observeRoutes {
-			emitRoute(routeEvent{stage: routeIndices, a: 1})
-		}
 		sortTile(&scratch.tile, indices, varying, indexed)
 		return indices, nil
 	}
 	if order := sourceOrderForNode(values, varying, allRanks, e, recordLen); order != nil {
-		if observeRoutes {
-			emitRoute(routeEvent{stage: routeIndices, a: 2})
-		}
 		return indices, order
 	}
 	low := trailingBits(varying)
 	digitShift := uint(max(varying.bitLen()-8, int(low)))
 	lower := varying.and(lowMask(digitShift))
-	indexBits := uint((Uint128{Lo: uint64(length - 1)}).bitLen())
-	indexMask := int(uint(1)<<indexBits - 1)
+	packed := packIndices(length)
 	// Dense high-byte bands amortize sorting a packed prefix before
 	// extracting more source keys for the remaining ties.
 	var prefixBits uint
 	if (length-1)/indexBands+1 > indexBands {
-		prefixBits = min(indexBits, wordBits-indexBits)
+		prefixBits = min(uint(packed), packed.spare())
 	}
 	prefixShift := uint(max(lower.bitLen()-int(prefixBits), int(low)))
 	prefixMask := lower.rsh(prefixShift)
-	if observeRoutes {
-		emitRoute(routeEvent{stage: routeIndices, a: 3, digit: Digit{digitShift, 8}, mask: prefixMask})
-	}
-	ends := scatterIndices(values, indices, e, digitShift, prefixShift, indexBits, prefixMask != (Uint128{}))
+	ends := scatterIndices(values, indices, e, digitShift, prefixShift, uint(packed), prefixMask != (Uint128{}))
 	if lower == (Uint128{}) {
 		return indices, nil
 	}
 	remaining := lower.and(lowMask(prefixShift))
-	// Index prefixes occupy a machine word. Casting the packed word to uint
-	// before shifting preserves its high bit when Go's int is signed.
-	prefix := extractor[int, uint64]{encode: func(index *int) Uint128 { return Uint128{Lo: uint64(uint(*index) >> indexBits)} }}
+	prefix := packed.extractor()
 	start := 0
 	for _, end := range ends {
 		if end == start {
@@ -74,21 +61,48 @@ func orderIndices[T any, V encoded](values []T, recordLen int, e *extractor[T, V
 			continue
 		}
 		sortChild(band, prefixMask, allRanks, tileLen, &scratch, &prefix)
-		for at := 0; at < len(band); {
-			word := uint(band[at]) >> indexBits
-			stop := at + 1
-			for stop < len(band) && uint(band[stop])>>indexBits == word {
-				stop++
-			}
-			ties := band[at:stop]
-			for i := range ties {
-				ties[i] &= indexMask
-			}
+		for len(band) != 0 {
+			ties, rest := packed.takeTies(band)
 			sortChild(ties, remaining, allRanks, tileLen, &scratch, indexed)
-			at = stop
+			band = rest
 		}
 	}
 	return indices, nil
+}
+
+// Index words hold a source index below an unsigned key prefix. The prefix
+// may set int's sign bit; only unsigned shifts may inspect packed words.
+type indexPacking uint
+
+func packIndices(length int) indexPacking {
+	return indexPacking(bits.Len(uint(length - 1)))
+}
+
+func (p indexPacking) spare() uint          { return wordBits - uint(p) }
+func (p indexPacking) mask() int            { return int(^uint(0) >> p.spare()) }
+func (p indexPacking) prefix(word int) uint { return uint(word) >> uint(p) }
+
+func (p indexPacking) extractor() extractor[int, uint64] {
+	return extractor[int, uint64]{encode: func(word *int) Uint128 {
+		return Uint128{Lo: uint64(p.prefix(*word))}
+	}}
+}
+
+// Find the complete tie before restoring indices, so no prefix is lost while
+// its boundary is still being discovered. Both serial and parallel finishers
+// use this operation on their exclusive bands.
+func (p indexPacking) takeTies(words []int) ([]int, []int) {
+	prefix := p.prefix(words[0])
+	end := 1
+	for end < len(words) && p.prefix(words[end]) == prefix {
+		end++
+	}
+	ties := words[:end:end]
+	mask := p.mask()
+	for i := range ties {
+		ties[i] &= mask
+	}
+	return ties, words[end:]
 }
 
 func shiftedWord[V encoded](key V, shift uint) uint {

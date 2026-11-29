@@ -7,8 +7,16 @@ import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { parse, stringify } from "smol-toml";
 import { command, diagnostic } from "../../tools/process.ts";
 import { type Execution, parseCriterionId } from "../catalog.ts";
+import {
+  buildGoWorker,
+  type GoRequests,
+  goBuildInfo,
+  goCaseRequest,
+  goDigests,
+  goRequests,
+  listGo,
+} from "../go.ts";
 import { type Plan, parsePlan, planExecutions, planFeatures, selectCaseIds } from "../plan.ts";
-import { buildGoWorker } from "../release.ts";
 import { fileHash } from "../session.ts";
 import {
   ALIGNMENT_RUSTFLAGS,
@@ -24,7 +32,6 @@ import {
   withWorkspace,
   workingTreeDirty,
 } from "../workspace.ts";
-import { type GoRequests, goBuildInfo, goDigests, goRequests, listGo } from "./go.ts";
 import {
   engineOrderingSymbols,
   type LayoutControl,
@@ -444,7 +451,7 @@ export async function comparePrepared(options: {
     undefined,
     root,
     planExecutions(plan),
-    pair.go?.requests,
+    pair.go ? Object.fromEntries(pair.cases.map((id) => [id, goCaseRequest(id)])) : undefined,
   );
   if (JSON.stringify(allCases) !== JSON.stringify(pair.cases))
     throw new Error("Prepared executable inventory differs from its recorded cases");
@@ -470,7 +477,7 @@ export async function inspectGoPair(
     current: await goBuildInfo(binaries.current),
   };
   assertGoBuilds(builds);
-  return { builds, requests };
+  return { builds };
 }
 /** Compare an immutable working-tree snapshot with a commit, retaining only results. */
 export async function compareLocal(options: LocalOptions) {

@@ -49,7 +49,7 @@ await reportFailure(`Track (${columnId(column)})`, `${out}.log`, () =>
       { capture: true },
     );
     const branch = trackingBranch(column.implementation);
-    const adapter = build.go ? "json" : "rust_criterion";
+    const adapter = "rust_criterion";
     // Submit every job first so that they queue together, then wait for each in order.
     // The CLI's own wait is twice the job timeout and counts queueing, so attach instead.
     const submitted = [];

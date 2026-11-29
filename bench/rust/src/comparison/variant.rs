@@ -234,7 +234,7 @@ pub trait Kernel {
         0
     }
     /// Exact implementation route, retained in every case's capability evidence.
-    fn description(&self) -> &'static str;
+    fn description(&self) -> &str;
 }
 /// Batch buffers and a monomorphized in-place call over one shared input.
 struct BatchKernel<T, F> {
@@ -279,7 +279,7 @@ impl<T: BenchmarkRecord, F: FnMut(&mut [T])> Kernel for BatchKernel<T, F> {
         }
         Ok(())
     }
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         self.description
     }
     fn buffer_bytes(&self) -> usize {
@@ -462,14 +462,14 @@ impl Variant {
 
     /// The exact call this column makes, or none for an unsupported combination.
     /// A parallel capability probe never starts or warms a worker pool.
-    pub(super) fn route(self, input: &CaseInput, execution: Execution) -> Option<&'static str> {
+    pub(super) fn route(self, input: &CaseInput, execution: Execution) -> Option<String> {
         match execution {
             Execution::Serial => self
                 .prepare(input, execution, 0)
-                .map(|kernel| kernel.description()),
+                .map(|kernel| kernel.description().to_owned()),
             #[cfg(feature = "rayon")]
             Execution::Threads(_) if self.parallel(input.operation()) => {
-                Some(input.parallel_route(self.name))
+                Some(input.parallel_route(self.name).to_owned())
             }
             Execution::Threads(_) => None,
         }

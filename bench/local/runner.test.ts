@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { catalog, criterionId, SORT } from "../catalog.ts";
 import { pairedRun } from "../continuous/fixtures/paired.ts";
+import { goCaseRequest } from "../go.ts";
 import { loadPlan, planFeatures } from "../plan.ts";
 import { simdFeatures } from "../workspace.ts";
 import { revisionThreads, summarizeLocal } from "./model.ts";
@@ -275,20 +276,7 @@ test("Go preparation checks the full inventory, digests and provenance before sa
     "serial",
     "go",
   );
-  const requests = {
-    [id]: {
-      id,
-      case: { len: 48 },
-      record_bytes: 8,
-      batch: 1,
-      implementation: "go-tessera",
-      threads: 1,
-      parallel: false,
-      samples: 1,
-      warm_ns: 1,
-      window_ns: 1,
-    },
-  };
+  const requests = { [id]: goCaseRequest(id) };
   const binaries = { baseline: join(directory, "baseline"), current: join(directory, "current") };
   const writeWorker = (path: string, override: object = {}) =>
     writeFile(
@@ -324,7 +312,7 @@ test("Go preparation checks the full inventory, digests and provenance before sa
     });
   await t.test("missing planned ID", async () => {
     const second = id.replace("/48/", "/49/");
-    const complete = { ...requests, [second]: { ...requests[id], id: second, case: { len: 49 } } };
+    const complete = { ...requests, [second]: goCaseRequest(second) };
     const decline = { only: second, list: { route: null, decline: "unsupported" } };
     await writeWorker(binaries.baseline, decline);
     await writeWorker(binaries.current, decline);

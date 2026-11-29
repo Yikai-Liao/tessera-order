@@ -20,6 +20,8 @@ use tessera_order::thresholds::{INSERTION_MAX, TILE_BYTES};
 /// The catalog fields needed to expand and validate experiments.
 #[derive(Deserialize)]
 pub(crate) struct Catalog {
+    #[serde(rename = "criterionBatchRecords")]
+    criterion_batch_records: usize,
     schema: u32,
     #[serde(rename = "pairedBlocks")]
     pub(crate) paired_blocks: PairedBlocks,
@@ -61,7 +63,7 @@ pub struct RevisionSampling {
 /// # Panics
 /// Panics for an empty input.
 pub fn criterion_batch_iterations(records_len: usize) -> u64 {
-    ((1 << 18) / records_len).max(1) as u64
+    (catalog().criterion_batch_records / records_len).max(1) as u64
 }
 
 /// Selects the first matching descending length floor from the catalog.
@@ -338,7 +340,8 @@ impl InputCase {
         self.worker_id("rust", execution)
     }
 
-    pub(crate) fn worker_id(&self, language: &str, execution: Execution) -> String {
+    /// Formats the timed case ID for a language worker.
+    pub fn worker_id(&self, language: &str, execution: Execution) -> String {
         format!("{language}/{}/{execution}", self.id())
     }
 

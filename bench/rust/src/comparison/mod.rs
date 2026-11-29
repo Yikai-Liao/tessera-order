@@ -3,7 +3,7 @@
 //! Command orchestration and persistent comparison results.
 
 mod check;
-mod go;
+pub mod go;
 mod host;
 #[cfg(feature = "compare-native")]
 mod native;
@@ -11,7 +11,7 @@ mod record;
 mod run;
 mod variant;
 
-pub use record::CaseInput;
+pub use record::{CaseInput, input_digest};
 pub use variant::{Kernel, Variant, list_variants};
 
 use crate::plan::{Execution, InputCase, Operation, catalog};
@@ -242,11 +242,11 @@ impl Options {
         probe: &record::CaseInput,
         variant: Variant,
         execution: Execution,
-    ) -> (Option<&str>, &str) {
+    ) -> (Option<String>, &str) {
         if variant.adapter == "go" {
             let capability = &self.go_routes[&(case.id(), variant.name, execution)];
             return (
-                capability["route"].as_str(),
+                capability["route"].as_str().map(str::to_owned),
                 capability["decline"].as_str().unwrap_or(""),
             );
         }
@@ -675,17 +675,29 @@ pub fn main(memory: bool) -> Result<()> {
             let probe_operation = operation.probe();
             let executions: BTreeSet<_> =
                 cases.iter().flat_map(|(_, e)| e.iter().copied()).collect();
-            for v in variant::list_variants() {
+            for v in options.available_variants() {
                 for &execution in &executions {
-                    let mut routes: Vec<(&str, Vec<&str>)> = Vec::new();
+                    let mut routes: Vec<(String, Vec<&str>)> = Vec::new();
                     for ty in &catalog().types {
-                        let probe = record::CaseInput::new(&InputCase {
+                        let case = InputCase {
                             ty: ty.id.clone(),
                             distribution: "random".into(),
                             len: 32,
                             operation: probe_operation.clone(),
-                        });
-                        let Some(route) = v.route(&probe, execution) else {
+                        };
+                        let route = if v.adapter == "go" {
+                            go::capability(
+                                options.go_worker.as_ref().ok_or("missing Go worker")?,
+                                v.name,
+                                &case,
+                                execution,
+                            )?["route"]
+                                .as_str()
+                                .map(str::to_owned)
+                        } else {
+                            v.route(&record::CaseInput::new(&case), execution)
+                        };
+                        let Some(route) = route else {
                             continue;
                         };
                         match routes.iter_mut().find(|(r, _)| *r == route) {

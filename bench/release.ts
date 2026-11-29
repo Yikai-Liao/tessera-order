@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { command, diagnostic } from "../tools/process.ts";
 import { catalog, parseColumnId, referenceColumn } from "./catalog.ts";
+import { buildGoWorker } from "./go.ts";
 import { loadPlan, type Plan, parsePlan, planFeatures, planOperations } from "./plan.ts";
 import { writeReport } from "./report/index.ts";
 import { prepareRevisions, type Revisions } from "./revisions.ts";
@@ -59,25 +60,6 @@ export function includeGoOpponents(plan: Plan): Plan {
   });
 }
 
-export async function buildGoWorker(root: string, workspace: Workspace) {
-  const { tree, directory } = workspace;
-  if (root !== tree)
-    for (const path of ["bench/go", "go/tessera"]) {
-      await rm(join(tree, path), { recursive: true, force: true });
-      await copySnapshot(join(root, path), join(tree, path), root);
-    }
-  const binary = join(directory, process.platform === "win32" ? "go-worker.exe" : "go-worker");
-  await command(
-    "go",
-    ["build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-o", binary, "."],
-    {
-      cwd: join(tree, "bench/go"),
-      env: { GOTOOLCHAIN: "go1.27.4", GOWORK: "off", GOEXPERIMENT: "simd", CGO_ENABLED: "0" },
-    },
-  );
-  return binary;
-}
-
 async function validateGoCases(
   root: string,
   out: string,
@@ -85,6 +67,13 @@ async function validateGoCases(
   executable: string,
 ) {
   const worker = await buildGoWorker(root, workspace);
+  const coordinator = await buildBenchmark(
+    workspace.tree,
+    workspace.target,
+    "smoke",
+    ["parallel-operations"],
+    { profile: "dev" },
+  );
   const operations = [
     { kind: "sort" },
     { kind: "argsort" },
@@ -108,6 +97,11 @@ async function validateGoCases(
     );
     const planPath = join(out, `${operation.kind}.json`);
     await writeFile(planPath, JSON.stringify(plan));
+    const listed = await command(executable, ["list", "--plan", planPath, "--go-worker", worker], {
+      capture: true,
+    });
+    if (!listed.split("\n").some((line) => line.startsWith("go-tessera/serial\t")))
+      throw new Error(`Comparison inventory omits Go ${operation.kind} routes`);
     await command(executable, [
       "validate",
       "--plan",
@@ -117,6 +111,21 @@ async function validateGoCases(
       "--out",
       out,
     ]);
+    await writeFile(planPath, JSON.stringify({ ...plan, implementations: ["go-tessera"] }));
+    const env = { TESSERA_BENCH_PLAN: planPath, TESSERA_GO_WORKER: worker };
+    const timedIds = await command(coordinator.executable, [], {
+      capture: true,
+      env: { ...env, TESSERA_BENCH_LIST: "1" },
+    });
+    if (
+      !timedIds.trim() ||
+      timedIds
+        .split("\n")
+        .filter(Boolean)
+        .some((id) => !id.startsWith("go/"))
+    )
+      throw new Error("Shared Criterion coordinator returned invalid Go case identities");
+    await command(coordinator.executable, ["--test"], { env });
   }
 }
 

@@ -135,39 +135,23 @@ pub(super) fn measure_case(
             .enumerate()
         {
             let (variant, execution) = active[index];
-            let (batch, elapsed_ns) = if variant.adapter == "go" {
+            let mut kernel = if variant.adapter == "go" {
                 let (binary, lock) = go_worker.ok_or("missing Go worker")?;
-                let mut worker = go::Worker::start(binary, execution, Some(lock))?;
-                let ready = worker.case("prepare", variant.name, case, execution)?;
-                go::check_input_digest(case, variant.name, &digest, &ready)?;
-                let bytes = ready["buffer_bytes"]
-                    .as_u64()
-                    .filter(|&n| n > 0)
-                    .ok_or("invalid Go batch buffer size")?;
-                let bytes = usize::try_from(bytes)?;
-                let warm = worker.batch(1)?.as_nanos().max(1) as u64;
-                let batch = batch_count(
-                    sampling.min_sample_ns,
-                    sampling.prepared_cap_bytes,
-                    warm,
-                    bytes,
-                );
-                let elapsed = worker.batch(batch)?.as_nanos().max(1) as u64;
-                (batch, elapsed)
+                go::prepare_kernel(binary, variant.name, case, execution, Some(lock), &digest)?
             } else {
-                let mut kernel = variant.prepare(&input, execution, scratch_bytes).unwrap();
-                let batch = calibrate(
-                    &mut *kernel,
-                    sampling.min_sample_ns,
-                    sampling.prepared_cap_bytes,
-                )?;
-                let elapsed = kernel
-                    .measure_batch(batch)
-                    .map_err(|e| format!("{} {}: {e}", case.id(), column_id(variant, execution)))?
-                    .as_nanos()
-                    .max(1) as u64;
-                (batch, elapsed)
+                variant.prepare(&input, execution, scratch_bytes).unwrap()
             };
+            let batch = calibrate(
+                &mut *kernel,
+                sampling.min_sample_ns,
+                sampling.prepared_cap_bytes,
+            )?;
+            let elapsed_ns = kernel
+                .measure_batch(batch)
+                .map_err(|e| format!("{} {}: {e}", case.id(), column_id(variant, execution)))?
+                .as_nanos()
+                .max(1) as u64;
+
             publish(Sample {
                 kind: "sample",
                 case_id: case.id(),

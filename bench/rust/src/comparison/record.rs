@@ -391,7 +391,7 @@ mod tests {
     }
 }
 /// Hashes logical record fields with their canonical little-endian encoding.
-pub(super) fn input_digest(input: &CaseInput) -> u64 {
+pub fn input_digest(input: &CaseInput) -> u64 {
     fn digest<T: BenchmarkRecord>(
         records: &PreparedRecords<T>,
         bytes: impl Fn(&T, &mut Vec<u8>),

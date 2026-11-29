@@ -231,3 +231,23 @@ func TestCategoryUsesTheFullKey(t *testing.T) {
 		}
 	}
 }
+
+// Independent arithmetic oracle: 2^64 mod 17 = 1. Checking literal order
+// and offsets catches a classifier shared incorrectly by adapter and checker.
+func TestWideBucketRoutes(t *testing.T) {
+	for _, implementation := range []string{"go-tessera", "go-slices-stable", "go-sort-stable", "go-radsort"} {
+		t.Run(implementation, func(t *testing.T) {
+			values := []word{{Hi: 1}, {}, {Hi: 1}}
+			call, route := chooseCall(inputCase{Type: "u128", Operation: operation{Kind: "partition-buckets", Buckets: 17}},
+				request{Implementation: implementation, Threads: 1}, records[word, word]{order: func(v word) word { return v }})
+			if call == nil {
+				t.Fatal(route)
+			}
+			offsets := call(values)
+			want := []int{0, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3}
+			if !slices.Equal(values, []word{{}, {Hi: 1}, {Hi: 1}}) || !slices.Equal(offsets, want) {
+				t.Fatalf("got records %v and offsets %v", values, offsets)
+			}
+		})
+	}
+}

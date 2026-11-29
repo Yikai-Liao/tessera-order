@@ -7,6 +7,7 @@ use super::Result;
 use crate::plan::{Execution, InputCase, record_bytes};
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     fs::File,
     io::{BufRead, BufReader, Write},
     path::Path,
@@ -121,6 +122,95 @@ impl Drop for Worker {
         // carry into the next slot. Also reap a failed worker.
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// Go adapters from the shared catalog; capabilities are queried from the worker.
+pub fn variants() -> impl Iterator<Item = super::Variant> {
+    super::variant::go_variants()
+}
+
+/// Probes one language adapter without materializing an input.
+pub fn capability(
+    binary: &Path,
+    name: &str,
+    case: &InputCase,
+    execution: Execution,
+) -> Result<Value> {
+    Worker::start(binary, execution, None)?.case("list", name, case, execution)
+}
+
+/// Prepares a Go operation behind the same verified-batch boundary as Rust adapters.
+/// Generation, restoration and verification stay outside Go's native clock.
+pub fn prepare_kernel(
+    binary: &Path,
+    name: &str,
+    case: &InputCase,
+    execution: Execution,
+    lock: Option<&File>,
+    expected_digest: &str,
+) -> Result<Box<dyn super::Kernel>> {
+    let mut worker = Worker::start(binary, execution, lock)?;
+    let ready = worker.case("prepare", name, case, execution)?;
+    check_input_digest(case, name, expected_digest, &ready)?;
+    let bytes = ready["buffer_bytes"]
+        .as_u64()
+        .filter(|&bytes| bytes > 0)
+        .ok_or("invalid Go batch buffer size")?
+        .try_into()?;
+    let route = ready["route"]
+        .as_str()
+        .ok_or("missing Go route")?
+        .to_owned();
+    Ok(Box::new(GoKernel {
+        worker: RefCell::new(worker),
+        bytes,
+        threads: execution.threads().unwrap_or(1),
+        route,
+    }))
+}
+
+struct GoKernel {
+    worker: RefCell<Worker>,
+    bytes: usize,
+    threads: usize,
+    route: String,
+}
+
+impl super::Kernel for GoKernel {
+    fn restore(&mut self, batch: usize) {
+        self.worker
+            .get_mut()
+            .request(&json!({"action": "restore", "batch": batch}))
+            .expect("restore Go batch");
+    }
+    fn run_batch(&mut self) {
+        self.worker
+            .get_mut()
+            .request(&json!({"action": "run"}))
+            .expect("run Go batch");
+    }
+    fn check(&self) -> std::result::Result<(), String> {
+        self.worker
+            .borrow_mut()
+            .request(&json!({"action": "check"}))
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+    fn measure_batch(&mut self, batch: usize) -> std::result::Result<Duration, String> {
+        self.worker
+            .get_mut()
+            .batch(batch)
+            .map_err(|error| error.to_string())
+    }
+    fn buffer_bytes(&self) -> usize {
+        self.bytes
+    }
+    fn worker_threads(&self) -> usize {
+        self.threads
+    }
+    fn description(&self) -> &str {
+        &self.route
     }
 }
 

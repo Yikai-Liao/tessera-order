@@ -69,6 +69,17 @@ export type GoBuild<Dependency = z.infer<typeof goBuildSchema>["Deps"][number]> 
   "Deps"
 > & { Deps: Dependency[] };
 
+/** Benchmark workers use one compiler configuration in local, paired and tracking runs. */
+export function readGoBuild(value: unknown): GoBuild {
+  const info = goBuildSchema.parse(value);
+  if (
+    !info.GoVersion ||
+    !info.Settings.some(({ Key, Value }) => Key === "GOEXPERIMENT" && Value === "simd")
+  )
+    throw new Error("Expected a Go SIMD benchmark build");
+  return info;
+}
+
 export const runSchema = z
   .object({
     id: z.uuid(),

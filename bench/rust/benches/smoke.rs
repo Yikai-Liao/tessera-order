@@ -17,6 +17,7 @@ fn measure(
     case: &InputCase,
     execution: Execution,
     kernel: &mut dyn Kernel,
+    id: &str,
 ) {
     let args = std::env::args().collect::<Vec<_>>();
     assert!(
@@ -28,7 +29,6 @@ fn measure(
     kernel.restore(1);
     kernel.run_batch();
     kernel.check().expect("verified output");
-    let id = case.criterion_id(execution);
     #[cfg(feature = "layout-study")]
     if let Ok(count) = std::env::var("TESSERA_BENCH_FIXED_SORTS") {
         let count: usize = count.parse().expect("integer fixed sort count");
@@ -44,10 +44,10 @@ fn measure(
     }
     let settings = revision_sampling(case.len);
     if std::env::var_os("TESSERA_BENCH_PAIRED").is_some() {
-        tessera_bench::sampling::serve(&id, kernel, case.len, settings);
+        tessera_bench::sampling::serve(id, kernel, case.len, settings);
         return;
     }
-    let mut group = criterion.benchmark_group(case.criterion_group());
+    let mut group = criterion.benchmark_group(id.rsplit_once('/').expect("timed case ID").0);
     group
         .warm_up_time(Duration::from_millis(settings.warm_ms))
         .measurement_time(Duration::from_millis(settings.window_ms))
@@ -91,7 +91,11 @@ fn main() {
         |path| std::fs::read_to_string(path).expect("read benchmark plan"),
     );
     let plan = Plan::parse(&text).expect("valid benchmark plan");
-    let available = list_variants();
+    let go_worker = std::env::var_os("TESSERA_GO_WORKER").map(std::path::PathBuf::from);
+    let available: Vec<_> = list_variants()
+        .into_iter()
+        .chain(tessera_bench::go::variants().filter(|_| go_worker.is_some()))
+        .collect();
     assert!(
         plan.implementations().iter().all(|id| available
             .iter()
@@ -113,9 +117,24 @@ fn main() {
         .unwrap()
         .into_iter()
         .flat_map(|(case, executions)| executions.into_iter().map(move |e| (case.clone(), e)))
-        .filter(|(case, e)| variant.supports(&CaseInput::new(&case.probe()), *e))
+        .filter(|(case, e)| {
+            if let Some(binary) = go_worker.as_ref().filter(|_| variant.adapter == "go") {
+                tessera_bench::go::capability(binary, variant.name, case, *e)
+                    .expect("Go capability")["route"]
+                    .is_string()
+            } else {
+                variant.supports(&CaseInput::new(&case.probe()), *e)
+            }
+        })
         .map(|(case, e)| {
-            let id = case.criterion_id(e);
+            let id = case.worker_id(
+                if variant.adapter == "go" {
+                    "go"
+                } else {
+                    "rust"
+                },
+                e,
+            );
             (case, e, id)
         })
         .collect();
@@ -161,10 +180,23 @@ fn main() {
         } else {
             0
         };
-        let mut kernel = variant
-            .prepare(&CaseInput::new(&case), execution, bytes)
-            .expect("listed capability changed");
-        measure(&mut criterion, &case, execution, kernel.as_mut());
+        let input = CaseInput::new(&case);
+        let mut kernel = if variant.adapter == "go" {
+            tessera_bench::go::prepare_kernel(
+                go_worker.as_ref().expect("Go worker"),
+                variant.name,
+                &case,
+                execution,
+                None,
+                &format!("{:016x}", tessera_bench::input_digest(&input)),
+            )
+            .expect("prepare Go kernel")
+        } else {
+            variant
+                .prepare(&input, execution, bytes)
+                .expect("listed capability changed")
+        };
+        measure(&mut criterion, &case, execution, kernel.as_mut(), &id);
     }
     criterion.final_summary();
 }

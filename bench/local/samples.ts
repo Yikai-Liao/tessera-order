@@ -5,6 +5,7 @@ import { platform } from "node:os";
 import { basename, dirname } from "node:path";
 import { command, diagnostic } from "../../tools/process.ts";
 import { parseCriterionId, revisionSampling } from "../catalog.ts";
+import { goCaseRequest } from "../go.ts";
 import { type LocalRun, shardCases } from "./model.ts";
 
 /** Serial cases measured at once on a host reserved for four-thread cases. Each lane
@@ -65,7 +66,7 @@ export async function measureSamples(
     ) => {
       // Identical argv shape avoids changing the initial stack layout by revision name.
       const binary = binaries[role];
-      const go = run.go?.requests[id];
+      const go = run.go ? goCaseRequest(id) : undefined;
       const argv = [
         ...(mask ? ["taskset", "-c", mask] : []),
         `./${basename(binary)}`,

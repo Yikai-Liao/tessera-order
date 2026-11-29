@@ -32,7 +32,7 @@ while read -r request; do
         *'"action":"info"'*) printf '%s\n' '{{"GoVersion":"probe"}}' ;;
         *'"action":"list"'*) printf '%s\n' '{{"id":"go/{case_id}/serial","route":"probe"}}' ;;
         *'"action":"prepare"'*'"include_digest":true'*)
-            printf '{{"id":"go/{case_id}/serial","digest":"%s","buffer_bytes":8000}}\n' "$PROBE_DIGEST" ;;
+            printf '{{"id":"go/{case_id}/serial","digest":"%s","buffer_bytes":8000,"route":"probe"}}\n' "$PROBE_DIGEST" ;;
         *'"action":"batch"'*)
             printf 'batch\n' >> "$PROBE_LOG"
             printf '%s\n' '{{"elapsed_ns":1000000,"sorts":1}}' ;;

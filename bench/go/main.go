@@ -55,9 +55,6 @@ func main() {
 }
 
 func runWorker() error {
-	if len(os.Args) == 2 && (os.Args[1] == "--track" || os.Args[1] == "--verify-tracking") {
-		return track(os.Stdin, os.Stdout, os.Args[1] == "--verify-tracking")
-	}
 	return serve(os.Stdin, os.Stdout)
 }
 
@@ -160,6 +157,27 @@ func serve(input io.Reader, output io.Writer) error {
 			if err := write(result); err != nil {
 				return err
 			}
+		case "restore", "run", "check":
+			if slot.run == nil {
+				return fmt.Errorf("%s requires a prepared case", req.Action)
+			}
+			switch req.Action {
+			case "restore":
+				if req.Batch < 1 {
+					return fmt.Errorf("restore requires a positive count")
+				}
+				slot.restore(req.Batch)
+			case "run":
+				slot.run()
+			case "check":
+				if err := slot.check(); err != nil {
+					return err
+				}
+			}
+			if err := write(struct{}{}); err != nil {
+				return err
+			}
+
 		case "batch":
 			if slot.run == nil || req.Batch < 1 {
 				return fmt.Errorf("batch requires a prepared case and positive count")

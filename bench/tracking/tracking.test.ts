@@ -111,7 +111,7 @@ test("tracking admits composition references and excludes revision controls", ()
   }
 });
 
-test("tracking launches each Go column with its own execution and request files", {
+test("tracking launches Go through the shared Criterion entry point and execution", {
   skip: process.platform !== "linux",
 }, async (t) => {
   const app = await mkdtemp(join(tmpdir(), "tessera-tracking-launch-"));
@@ -121,20 +121,19 @@ test("tracking launches each Go column with its own execution and request files"
   await writeFile(script, entry.replaceAll("/app", app));
   await writeFile(
     join(app, "benchmark"),
-    '#!/bin/sh\nset -eu\nprintf "%s %s\\n" "$1" "$GOMAXPROCS"\ncat\n',
+    '#!/bin/sh\nset -eu\nprintf "%s %s %s\\n" "$1" "$GOMAXPROCS" "$TESSERA_GO_WORKER"\nprintf "%s\\n" "$TESSERA_BENCH_IDS"\n',
     { mode: 0o755 },
   );
+  await writeFile(join(app, "go-worker"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   for (const [execution, threads] of [
     ["serial", 1],
     ["t4", 4],
   ]) {
     const id = PREVIEW_CASE.replace("rust/", "go/").replace("/serial", "/" + execution);
-    const payload = JSON.stringify({ id }) + "\n";
     await writeFile(join(app, "cases.ids"), id + "\n");
-    await writeFile(join(app, "cases.jsonl"), payload);
     assert.equal(
       execFileSync("sh", [script, "--test"], { encoding: "utf8" }),
-      "--verify-tracking " + threads + "\n" + payload,
+      `--test ${threads} ${join(app, "go-worker")}\n${id}\n`,
     );
   }
 });

@@ -526,7 +526,11 @@ fn find_scratch_bytes(case: &InputCase, rows: &[Value]) -> Option<usize> {
         .map(|n| n as usize)
 }
 /// Checks every supported adapter against each case's shared reference.
-fn validate_cases(options: &Options, cases: &[(InputCase, Vec<Execution>)]) -> Result<()> {
+fn validate_cases(
+    options: &Options,
+    cases: &[(InputCase, Vec<Execution>)],
+    lock: &File,
+) -> Result<()> {
     for (index, (case, executions)) in cases.iter().enumerate() {
         eprintln!(
             "Validating {}/{}: {} ({BUILD})",
@@ -538,7 +542,8 @@ fn validate_cases(options: &Options, cases: &[(InputCase, Vec<Execution>)]) -> R
         let digest = std::cell::LazyCell::new(|| format!("{:016x}", record::input_digest(&input)));
         for (v, e) in options.supported_columns(case, executions) {
             if v.adapter == "go" {
-                let mut worker = go::Worker::start(options.go_worker.as_ref().unwrap(), e, None)?;
+                let mut worker =
+                    go::Worker::start(options.go_worker.as_ref().unwrap(), e, Some(lock))?;
                 let result = worker.case("verify", v.name, case, e, Some(&input))?;
                 go::check_input_digest(case, v.name, &digest, &result)?;
             } else if let Some(mut k) = v.prepare(&input, e, 32_768) {
@@ -716,7 +721,7 @@ pub fn main(memory: bool) -> Result<()> {
         "validate" | "run" => {
             let lock = lock_worker(&options.output_dir, "comparison")?;
             if options.command == "validate" {
-                validate_cases(&options, &cases)
+                validate_cases(&options, &cases, &lock)
             } else {
                 measure_cases(&options, &cases, &lock)
             }

@@ -198,8 +198,11 @@ type Confirm<V> = Option<(bool, bool, bool, V, V)>;
 /// leaves (requiring only `T: Send`), reusing serial `confirm_order`. Only runs
 /// after strided pair sampling passes, on flat-sampled nonconstant slices, or
 /// below `ORDER_SAMPLE_MIN_LEN`. A `<= 64`-record serial prefix check catches
-/// early inversions before spawning tasks; otherwise extra reads past a serial
-/// early exit stay within `<= records.len() + 64 + 2 * leaves`.
+/// early inversions before spawning tasks; otherwise work past a serial early
+/// exit is bounded by one `confirm_order` call on the prefix (`<= 65` scalar
+/// reads) plus one per leaf (`<= s.len() + 1` scalar reads) and two boundary
+/// reads per confirmed leaf (`<= records.len() + 65 + 3 * leaves` total scalar
+/// extractor calls).
 fn confirm_order_parallel<T: Send, E: Extract<T> + Clone + Send + Sync>(
     records: &mut [T],
     extractor: &mut E,

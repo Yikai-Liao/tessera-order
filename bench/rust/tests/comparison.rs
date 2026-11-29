@@ -31,7 +31,8 @@ while read -r request; do
     case "$request" in
         *'"action":"info"'*) printf '%s\n' '{{"GoVersion":"probe"}}' ;;
         *'"action":"list"'*) printf '%s\n' '{{"id":"go/{case_id}/serial","route":"probe"}}' ;;
-        *'"action":"prepare"'*'"include_digest":true'*)
+        *'"action":"prepare"'*)
+            dd bs=1 count=8000 of=/dev/null 2>/dev/null || exit
             printf '{{"id":"go/{case_id}/serial","digest":"%s","buffer_bytes":8000,"route":"probe"}}\n' "$PROBE_DIGEST" ;;
         *'"action":"batch"'*)
             printf 'batch\n' >> "$PROBE_LOG"

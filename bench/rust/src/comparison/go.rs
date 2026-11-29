@@ -3,13 +3,16 @@
 //! The Go worker owns concrete calls, verification and its clock. The Rust
 //! coordinator owns case identities, block order and journal publication.
 
-use super::Result;
+use super::{
+    Result,
+    record::{self, CaseInput},
+};
 use crate::plan::{Execution, InputCase, record_bytes};
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
     fs::File,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, BufWriter, Write},
     path::Path,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     time::Duration,
@@ -17,7 +20,7 @@ use std::{
 
 pub(super) struct Worker {
     child: Child,
-    input: ChildStdin,
+    input: BufWriter<ChildStdin>,
     output: BufReader<ChildStdout>,
 }
 
@@ -62,15 +65,23 @@ impl Worker {
             .stdout(Stdio::piped())
             .spawn()?;
         Ok(Self {
-            input: child.stdin.take().expect("piped stdin"),
+            input: BufWriter::new(child.stdin.take().expect("piped stdin")),
             output: BufReader::new(child.stdout.take().expect("piped stdout")),
             child,
         })
     }
 
     pub(super) fn request(&mut self, request: &Value) -> Result<Value> {
+        self.exchange(request, None)
+    }
+
+    fn exchange(&mut self, request: &Value, records: Option<&CaseInput>) -> Result<Value> {
         serde_json::to_writer(&mut self.input, request)?;
         self.input.write_all(b"\n")?;
+        if let Some(records) = records {
+            record::write_input(records, &mut self.input)?;
+        }
+        self.input.flush()?;
         let mut line = String::new();
         if self.output.read_line(&mut line)? == 0 {
             return Err(format!("Go worker exited while handling {}", request["action"]).into());
@@ -88,14 +99,14 @@ impl Worker {
         name: &str,
         case: &InputCase,
         execution: Execution,
+        records: Option<&CaseInput>,
     ) -> Result<Value> {
         let mut request = case_descriptor(case, execution);
         request["action"] = json!(action);
         request["implementation"] = json!(name);
         request["threads"] = json!(execution.threads().unwrap_or(1));
         request["parallel"] = json!(execution.threads().is_some());
-        request["include_digest"] = json!(action == "prepare");
-        let result = self.request(&request)?;
+        let result = self.exchange(&request, records)?;
         if result["id"] != request["id"] {
             return Err(format!(
                 "Go worker returned the wrong timed ID for {}",
@@ -137,7 +148,7 @@ pub fn capability(
     case: &InputCase,
     execution: Execution,
 ) -> Result<Value> {
-    Worker::start(binary, execution, None)?.case("list", name, case, execution)
+    Worker::start(binary, execution, None)?.case("list", name, case, execution, None)
 }
 
 /// Prepares a Go operation behind the same verified-batch boundary as Rust adapters.
@@ -148,11 +159,16 @@ pub fn prepare_kernel(
     case: &InputCase,
     execution: Execution,
     lock: Option<&File>,
-    expected_digest: &str,
+    input: &CaseInput,
 ) -> Result<Box<dyn super::Kernel>> {
     let mut worker = Worker::start(binary, execution, lock)?;
-    let ready = worker.case("prepare", name, case, execution)?;
-    check_input_digest(case, name, expected_digest, &ready)?;
+    let ready = worker.case("prepare", name, case, execution, Some(input))?;
+    check_input_digest(
+        case,
+        name,
+        &format!("{:016x}", record::input_digest(input)),
+        &ready,
+    )?;
     let bytes = ready["buffer_bytes"]
         .as_u64()
         .filter(|&bytes| bytes > 0)

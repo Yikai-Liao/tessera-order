@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/binary"
 	"fmt"
+	"io"
 	"math"
 	"unsafe"
 
@@ -36,71 +37,95 @@ type records[T comparable, K any] struct {
 	owned  bool
 }
 
-func materialize[T any](c inputCase, probe bool, width int, floats bool, convert func(word, int) T) []T {
-	if probe {
+// recordInput reads the canonical logical-record stream from the coordinator.
+// One reusable byte buffer keeps transport independent of the measured batches.
+type recordInput struct {
+	reader io.Reader
+	buffer []byte
+	err    error
+}
+
+func (input *recordInput) read(size int) []byte {
+	if input.err != nil {
+		return nil
+	}
+	if size < 0 {
+		input.err = fmt.Errorf("invalid record field length")
+		return nil
+	}
+	if cap(input.buffer) < size {
+		input.buffer = make([]byte, size)
+	}
+	data := input.buffer[:size]
+	_, input.err = io.ReadFull(input.reader, data)
+	return data
+}
+
+func materialize[T any](c inputCase, input *recordInput, width int, convert func([]byte) T) []T {
+	if input == nil {
 		return nil
 	}
 	values := make([]T, c.Len)
-	for i, raw := range drawKeys(c.Distribution, c.Len, width, floats) {
-		values[i] = convert(raw, i)
+	for i := range values {
+		raw := input.read(width)
+		if input.err != nil {
+			return nil
+		}
+		values[i] = convert(raw)
+		if input.err != nil {
+			return nil
+		}
 	}
 	return values
 }
 
-func prepare(c inputCase, req request, probe bool) (prepared, string) {
-	u32 := func(w word, _ int) uint32 { return uint32(w.Lo) }
-	u64 := func(w word, _ int) uint64 { return w.Lo }
-	f64 := func(w word, _ int) float64 { return math.Float64frombits(w.Lo) }
+func prepare(c inputCase, req request, input *recordInput) (prepared, string) {
+	u32 := binary.LittleEndian.Uint32
+	u64 := binary.LittleEndian.Uint64
+	f64 := func(raw []byte) float64 { return math.Float64frombits(u64(raw)) }
 	append64 := binary.LittleEndian.AppendUint64
 	order64 := func(value uint64) word { return word{Lo: value} }
 	orderFloat := func(value float64) word { return word{Lo: floatOrder(math.Float64bits(value))} }
 	switch c.Type {
 	case "u32":
-		return direct(c, req, materialize(c, probe, 32, false, u32),
+		return direct(c, req, materialize(c, input, 4, u32),
 			func(v uint32) word { return order64(uint64(v)) }, func(b []byte, v uint32) []byte {
 				return binary.LittleEndian.AppendUint32(b, v)
 			})
 	case "u64":
-		return direct(c, req, materialize(c, probe, 64, false, u64), order64, append64)
+		return direct(c, req, materialize(c, input, 8, u64), order64, append64)
 	case "u128":
-		return direct(c, req, materialize(c, probe, 128, false, func(w word, _ int) word { return w }),
+		return direct(c, req, materialize(c, input, 16, func(raw []byte) word { return word{Lo: u64(raw), Hi: u64(raw[8:])} }),
 			func(v word) word { return v }, func(b []byte, v word) []byte { return append64(append64(b, v.Lo), v.Hi) })
 	case "f64":
-		return direct(c, req, materialize(c, probe, 64, true, f64), orderFloat,
+		return direct(c, req, materialize(c, input, 8, f64), orderFloat,
 			func(b []byte, v float64) []byte { return append64(b, math.Float64bits(v)) })
 	case "reverse_u64":
-		values := materialize(c, probe, 64, false, func(w word, _ int) tessera.ReverseKey[uint64] { return tessera.Reverse(^w.Lo) })
+		values := materialize(c, input, 8, func(raw []byte) tessera.ReverseKey[uint64] { return tessera.Reverse(u64(raw)) })
 		return direct(c, req, values,
 			func(v tessera.ReverseKey[uint64]) word { return order64(^v.Value) },
 			func(b []byte, v tessera.ReverseKey[uint64]) []byte { return append64(b, v.Value) })
 	case "reverse_f64":
-		values := materialize(c, probe, 64, true, func(w word, _ int) tessera.ReverseKey[float64] {
-			return tessera.Reverse(math.Float64frombits(w.Lo ^ (1 << 63)))
-		})
+		values := materialize(c, input, 8, func(raw []byte) tessera.ReverseKey[float64] { return tessera.Reverse(f64(raw)) })
 		return direct(c, req, values,
 			func(v tessera.ReverseKey[float64]) word { return order64(^orderFloat(v.Value).Lo) },
 			func(b []byte, v tessera.ReverseKey[float64]) []byte { return append64(b, math.Float64bits(v.Value)) })
 	case "row_u32":
-		values := materialize(c, probe, 32, false, func(w word, i int) row32 { return row32{uint32(w.Lo), uint32(i)} })
+		values := materialize(c, input, 8, func(raw []byte) row32 { return row32{u32(raw), u32(raw[4:])} })
 		return assemble(c, req, records[row32, uint32]{values: values, key: func(v *row32) uint32 { return v.key },
 			order: func(v row32) word { return order64(uint64(v.key)) }, append: func(b []byte, v row32) []byte {
 				return binary.LittleEndian.AppendUint32(binary.LittleEndian.AppendUint32(b, v.key), v.index)
 			}})
 	case "row_u64":
-		values := materialize(c, probe, 64, false, func(w word, i int) row64 { return row64{key: w.Lo, index: uint32(i)} })
+		values := materialize(c, input, 12, func(raw []byte) row64 { return row64{key: u64(raw), index: u32(raw[8:])} })
 		return assemble(c, req, records[row64, uint64]{values: values, key: func(v *row64) uint64 { return v.key },
 			order: func(v row64) word { return order64(v.key) }, append: func(b []byte, v row64) []byte {
 				return binary.LittleEndian.AppendUint32(append64(b, v.key), v.index)
 			}})
 	case "record128", "rec128_u64":
-		values := materialize(c, probe, 64, false, func(w word, i int) wide {
-			value := wide{key: w.Lo}
-			if c.Type == "record128" {
-				for j := range value.payload {
-					value.payload[j] = byte(i*31 + j)
-				}
-			}
-			binary.LittleEndian.PutUint64(value.payload[:], uint64(i))
+		values := materialize(c, input, 128, func(raw []byte) wide {
+			value := wide{key: u64(raw)}
+			copy(value.payload[:], raw[8:])
 			return value
 		})
 		return assemble(c, req, records[wide, uint64]{values: values, key: func(v *wide) uint64 { return v.key },
@@ -108,8 +133,13 @@ func prepare(c inputCase, req request, probe bool) (prepared, string) {
 				return append(append64(b, v.key), v.payload[:]...)
 			}})
 	case "owned":
-		values := materialize(c, probe, 64, false, func(w word, i int) owned {
-			return owned{key: w.Lo, payload: fmt.Sprintf("%016x", i)}
+		values := materialize(c, input, 16, func(raw []byte) owned {
+			key, size := u64(raw), u64(raw[8:])
+			if size > uint64(^uint(0)>>1) {
+				input.err = fmt.Errorf("invalid payload length")
+				return owned{}
+			}
+			return owned{key: key, payload: string(input.read(int(size)))}
 		})
 		return assemble(c, req, records[owned, uint64]{values: values, key: func(v *owned) uint64 { return v.key },
 			order: func(v owned) word { return order64(v.key) }, owned: true, append: func(b []byte, v owned) []byte {

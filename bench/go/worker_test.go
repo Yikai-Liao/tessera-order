@@ -5,49 +5,59 @@ package main
 import (
 	"bytes"
 	"cmp"
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
+	"hash/fnv"
 	"math"
-	"os"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
 )
 
-func TestInputVectors(t *testing.T) {
-	data, err := os.ReadFile("../../conformance/vectors/benchmark-inputs.json")
-	if err != nil {
-		t.Fatal(err)
+// Literal record bytes make decoding independent of the Rust generator and
+// check every observable bit, including payload identity and float NaNs.
+func TestCanonicalRecordDecoding(t *testing.T) {
+	wide := make([]byte, 128)
+	for i := range wide {
+		wide[i] = byte(i)
 	}
-	var fixture struct {
-		Schema  int
-		Seed    int
-		Lengths []int
-		Types   map[string]struct {
-			RecordBytes   int `json:"record_bytes"`
-			Distributions map[string][]string
-		}
-	}
-	if err := json.Unmarshal(data, &fixture); err != nil || fixture.Schema != 2 || fixture.Seed != 1 ||
-		len(fixture.Lengths) == 0 || len(fixture.Types) == 0 {
-		t.Fatalf("invalid input vectors: %v", err)
-	}
-	for ty, spec := range fixture.Types {
-		for distribution, hashes := range spec.Distributions {
-			if len(hashes) != len(fixture.Lengths) {
-				t.Fatalf("%s/%s: expected a digest per length", ty, distribution)
+	owned := binary.LittleEndian.AppendUint64(nil, 9)
+	owned = binary.LittleEndian.AppendUint64(owned, 16)
+	owned = append(owned, "0000000000000000"...)
+	for _, tc := range []struct {
+		ty    string
+		width int
+		data  []byte
+	}{
+		{"u32", 4, []byte{255, 254, 253, 252}},
+		{"u64", 8, []byte{1, 2, 3, 4, 5, 6, 7, 8}},
+		{"u128", 16, []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}},
+		{"f64", 8, binary.LittleEndian.AppendUint64(nil, 0x7ff8000000000001)},
+		{"reverse_u64", 8, binary.LittleEndian.AppendUint64(nil, 0x800000000000000a)},
+		{"reverse_f64", 8, binary.LittleEndian.AppendUint64(nil, 0x8000000000000000)},
+		{"row_u32", 8, []byte{4, 3, 2, 1, 0, 0, 0, 0}},
+		{"row_u64", 16, []byte{8, 7, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0}},
+		{"record128", 128, wide}, {"rec128_u64", 128, wide},
+		{"owned", 32, owned},
+	} {
+		t.Run(tc.ty, func(t *testing.T) {
+			source := recordInput{reader: bytes.NewReader(tc.data)}
+			slot, route := prepare(inputCase{Type: tc.ty, Len: 1, Operation: operation{Kind: "sort"}},
+				request{Implementation: "go-tessera", Threads: 1, RecordBytes: tc.width}, &source)
+			if source.err != nil || slot.digest == nil {
+				t.Fatalf("%s: %v", route, source.err)
 			}
-			for i, length := range fixture.Lengths {
-				c := inputCase{Type: ty, Distribution: distribution, Len: length, Operation: operation{Kind: "sort"}}
-				p, route := prepare(c, request{Implementation: "go-tessera", Threads: 1, RecordBytes: spec.RecordBytes}, false)
-				if p.digest == nil {
-					t.Fatalf("unsupported fixture %s/%s/%d: %s", ty, distribution, length, route)
-				}
-				if actual := p.digest(); actual != hashes[i] {
-					t.Errorf("%s/%s/%d: got %s, expected %s", ty, distribution, length, actual, hashes[i])
-				}
+			hash := fnv.New64a()
+			hash.Write(tc.data)
+			if got, want := slot.digest(), fmt.Sprintf("%016x", hash.Sum64()); got != want {
+				t.Fatalf("got %s want %s", got, want)
 			}
-		}
+			if err := verifyPrepared(slot); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
@@ -70,7 +80,7 @@ func TestDeclines(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := inputCase{Type: tc.ty, Operation: operation{Kind: tc.op}}
 			req := request{Implementation: tc.implementation, Threads: tc.threads, Parallel: tc.threads > 1, RecordBytes: tc.width}
-			p, reason := prepare(c, req, true)
+			p, reason := prepare(c, req, nil)
 			if p.bytes != 0 || reason != tc.reason {
 				t.Fatalf("got %d bytes and %q, expected decline %q", p.bytes, reason, tc.reason)
 			}
@@ -81,7 +91,7 @@ func TestDeclines(t *testing.T) {
 func TestVerifyWithoutTiming(t *testing.T) {
 	old := runtime.GOMAXPROCS(1)
 	defer runtime.GOMAXPROCS(old)
-	c := inputCase{Type: "row_u64", Distribution: "d16", Len: 32, Operation: operation{Kind: "partition-buckets", Buckets: 17}}
+	c := inputCase{Type: "row_u64", Len: 32, Operation: operation{Kind: "partition-buckets", Buckets: 17}}
 	req := request{Case: c, ID: "go/partition-buckets/row_u64/d16/32/s1/17/serial",
 		Implementation: "go-tessera", Threads: 1, RecordBytes: 16}
 	var source, replies bytes.Buffer
@@ -89,6 +99,12 @@ func TestVerifyWithoutTiming(t *testing.T) {
 		req.Action = action
 		if err := json.NewEncoder(&source).Encode(req); err != nil {
 			t.Fatal(err)
+		}
+		if action == "verify" {
+			for i := 0; i < c.Len; i++ {
+				source.Write(binary.LittleEndian.AppendUint64(nil, uint64(i%16)))
+				source.Write(binary.LittleEndian.AppendUint32(nil, uint32(i)))
+			}
 		}
 	}
 	if err := serve(&source, &replies); err != nil {
@@ -107,7 +123,6 @@ func TestVerifyGates(t *testing.T) {
 	}{
 		{"wrong-workers", `{"action":"verify","threads":0}`, "GOMAXPROCS differs"},
 		{"unprepared-batch", `{"action":"batch","batch":1}`, "batch requires"},
-		{"unprepared-paired", "warm", "paired request requires"},
 		{"unknown-action", `{"action":"other"}`, "unknown worker request"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -119,28 +134,34 @@ func TestVerifyGates(t *testing.T) {
 	}
 }
 
-func TestPrepareDigestIsOptIn(t *testing.T) {
+func TestCanonicalStreamFraming(t *testing.T) {
 	old := runtime.GOMAXPROCS(1)
 	defer runtime.GOMAXPROCS(old)
-	req := request{
-		Action: "prepare", Case: inputCase{Type: "u64", Distribution: "random", Len: 1000, Operation: operation{Kind: "sort"}},
-		Implementation: "go-tessera", RecordBytes: 8, Threads: 1,
-	}
-	for _, include := range []bool{false, true} {
-		req.IncludeDigest = include
+	req := request{Action: "prepare", Case: inputCase{Type: "u64", Len: 1, Operation: operation{Kind: "sort"}},
+		Implementation: "go-tessera", RecordBytes: 8, Threads: 1}
+	for _, truncated := range []bool{false, true} {
 		var source, replies bytes.Buffer
-		if err := json.NewEncoder(&source).Encode(req); err != nil {
+		json.NewEncoder(&source).Encode(req)
+		data := binary.LittleEndian.AppendUint64(nil, 10) // Binary contains a JSON-line delimiter.
+		if truncated {
+			source.Write(data[:7])
+		} else {
+			source.Write(data)
+			source.WriteString("{\"action\":\"batch\",\"batch\":1}\n")
+		}
+		err := serve(&source, &replies)
+		if truncated {
+			if err == nil || !strings.Contains(err.Error(), "canonical records") {
+				t.Fatalf("accepted truncated input: %v", err)
+			}
+			continue
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err := serve(&source, &replies); err != nil {
-			t.Fatal(err)
-		}
-		var reply map[string]json.RawMessage
-		if err := json.Unmarshal(replies.Bytes(), &reply); err != nil {
-			t.Fatal(err)
-		}
-		if digest, present := reply["digest"]; present != include || include && len(digest) != 18 {
-			t.Fatalf("include_digest=%t: unexpected reply %s", include, replies.Bytes())
+		lines := strings.Split(strings.TrimSpace(replies.String()), "\n")
+		if len(lines) != 2 || !strings.Contains(lines[0], "digest") || !strings.Contains(lines[1], "elapsed_ns") {
+			t.Fatalf("unexpected framed replies %s", replies.String())
 		}
 	}
 }
@@ -205,9 +226,9 @@ func TestVerifierRejectsDamage(t *testing.T) {
 func TestOneWorkerIsParallel(t *testing.T) {
 	c := inputCase{Type: "u32", Operation: operation{Kind: "sort"}}
 	req := request{Implementation: "go-tessera", Threads: 1, RecordBytes: 4}
-	_, serial := prepare(c, req, true)
+	_, serial := prepare(c, req, nil)
 	req.Parallel = true
-	_, parallel := prepare(c, req, true)
+	_, parallel := prepare(c, req, nil)
 	if serial != "Sort" || parallel != "ParSort" {
 		t.Fatalf("serial = %q, t1 = %q", serial, parallel)
 	}

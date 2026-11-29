@@ -390,48 +390,71 @@ mod tests {
         assert!(nan.order(&other_nan).is_gt());
     }
 }
-/// Hashes logical record fields with their canonical little-endian encoding.
-pub fn input_digest(input: &CaseInput) -> u64 {
-    fn digest<T: BenchmarkRecord>(
+/// Writes logical record fields in their canonical little-endian encoding.
+/// The Go worker reads this stream before constructing any measured batches.
+pub(super) fn write_input(
+    input: &CaseInput,
+    writer: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    fn write_records<T: BenchmarkRecord>(
         records: &PreparedRecords<T>,
+        writer: &mut impl std::io::Write,
         bytes: impl Fn(&T, &mut Vec<u8>),
-    ) -> u64 {
+    ) -> std::io::Result<()> {
         let mut record = Vec::with_capacity(128);
-        let mut hash = 0xcbf29ce484222325u64;
         for value in records.original() {
             record.clear();
             bytes(value, &mut record);
-            for &byte in &record {
-                hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
-            }
+            writer.write_all(&record)?;
         }
-        hash
+        Ok(())
     }
     match input {
-        CaseInput::U32(v) => digest(v, |v, b| b.extend(v.to_le_bytes())),
-        CaseInput::U64(v) => digest(v, |v, b| b.extend(v.to_le_bytes())),
-        CaseInput::U128(v) => digest(v, |v, b| b.extend(v.to_le_bytes())),
-        CaseInput::F64(v) => digest(v, |v, b| b.extend(v.to_bits().to_le_bytes())),
-        CaseInput::ReverseU64(v) => digest(v, |v, b| b.extend(v.0.to_le_bytes())),
-        CaseInput::ReverseF64(v) => digest(v, |v, b| b.extend(v.0.to_bits().to_le_bytes())),
-        CaseInput::Row32(v) => digest(v, |v, b| {
+        CaseInput::U32(v) => write_records(v, writer, |v, b| b.extend(v.to_le_bytes())),
+        CaseInput::U64(v) => write_records(v, writer, |v, b| b.extend(v.to_le_bytes())),
+        CaseInput::U128(v) => write_records(v, writer, |v, b| b.extend(v.to_le_bytes())),
+        CaseInput::F64(v) => write_records(v, writer, |v, b| b.extend(v.to_bits().to_le_bytes())),
+        CaseInput::ReverseU64(v) => write_records(v, writer, |v, b| b.extend(v.0.to_le_bytes())),
+        CaseInput::ReverseF64(v) => {
+            write_records(v, writer, |v, b| b.extend(v.0.to_bits().to_le_bytes()))
+        }
+        CaseInput::Row32(v) => write_records(v, writer, |v, b| {
             b.extend(v.key.to_le_bytes());
             b.extend(v.row.to_le_bytes());
         }),
-        CaseInput::Row64(v) => digest(v, |v, b| {
+        CaseInput::Row64(v) => write_records(v, writer, |v, b| {
             b.extend(v.key.to_le_bytes());
             b.extend(v.row.to_le_bytes());
         }),
-        CaseInput::WideRecord(v) => digest(v, |v, b| {
+        CaseInput::WideRecord(v) => write_records(v, writer, |v, b| {
             b.extend(v.key.to_le_bytes());
             b.extend(v.payload);
         }),
-        CaseInput::OwnedRecord(v) => digest(v, |v, b| {
+        CaseInput::OwnedRecord(v) => write_records(v, writer, |v, b| {
             b.extend(v.key.to_le_bytes());
             b.extend((v.payload.len() as u64).to_le_bytes());
             b.extend(v.payload.as_bytes());
         }),
     }
+}
+
+/// Hashes the same canonical record stream supplied to foreign workers.
+pub(super) fn input_digest(input: &CaseInput) -> u64 {
+    struct Digest(u64);
+    impl std::io::Write for Digest {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            for &byte in bytes {
+                self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut digest = Digest(0xcbf29ce484222325);
+    write_input(input, &mut digest).expect("in-memory digest");
+    digest.0
 }
 
 #[cfg(test)]

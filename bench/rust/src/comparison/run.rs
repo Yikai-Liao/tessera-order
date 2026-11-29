@@ -5,7 +5,7 @@
 use super::{InputCase, go, record, variant::Kernel, variant::Variant};
 use crate::plan::{Column, Execution};
 use serde::Serialize;
-use std::{cell::LazyCell, fs::File, path::Path};
+use std::{fs::File, path::Path};
 
 /// Fixed block budget and limits for calibrating each verified sample.
 pub(super) struct Sampling {
@@ -116,7 +116,6 @@ pub(super) fn measure_case(
     mut publish: impl FnMut(Sample) -> super::Result<()>,
 ) -> super::Result<()> {
     let input = record::CaseInput::new(case);
-    let digest = LazyCell::new(|| format!("{:016x}", record::input_digest(&input)));
     let mut active = columns.to_vec();
     let control = active
         .iter()
@@ -137,7 +136,7 @@ pub(super) fn measure_case(
             let (variant, execution) = active[index];
             let mut kernel = if variant.adapter == "go" {
                 let (binary, lock) = go_worker.ok_or("missing Go worker")?;
-                go::prepare_kernel(binary, variant.name, case, execution, Some(lock), &digest)?
+                go::prepare_kernel(binary, variant.name, case, execution, Some(lock), &input)?
             } else {
                 variant.prepare(&input, execution, scratch_bytes).unwrap()
             };

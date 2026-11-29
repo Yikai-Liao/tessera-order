@@ -212,7 +212,7 @@ def test_empty_scalar_and_validation():
         if name.endswith("inplace"):
             with pytest.raises(ValueError, match="read-only"):
                 getattr(ts, name)(a, *([[]] if args else []))
-    for dtype in (
+    unsupported_dtypes = [
         "?",
         "f2",
         "c8",
@@ -223,8 +223,10 @@ def test_empty_scalar_and_validation():
         "M8[ns]",
         "m8[ns]",
         [("x", "i4")],
-        np.longdouble,
-    ):
+    ]
+    if np.dtype(np.longdouble) != np.dtype("f8"):
+        unsupported_dtypes.append(np.longdouble)
+    for dtype in unsupported_dtypes:
         a = np.empty(0, dtype=dtype)
         for name in NAMES:
             with pytest.raises(TypeError):
@@ -388,6 +390,19 @@ def test_key_callback_structured_record_edits_remain_in_input():
     np.testing.assert_array_equal(source["score"], [2, 1])
 
 
+def test_flat_key_mutation_on_reversed_records_is_detected():
+    dtype = [("score", "i4"), ("tag", "i4")]
+    source = np.array([(3, 30), (1, 10)], dtype=dtype)[::-1]
+
+    def key(record):
+        record["tag"] = 99
+        return record["score"]
+
+    with pytest.raises(ValueError, match="array modified during sort"):
+        ts.sort(source, axis=None, key=key)
+    np.testing.assert_array_equal(source["tag"], [99, 99])
+
+
 def test_empty_argpartition_ranks_preserve_input_order():
     values = np.array([[3, 1, 2], [6, 4, 5]])
     for axis in (None, 0, 1):
@@ -401,8 +416,15 @@ def test_empty_argpartition_ranks_preserve_input_order():
                 values.shape,
             )
         np.testing.assert_array_equal(result, expected)
-        keyed = ts.argpartition(values, [], axis=axis, key=lambda value: -value)
+        calls = []
+
+        def key(value):
+            calls.append(value)
+            return -value
+
+        keyed = ts.argpartition(values, [], axis=axis, key=key)
         np.testing.assert_array_equal(keyed, expected)
+        assert len(calls) == values.size
 
 
 def test_interleaved_nonoverlapping_inplace_layout():

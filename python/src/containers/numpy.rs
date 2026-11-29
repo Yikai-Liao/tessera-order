@@ -123,6 +123,17 @@ fn lanes<'py>(
     Ok(Box::new(indices.map(move |index| moved.get_item(index?))))
 }
 
+fn keyed_lanes<'py>(
+    a: &Bound<'py, PyAny>,
+    np: &Bound<'py, PyAny>,
+    axis: Option<usize>,
+) -> PyResult<Box<dyn Iterator<Item = PyResult<Bound<'py, PyAny>>> + 'py>> {
+    if axis.is_none() {
+        return Ok(Box::new(std::iter::once(a.getattr("flat"))));
+    }
+    lanes(a, np, axis)
+}
+
 /// Copy POD as opaque records when `NumPy` authorizes that view. Reference-bearing
 /// and custom dtypes retain `NumPy`'s own lifecycle-aware representation.
 fn snapshot<'py>(
@@ -213,7 +224,7 @@ pub(super) fn execute(
         };
         let mut scalars = keys::ScalarTypes::new(py)?;
         let mut numeric = Vec::new();
-        for lane in lanes(&source, np, axis)? {
+        for lane in keyed_lanes(&source, np, axis)? {
             let lane = lane?;
             let mut keys = NumericKeys::Empty;
             for value in lane.try_iter()? {

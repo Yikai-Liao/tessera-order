@@ -101,6 +101,8 @@ def test_empty_and_argument_errors():
         unsupported = array.array(code, "ba")
         with pytest.raises(TypeError):
             ts.sort(unsupported)
+        with pytest.raises(TypeError):
+            ts.sort(array.array(code))
 
 
 def test_index_threads():

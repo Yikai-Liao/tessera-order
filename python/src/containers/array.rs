@@ -48,6 +48,7 @@ pub(super) fn execute(
     let len: usize = ty.getattr("__len__")?.call1((a,))?.extract()?;
     let ranks = validate_1d(request, len)?;
     if len == 0 {
+        buffer::execute_lane(&storage(a, ty)?, request)?;
         return Ok(match request.output {
             Output::Copy => ty.getattr("__copy__")?.call1((a,))?.unbind(),
             Output::Inplace => py.None(),

@@ -212,6 +212,11 @@ def benchmark(name, source, baseline, candidate, check, rounds, inplace=False):
             if inplace:
                 assert output is None, "timed in-place call must return None"
                 output = work
+            elif isinstance(source, list):
+                assert len(work) == len(source)
+                assert all(a is b for a, b in zip(work, source))
+            else:
+                assert_bits(work, source)
             check(source, output, index == 1)
             samples[index].append(elapsed_ms)
             del output, work  # Output destruction is outside the public call.

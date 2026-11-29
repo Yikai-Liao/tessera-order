@@ -41,6 +41,9 @@ fn execute_typed<T: Element + NumericElem>(
     buffer: &pyo3::buffer::PyBuffer<T>,
     request: Request<'_>,
 ) -> PyResult<Vec<usize>> {
+    if buffer.item_count() == 0 {
+        return Ok(Vec::new());
+    }
     let ranks = request
         .kth
         .map(|kth| normalize_kth(kth, buffer.item_count()))

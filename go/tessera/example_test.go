@@ -63,6 +63,31 @@ func ExamplePair() {
 	// Output: [2 1 0]
 }
 
+func ExampleReverse() {
+	scores := []int{2, 5, 3}
+	tessera.SortByKey(scores, func(score *int) tessera.ReverseKey[int] {
+		return tessera.Reverse(*score)
+	})
+	fmt.Println(scores)
+	// Output: [5 3 2]
+}
+
+func ExampleReverseKey() {
+	keys := []tessera.ReverseKey[int]{{Value: 2}, {Value: 5}, {Value: 3}}
+	fmt.Println(tessera.Argsort(keys))
+	// Output: [1 2 0]
+}
+
+func ExamplePairKey() {
+	keys := []tessera.PairKey[int, int]{
+		{First: 2, Second: 0},
+		{First: 1, Second: 2},
+		{First: 1, Second: 1},
+	}
+	fmt.Println(tessera.Argsort(keys))
+	// Output: [2 1 0]
+}
+
 func ExampleUint128() {
 	keys := []tessera.Uint128{{Hi: 1, Lo: 0}, {Hi: 0, Lo: 1 << 63}, {Hi: 0, Lo: 2}}
 	tessera.Sort(keys)

@@ -84,7 +84,7 @@ test("routing keeps library, comparison and revision checks with their owners", 
     [["go/AGENTS.md", ".github/workflows/go-ci.yml"], { go: true }],
     [
       ["go/tessera/go.mod", "go/tessera/internal/engine/order.go"],
-      { go: true, benchmark_go: true },
+      { go: true, comparison: true, benchmark_go: true },
     ],
     [
       [
@@ -270,6 +270,7 @@ test("reuse markers follow lane inputs and trusted files block reuse", async () 
     assert.equal(marker("rust", at(base)), marker("rust", at(docs)));
     assert.notEqual(marker("docs", at(base)), marker("docs", at(docs)));
     assert.equal(marker("go", at(base)), marker("go", at(docs)));
+    assert.equal(marker("comparison", at(base)), marker("comparison", at(docs)));
     assert.notEqual(marker("go", at(workflow)), marker("go", at(go)));
     for (const lane of ["rust", "go"] as const)
       assert.notEqual(marker(lane, at(goThresholds)), marker(lane, at(vectors)));
@@ -284,6 +285,11 @@ test("reuse markers follow lane inputs and trusted files block reuse", async () 
     assert.equal((await routeChanges(plan, rustThresholds)).tracking_go, true);
     assert.equal((await routeChanges(rustThresholds, goThresholds)).benchmark_go, true);
     assert.equal((await routeChanges(rustThresholds, goThresholds)).tracking_go, true);
+    assert.equal((await routeChanges(rustThresholds, goThresholds)).comparison, true);
+    assert.notEqual(
+      marker("comparison", at(rustThresholds)),
+      marker("comparison", at(goThresholds)),
+    );
     assert.equal((await routeChanges(base, docs)).tracking_go, false);
     assert.equal((await routeChanges(goThresholds, vectors)).benchmark_go, false);
     for (const [path, baseline, head] of trackingInputs) {

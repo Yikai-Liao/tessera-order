@@ -15,11 +15,11 @@
 | Reports, status or publication tooling | Repository tooling checks only |
 | Markdown, site inputs, shared figure templates or the figure engine (`rust/tessera-trace/`) | Docs |
 | C++ library inputs | C++ validation, when its manifest exists |
-| Go module (`go/tessera/`) | Go validation and [Go PR revision measurement](continuous-benchmarks.md#go-pull-requests) |
+| Go module (`go/tessera/`) | Go validation, implementation comparison checks and [Go PR revision measurement](continuous-benchmarks.md#go-pull-requests) |
 | Go rules or the Go CI workflow | Go validation |
 | Shared golden vectors (`conformance/vectors/`) | Rust and Go validation |
 
-Rows that select PR revision measurement for shared tooling (plan, sampling, catalog, build configuration, package and Cargo manifests) select it for Go as well, since Go preparation runs the same plan and sampler; Rust engine sources and Rust-only harness code select only the Rust measurement. An engine-only PR fetches no native sources, installs no TBB and skips the implementation harness (`Implementation harness (Rust, C++ and Go)`, job ID `comparison`): its automatic checks are library correctness and the `prepare → measure → report` revision measurement. Comparator-only changes skip the library platform, Miri and sanitizer jobs. Shared build inputs select both.
+Rows that select PR revision measurement for shared tooling (plan, sampling, catalog, build configuration, package and Cargo manifests) select it for Go as well, since Go preparation runs the same plan and sampler; Rust engine sources select only the Rust measurement. Go module changes also rerun the implementation harness because its Go worker imports the module through a local replace directive. A Rust-engine-only PR fetches no native sources, installs no TBB and skips the implementation harness (`Implementation harness (Rust, C++ and Go)`, job ID `comparison`): its automatic checks are library correctness and the `prepare → measure → report` revision measurement. Comparator-only changes skip the library platform, Miri and sanitizer jobs. Shared build inputs select both.
 
 Issue and PR templates, Dependabot configuration, `fuzz/`, manual diagnostics and the separate title, DCO and release workflows select no extra lane. A path no row names, an unavailable base and manual dispatch select all lanes, so a new kind of file needs a row. The opt-in [main performance workflow](continuous-benchmarks.md#main-long-term-tracking) is independent of these lanes and `ci-ok`. PR updates cancel obsolete runs; each main push has its own concurrency group, so a later non-docs push cannot cancel a pending site deployment.
 

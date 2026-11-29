@@ -22,7 +22,8 @@ const ROUTES: [RegExp, Lane[]][] = [
   // Repository metadata that no automatic lane reads. `fuzz/` is outside the Cargo workspace.
   [/^(\.github\/(ISSUE_TEMPLATE\/|pull_request_template\.md$|dependabot\.yml$)|fuzz\/)/, []],
   [PLAN_THRESHOLDS, ["rust", "benchmark", "benchmark_go", "docs"]],
-  [/^go\/tessera\//, ["go", "benchmark_go"]],
+  // The comparison worker imports this module through its local replace directive.
+  [/^go\/tessera\//, ["go", "comparison", "benchmark_go"]],
   [/^\.github\/workflows\/pr-benchmarks\.yml$/, ["benchmark", "benchmark_go"]],
   [/^(go\/|\.github\/workflows\/go-ci\.yml$)/, ["go"]],
   [/^bench\/go\//, ["comparison", "benchmark_go"]],

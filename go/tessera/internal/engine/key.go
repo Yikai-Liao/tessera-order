@@ -138,10 +138,12 @@ func integerCodec[K integer]() Codec[K] {
 	width := uint(recordBytes[K]() * 8)
 	mask := lowMask(width).Lo
 	var zero K
-	var sign uint64
-	if ^zero < zero {
-		sign = uint64(1) << (width - 1)
+	if ^zero >= zero {
+		return newCodec(width,
+			func(value K) Uint128 { return Uint128{Lo: uint64(value)} },
+			func(encoded Uint128) K { return K(encoded.Lo) })
 	}
+	sign := uint64(1) << (width - 1)
 	return newCodec(width, func(value K) Uint128 {
 		return Uint128{Lo: (uint64(value) & mask) ^ sign}
 	}, func(encoded Uint128) K {

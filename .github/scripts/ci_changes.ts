@@ -23,6 +23,11 @@ const ROUTES: [RegExp, Lane[]][] = [
   // Repository metadata that no automatic lane reads. `fuzz/` is outside the Cargo workspace.
   [/^(\.github\/(ISSUE_TEMPLATE\/|pull_request_template\.md$|dependabot\.yml$)|fuzz\/)/, []],
   [PLAN_RESOLVER, ["comparison", "benchmark", "benchmark_go"]],
+  // Criterion now schedules both languages; its kernels and canonical inputs affect Go tracking.
+  [
+    /^bench\/rust\/(benches\/smoke\.rs|src\/(case\.rs|comparison\/(go|record|run|variant)\.rs))$/,
+    ["comparison", "benchmark", "benchmark_go"],
+  ],
   [PLAN_THRESHOLDS, ["rust", "benchmark", "benchmark_go", "docs"]],
   [/^go\/tessera\//, ["go", "benchmark_go"]],
   [/^\.github\/workflows\/pr-benchmarks\.yml$/, ["benchmark", "benchmark_go"]],

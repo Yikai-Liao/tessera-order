@@ -202,6 +202,8 @@ fn main() {
                 .prepare(&input, execution, bytes)
                 .expect("listed capability changed")
         };
+        // Rust kernels retain their shared records; Go owns its decoded input.
+        drop(input);
         measure(&mut criterion, &case, execution, kernel.as_mut(), &id);
     }
     criterion.final_summary();

@@ -110,6 +110,17 @@ fn main() {
     else {
         panic!("Criterion measures exactly one implementation");
     };
+    let listing = std::env::var_os("TESSERA_BENCH_LIST").is_some();
+    let selected = if listing {
+        None
+    } else {
+        std::env::var("TESSERA_BENCH_IDS").ok()
+    };
+    let language = if variant.adapter == "go" {
+        "go"
+    } else {
+        "rust"
+    };
     // An adapter's capability decides coverage; unsupported columns are not listed.
     // Serial IDs precede every worker count, and worker counts ascend.
     let mut supported: Vec<_> = plan
@@ -117,6 +128,9 @@ fn main() {
         .unwrap()
         .into_iter()
         .flat_map(|(case, executions)| executions.into_iter().map(move |e| (case.clone(), e)))
+        // A fresh-process sample probes only its selected case. Probing the
+        // entire plan would start one Go process for every unrelated input.
+        .filter(|(case, e)| selected.as_ref().is_none_or(|ids| ids.lines().any(|id| id == case.worker_id(language, *e))))
         .filter(|(case, e)| {
             if let Some(binary) = go_worker.as_ref().filter(|_| variant.adapter == "go") {
                 tessera_bench::go::capability(binary, variant.name, case, *e)
@@ -127,25 +141,17 @@ fn main() {
             }
         })
         .map(|(case, e)| {
-            let id = case.worker_id(
-                if variant.adapter == "go" {
-                    "go"
-                } else {
-                    "rust"
-                },
-                e,
-            );
+            let id = case.worker_id(language, e);
             (case, e, id)
         })
         .collect();
     supported.sort_by(|(a, ae, _), (b, be, _)| (ae, a).cmp(&(be, b)));
-    if std::env::var_os("TESSERA_BENCH_LIST").is_some() {
+    if listing {
         for (_, _, id) in &supported {
             println!("{id}");
         }
         return;
     }
-    let selected = std::env::var("TESSERA_BENCH_IDS").ok();
     if let Some(ids) = &selected {
         assert!(
             !ids.is_empty()

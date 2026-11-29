@@ -454,6 +454,8 @@ export async function comparePrepared(options: {
     )
   )
     throw new Error("Go sidecars must stay beside their coordinator");
+  if (pair.go && basename(pair.go.binaryPaths.baseline) !== basename(pair.go.binaryPaths.current))
+    throw new Error("Go sidecars must have identical basenames");
   for (const role of ["baseline", "current"] as const) {
     binaries[role] = await admitExecutable(
       prepared,

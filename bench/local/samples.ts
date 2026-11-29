@@ -2,7 +2,7 @@
 
 import { readFile } from "node:fs/promises";
 import { platform } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname } from "node:path";
 import { command, diagnostic } from "../../tools/process.ts";
 import { parseCriterionId, revisionSampling } from "../catalog.ts";
 import { type LocalRun, shardCases } from "./model.ts";
@@ -74,9 +74,7 @@ export async function measureSamples(
           TESSERA_BENCH_PAIRED: "1",
           TESSERA_BENCH_IDS: id,
           TESSERA_BENCH_PLAN: planPath,
-          TESSERA_GO_WORKER: run.go
-            ? join(dirname(binary), basename(run.go.binaryPaths[role]))
-            : undefined,
+          TESSERA_GO_WORKER: run.go ? `./${basename(run.go.binaryPaths[role])}` : undefined,
         },
       });
     };

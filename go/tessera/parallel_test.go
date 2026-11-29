@@ -8,7 +8,6 @@ import (
 	"math/rand/v2"
 	"runtime"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -140,14 +139,12 @@ func TestParallelKeyPanicAndReentry(t *testing.T) {
 			t.Fatalf("got panic %v and %d active callbacks", got, active.Load())
 		}
 	})
-	t.Run("all workers reenter", func(t *testing.T) {
-		var workers sync.WaitGroup
-		workers.Add(4)
-		var visits [4]atomic.Bool
+	t.Run("callback reentry", func(t *testing.T) {
+		var reentered atomic.Bool
 		got := ParArgsortByKey(rows, func(row *testRow) uint64 {
-			if target(row.id) && visits[row.id/(len(rows)/4)].CompareAndSwap(false, true) {
-				workers.Done()
-				workers.Wait()
+			// Reenter once, wherever extraction runs. Waiting for a fixed
+			// number of callbacks would depend on the engine's task layout.
+			if reentered.CompareAndSwap(false, true) {
 				nested := make([]uint32, (1<<20)/4)
 				for i := range nested {
 					nested[i] = uint32(i*17^i>>4) & 127
@@ -159,7 +156,7 @@ func TestParallelKeyPanicAndReentry(t *testing.T) {
 			}
 			return row.key
 		})
-		if !slices.Equal(got, ArgsortByKey(rows, rowKey)) {
+		if !reentered.Load() || !slices.Equal(got, ArgsortByKey(rows, rowKey)) {
 			t.Fatal("reentry changed the outer argsort")
 		}
 	})

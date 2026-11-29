@@ -81,10 +81,7 @@ test("routing keeps library, comparison and revision checks with their owners", 
       { rust: true, comparison: true, benchmark: true, benchmark_go: true },
     ],
     [["cpp/include/sort.hpp", ".github/workflows/cpp-ci.yml"], { cpp: true }],
-    [
-      ["go/AGENTS.md", ".github/actions/go-test/action.yml", ".github/workflows/go-ci.yml"],
-      { go: true },
-    ],
+    [["go/AGENTS.md", ".github/workflows/go-ci.yml"], { go: true }],
     [
       ["go/tessera/go.mod", "go/tessera/internal/engine/order.go"],
       { go: true, benchmark_go: true },

@@ -26,7 +26,7 @@ const ROUTES: [RegExp, Lane[]][] = [
   [PLAN_THRESHOLDS, ["rust", "benchmark", "benchmark_go", "docs"]],
   [/^go\/tessera\//, ["go", "benchmark_go"]],
   [/^\.github\/workflows\/pr-benchmarks\.yml$/, ["benchmark", "benchmark_go"]],
-  [/^(go\/|\.github\/actions\/go-test\/|\.github\/workflows\/go-ci\.yml$)/, ["go"]],
+  [/^(go\/|\.github\/workflows\/go-ci\.yml$)/, ["go"]],
   [/^bench\/go\//, ["comparison", "benchmark_go"]],
   [/^conformance\/vectors\/benchmark-inputs\.json$/, ["comparison"]],
   [/^conformance\/vectors\//, ["rust", "go"]],

@@ -99,7 +99,7 @@ test("Go release workflow retries the exact proxy version and reuses matching no
 case "$2" in
 view)
   [ "$EXISTING" = yes ] || exit 1
-  printf '{"tagName":"go/tessera/v0.1.0","body":"%s","isDraft":false}\\n' "$NOTES";;
+  printf '{"tagName":"go/tessera/v0.1.0","body":"%s","isDraft":false,"isPrerelease":%s}\\n' "$NOTES" "\${IS_PRERELEASE:-false}";;
 create) exit 0;;
 *) exit 1;;
 esac`,
@@ -139,6 +139,7 @@ esac`,
     bash(publish, { EXISTING: "no" });
     bash(publish, { EXISTING: "yes" });
     assert.throws(() => bash(publish, { EXISTING: "yes", NOTES: "## Wrong" }));
+    assert.throws(() => bash(publish, { EXISTING: "yes", IS_PRERELEASE: "true" }));
     bash("Request indexing and verify the public module", {});
     const calls = readFileSync(log, "utf8");
     assert.equal(calls.match(/release create/g)?.length, 1);

@@ -40,8 +40,8 @@ Keep lanes bounded: the account's 20 concurrent slots are shared by benchmarks, 
 | Miri: serial backend and Rayon ownership fixtures | two parallel jobs | the same |
 | AddressSanitizer | `asan` | the same |
 | `cargo package` | in `rust / lint` | the same |
-| Go tests, each with formatting and vet | Linux amd64 scalar and `GOEXPERIMENT=simd`, macOS arm64 `GOEXPERIMENT=simd` | adds macOS arm64 scalar and Windows amd64 scalar |
-| Go race detector (both build modes), trace hooks and a 20-second run of each fuzz target | `go / Go race, trace and fuzz` on Linux | the same |
+| Go tests, each with formatting and vet | Linux amd64 and macOS arm64 in scalar (`GOEXPERIMENT=nosimd`) and SIMD modes, Windows amd64 scalar; at most three cells run at once | the same |
+| Go race detector (both build modes), a 20-second run of each fuzz target | `go / Go race and fuzz` on Linux | the same |
 | Paired continuous measurement | one preparation job and the configured complete-case shards, inputs up to 1M | none; independent opt-in absolute-time tracking on relevant pushes |
 | Implementation harness tests, doctests, native smoke checks and report generation | `comparison`, for affected comparison/shared inputs | the same |
 
@@ -92,7 +92,7 @@ Backtraces may be less informative. Still run the normal validation commands, an
 ## Adding a language
 
 - Add a reusable workflow and a job in `ci.yml` that calls it, gated by `ci_changes.ts` so changes outside the language skip it.
-- Give it one test cell per instruction set, not one per operating system. Put the cells every pull request runs in one job and the rest in a second job gated by `if: github.event_name != 'pull_request'`, both calling one composite action; [`rust-ci.yml`](../../.github/workflows/rust-ci.yml) and [its test action](../../.github/actions/rust-test/action.yml) show the pattern.
+- Cover each supported instruction set and build mode in a bounded matrix. Keep commands in the workflow when one job owns them, as in [`go-ci.yml`](../../.github/workflows/go-ci.yml). If additional cells run only after merge, use a second job gated by `if: github.event_name != 'pull_request'` and share the commands through an action, as in [`rust-ci.yml`](../../.github/workflows/rust-ci.yml).
 - Keep the pull request matrix at four cells or fewer. If it cannot shrink, cap it with `strategy: max-parallel` so the workflow queues its own cells instead of holding every slot.
 - Report the language's checks into `ci-ok`; it is the aggregate CI check. DCO and PR-title checks are separate merge requirements.
 

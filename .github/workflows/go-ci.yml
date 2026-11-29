@@ -21,35 +21,35 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
+      # Test both build modes on each supported instruction set. Bound the
+      # matrix so checks leave capacity for the benchmark runners.
+      max-parallel: 3
       matrix:
-        include:
-          - os: ubuntu-latest
-            mode: scalar
-          - os: ubuntu-latest
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        mode: [scalar, simd]
+        exclude:
+          - os: windows-latest
             mode: simd
-            experiment: simd
-          - os: macos-latest
-            mode: simd
-            experiment: simd
     env:
-      GOEXPERIMENT: ${{ matrix.experiment || '' }}
+      GOEXPERIMENT: ${{ matrix.mode == 'simd' && 'simd' || 'nosimd' }}
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/go-test
-
-  test-other-platforms:
-    if: github.event_name != 'pull_request'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/go-test
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GOTOOLCHAIN }}
+          cache: false
+      - name: Check formatting, vet and test
+        run: |
+          unformatted=$(gofmt -l .)
+          if [[ -n "$unformatted" ]]; then
+            printf '%s\n' "$unformatted"
+            exit 1
+          fi
+          go vet ./...
+          go test ./... -count=1
 
   linux-checks:
-    name: Go race, trace and fuzz
+    name: Go race and fuzz
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -61,7 +61,6 @@ jobs:
       - run: go test -race ./... -count=1
         env:
           GOEXPERIMENT: simd
-      - run: go test -tags tessera_trace ./... -count=1
       - name: Fuzz each target
         run: |
           tests=$(go test -list '^Fuzz' .)

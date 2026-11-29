@@ -25,6 +25,7 @@ func TestIntegerBulkOperationsPreserveKeySemantics(t *testing.T) {
 func checkIntegerBulk[K integer](t *testing.T) {
 	codec := BindKey[K]()
 	width := uint(recordBytes[K]() * 8)
+	checkIntegerVariationBatches(t, codec)
 	for _, shift := range []uint{0, width - 8} {
 		original := make([]K, 1025)
 		window := uint64(255) << shift
@@ -54,6 +55,37 @@ func checkIntegerBulk[K integer](t *testing.T) {
 		slices.SortFunc(expected, func(a, b K) int { return cmp.Compare(b, a) })
 		if !slices.Equal(records, expected) {
 			t.Fatalf("shift%d callback was bypassed", shift)
+		}
+	}
+}
+
+// Compare the native reader and encoded fallback against a full mathematical
+// variation, with the only differing bit at and beyond scan batch boundaries.
+func checkIntegerVariationBatches[K integer](t *testing.T, codec Codec[K]) {
+	highest := uint64(1) << (recordBytes[K]()*8 - 1)
+	base := codec.VaryingMask.Lo &^ highest
+	native := extractor[K]{get: func(value *K) Uint128 { return codec.Encode(*value) }, direct: true, mask: codec.VaryingMask, bulk: codec.bulk}
+	fallback := native
+	fallback.bulk = nil
+	for _, length := range []int{64, 65, 66, 192, 193, 1025} {
+		records := make([]K, length)
+		for i := range records {
+			records[i] = K(base)
+		}
+		records[length-1] = K(base ^ highest)
+		first := codec.Encode(records[0])
+		var expected Uint128
+		for _, record := range records {
+			expected = expected.or(codec.Encode(record).xor(first))
+		}
+		for _, mask := range []Uint128{{}, {Lo: 1}, {Lo: highest}, codec.VaryingMask} {
+			mask = mask.and(codec.VaryingMask)
+			want := expected.and(mask)
+			gotNative := scanVarying(records, mask, &native)
+			gotFallback := scanVarying(records, mask, &fallback)
+			if gotNative != want || gotFallback != want {
+				t.Fatalf("length%d mask%v native%v fallback%v want%v", length, mask, gotNative, gotFallback, want)
+			}
 		}
 	}
 }

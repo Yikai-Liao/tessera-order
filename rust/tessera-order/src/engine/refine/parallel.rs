@@ -23,12 +23,8 @@ pub(crate) fn sort<T: Send, E: Extract<T> + Clone + Send + Sync>(records: &mut [
         super::sort::<T, E>(records, extractor);
         return;
     }
-    dispatch_root(
-        records,
-        extractor,
-        tile_capacity::<T>(TILE_BYTES),
-        ParallelRoot,
-    );
+    let tile_len = tile_capacity::<T>(TILE_BYTES);
+    dispatch_root(records, extractor, tile_len, ParallelRoot);
 }
 
 struct ParallelRoot;
@@ -48,8 +44,13 @@ pub(crate) fn argsort<T: Sync, K: RadixKey>(
     }
     let indexed = ByKey(|i: &usize| key(&values[*i]));
     let mut extract = ByKey(&key);
-    let sampled = probe_order(values, &mut extract);
-    let varying = match resolve_varying(values, sampled, K::VARYING_MASK, &mut extract) {
+    let sampled = probe_order::<Requirement, _, _, _>(values, &mut extract);
+    let varying = match resolve_varying::<Requirement, _, _, _>(
+        values,
+        sampled,
+        K::VARYING_MASK,
+        &mut extract,
+    ) {
         Ok(varying) => varying,
         Err(order) => {
             let mut out: Vec<usize> = (0..len).into_par_iter().collect();
@@ -115,7 +116,13 @@ pub(crate) fn argsort<T: Sync, K: RadixKey>(
     });
     let (mut scratch, mut extract) = (Workspace::new(), indexed);
     for ties in huge {
-        let sub = unmask_and_scan_varying(ties, index_mask, remaining, values, &key);
+        let (sub, done) = scan_varying_waves(ties, remaining, (), |_, slot| {
+            *slot &= index_mask;
+            key(&values[*slot]).encode()
+        });
+        if done < ties.len() {
+            ties[done..].par_iter_mut().for_each(|s| *s &= index_mask);
+        }
         if sub != 0 {
             Sorter {
                 scratch: &mut scratch,
@@ -128,94 +135,132 @@ pub(crate) fn argsort<T: Sync, K: RadixKey>(
     words
 }
 
-/// Unmasks a large tie band in parallel while scanning its remaining varying
-/// bits. After a 64-element serial probe (matching serial `scan_varying_bits`),
-/// it scans in parallel waves of `P * WAVE_CHUNK` slots; once cumulative
-/// `(union ^ intersection) & remaining` reaches `remaining`, the tail is only
-/// unmasked. Under any input and thread schedule, at most `P * WAVE_CHUNK - 1`
-/// extra keys are read past the serial early exit.
-fn unmask_and_scan_varying<T: Sync, K: RadixKey>(
-    ties: &mut [usize],
-    index_mask: usize,
-    remaining: u128,
-    values: &[T],
-    key: &(impl Fn(&T) -> K + Sync),
-) -> u128 {
-    const PROBE_LEN: usize = 64;
-    const WAVE_CHUNK: usize = 8192;
-
-    let Some((first_slot, rest)) = ties.split_first_mut() else {
-        return 0;
+/// Scans varying bits within `candidate` after a 64-record serial probe, using
+/// 4x exponentially growing parallel waves over disjoint `&mut [R]` chunks
+/// (requiring only `R: Send`). Returns `(varying, scanned_len)`. Extra reads
+/// past a serial early exit at `k` stay within one wave (`<= max(P * initial_chunk, 4 * k)`).
+fn scan_varying_waves<R: Send, V: Unsigned, S: Clone + Sync>(
+    records: &mut [R],
+    candidate: u128,
+    mut state: S,
+    step: impl Fn(&mut S, &mut R) -> V + Sync,
+) -> (u128, usize) {
+    if records.is_empty() {
+        return (0, 0);
+    }
+    let scan = |slice: &mut [R], s: &mut S| {
+        let (head, body) = slice.split_first_mut().unwrap();
+        let k0 = step(s, head);
+        let (mut cu, mut ci) = (k0, k0);
+        for r in body {
+            let k = step(s, r);
+            cu |= k;
+            ci = ci & k;
+        }
+        (cu.to_u128(), ci.to_u128())
     };
-    *first_slot &= index_mask;
-    let first = key(&values[*first_slot]).encode().to_u128();
-    let (mut union, mut intersection) = (first, first);
-    let probe_end = (PROBE_LEN - 1).min(rest.len());
-    for slot in &mut rest[..probe_end] {
-        *slot &= index_mask;
-        let k = key(&values[*slot]).encode().to_u128();
-        union |= k;
-        intersection &= k;
+    let len = records.len();
+    let (head, mut tail) = records.split_at_mut(64.min(len));
+    let (mut u, mut i) = scan(head, &mut state);
+    let threads = rayon::current_num_threads().max(1);
+    let mut chunk = (MIN_TASK_BYTES / core::mem::size_of::<R>().max(1)).clamp(1, 8192);
+    while (u ^ i) & candidate != candidate && !tail.is_empty() {
+        let (wave, next) = tail.split_at_mut(chunk.saturating_mul(threads).min(tail.len()));
+        let (wu, wi) = wave
+            .par_chunks_mut(wave.len().div_ceil(threads).max(1))
+            .map(|c| scan(c, &mut state.clone()))
+            .reduce(|| (0, u128::MAX), |(u1, i1), (u2, i2)| (u1 | u2, i1 & i2));
+        (u, i, tail) = (u | wu, i & wi, next);
+        chunk = chunk.saturating_mul(4);
     }
-    let mut tail = &mut rest[probe_end..];
-    if (union ^ intersection) & remaining == remaining {
-        tail.par_iter_mut().for_each(|slot| *slot &= index_mask);
-        return remaining;
-    }
+    ((u ^ i) & candidate, len - tail.len())
+}
 
-    let wave_len = WAVE_CHUNK.saturating_mul(rayon::current_num_threads().max(1));
-    while !tail.is_empty() {
-        let split = wave_len.min(tail.len());
-        let (wave, next) = tail.split_at_mut(split);
-        let (wave_u, wave_i) = wave
-            .par_chunks_mut(WAVE_CHUNK)
-            .map(|chunk| {
-                let (head, body) = chunk.split_first_mut().unwrap();
-                *head &= index_mask;
-                let k0 = key(&values[*head]).encode();
-                let (mut u, mut i) = (k0, k0);
-                for slot in body {
-                    *slot &= index_mask;
-                    let k = key(&values[*slot]).encode();
-                    u |= k;
-                    i = i & k;
-                }
-                (u.to_u128(), i.to_u128())
-            })
-            .reduce(
-                || (0u128, u128::MAX),
-                |(u1, i1), (u2, i2)| (u1 | u2, i1 & i2),
-            );
-        union |= wave_u;
-        intersection &= wave_i;
-        tail = next;
-        if (union ^ intersection) & remaining == remaining {
-            tail.par_iter_mut().for_each(|slot| *slot &= index_mask);
-            return remaining;
+/// Zero-allocation parallel reversal of mirrored halves in tile-sized leaves.
+fn reverse_pair<T: Send>(a: &mut [T], b: &mut [T], leaf: usize) {
+    if a.len() > leaf {
+        let mid = a.len() / 2;
+        let (al, ah) = a.split_at_mut(mid);
+        let (bl, bh) = b.split_at_mut(b.len() - mid);
+        rayon::join(|| reverse_pair(al, bh, leaf), || reverse_pair(ah, bl, leaf));
+    } else {
+        a.reverse();
+        b.reverse();
+        a.swap_with_slice(b);
+    }
+}
+
+impl<T: Send, E: Extract<T> + Clone + Send + Sync> ScanOrder<T, E, &mut [T]> for ParallelRoot {
+    /// Confirms monotonic order via recursive bisection over disjoint `&mut [T]`
+    /// leaves (requiring only `T: Send`), reusing serial `confirm_order`. Only
+    /// runs after `probe_order` passes, on flat-sampled nonconstant slices, or
+    /// below `ORDER_SAMPLE_MIN_LEN`; extra reads past a serial early exit are
+    /// bounded by at most one full parallel pass (`<= records.len()`).
+    fn confirm_order(records: &mut [T], extractor: &mut E) -> Order {
+        fn run<T: Send, E: Extract<T> + Clone + Send + Sync>(
+            s: &mut [T],
+            ext: &E,
+            leaf: usize,
+        ) -> Option<(bool, bool, bool, E::Value, E::Value)> {
+            if s.len() > leaf {
+                let (l, r) = s.split_at_mut(s.len() / 2);
+                let (Some((a1, d1, s1, f1, l1)), Some((a2, d2, s2, f2, l2))) =
+                    rayon::join(|| run(l, ext, leaf), || run(r, ext, leaf))
+                else {
+                    return None;
+                };
+                let (asc, desc) = (a1 && a2 && l1 <= f2, d1 && d2 && l1 >= f2);
+                return (asc || desc).then_some((asc, desc, s1 && s2 && l1 > f2, f1, l2));
+            }
+            let mut e = ext.clone();
+            let (f, l) = (e.key(&s[0]), e.key(&s[s.len() - 1]));
+            match confirm_order(s, &mut e) {
+                Order::Ascending => Some((true, f == l, s.len() == 1, f, l)),
+                Order::Descending { strict } => Some((f == l, true, strict, f, l)),
+                _ => None,
+            }
+        }
+        let leaf = (MIN_TASK_BYTES / core::mem::size_of::<T>().max(1)).max(2);
+        match run(records, extractor, leaf) {
+            Some((true, _, _, _, _)) => Order::Ascending,
+            Some((_, true, strict, _, _)) => Order::Descending { strict },
+            _ => Order::Unsorted,
         }
     }
-    (union ^ intersection) & remaining
+
+    fn scan_varying(records: &mut &mut [T], candidate: u128, extractor: &mut E) -> u128 {
+        scan_varying_waves(records, candidate, extractor.clone(), |e, r| e.key(r)).0
+    }
 }
 
 impl<T: Send, E: Extract<T> + Clone + Send + Sync> RefineRoot<T, E> for ParallelRoot {
     fn refine(self, sorter: &mut Sorter<'_, T, E>, records: &mut [T], varying: u128) {
         sorter.sort_root(records, varying, Requirement::All);
     }
+    fn finish_ordered(records: &mut [T], order: Order, extractor: &mut E, tile_len: usize) {
+        match order {
+            Order::Descending { strict: true } => {
+                let half = records.len() / 2;
+                let (left, right) = records.split_at_mut(half);
+                let skip = right.len() - half;
+                reverse_pair(left, &mut right[skip..], tile_len);
+            }
+            other => finish_ordered(records, other, extractor),
+        }
+    }
 }
 
-impl<T: Send, E: Extract<T> + Clone + Sync> Sorter<'_, T, E> {
-    /// Partitions the root and finishes each bucket in its movement task.
-    fn sort_root(&mut self, records: &mut [T], varying: u128, required: Requirement)
-    where
-        E: Send,
-    {
+impl<T: Send, E: Extract<T> + Clone + Send + Sync> Sorter<'_, T, E> {
+    /// Partitions the root and finishes each bucket in its movement task,
+    /// deferring oversized unbalanced children until parent scratch drops.
+    fn sort_root(&mut self, records: &mut [T], varying: u128, required: Requirement) {
         let node_bytes = records.len().saturating_mul(core::mem::size_of::<T>());
         if records.len() < 4 * self.tile_len {
             self.sort_node(records, varying, required);
             return;
         }
         let shards = rayon::current_num_threads().min((node_bytes / MIN_TASK_BYTES).max(1));
-        match plan_node(records, varying, self.tile_len, self.extractor) {
+        match plan_node(records, varying, self.tile_len, shards, self.extractor) {
             NodePlan::Equal(equal) => {
                 let rank = Rank::new(self.extractor.clone(), equal, varying);
                 let split = Split::equality(&rank, varying);
@@ -241,8 +286,9 @@ impl<T: Send, E: Extract<T> + Clone + Sync> Sorter<'_, T, E> {
         }
     }
 
-    /// Partitions the root by `classifier` across `shards` and finishes each
-    /// unfinished bucket in the task that completed its movement.
+    /// Partitions the root by `classifier` across `shards`, finishing balanced
+    /// buckets cache-hot and tail-continuing oversized children in parallel
+    /// after releasing all parent capacities (`O(P√n)` space).
     fn partition_root<C: Classify<T> + Clone + Send>(
         &mut self,
         records: &mut [T],
@@ -251,6 +297,13 @@ impl<T: Send, E: Extract<T> + Clone + Sync> Sorter<'_, T, E> {
         shards: usize,
         required: Requirement,
     ) {
+        let defer_len = if shards > 1 && split.candidate != 0 {
+            (records.len() / shards)
+                .max(MIN_PARALLEL_BYTES / core::mem::size_of::<T>().max(1))
+                .max(4 * self.tile_len)
+        } else {
+            usize::MAX
+        };
         // Recycle scratch between finishers without holding the lock across user code.
         let pool = std::sync::Mutex::new(Vec::<Workspace<T>>::new());
         let lock = || {
@@ -260,7 +313,7 @@ impl<T: Send, E: Extract<T> + Clone + Sync> Sorter<'_, T, E> {
         let extractor = &*self.extractor;
         let tile_len = self.tile_len;
         let visit = |bucket: usize, range: core::ops::Range<usize>, child: &mut [T]| {
-            if split.candidate == 0 || split.finished == Some(bucket) {
+            if split.candidate == 0 || split.finished == Some(bucket) || child.len() > defer_len {
                 return;
             }
             let Some(required) = required.project(range) else {
@@ -274,12 +327,12 @@ impl<T: Send, E: Extract<T> + Clone + Sync> Sorter<'_, T, E> {
             Sorter::<T, E> {
                 scratch: &mut scratch,
                 extractor: &mut key,
-                tile_len: tile::finishing_capacity::<T>(child.len(), tile_len),
+                tile_len: tile::finishing_capacity::<T>(child.len(), split.candidate, tile_len),
             }
             .sort_child(child, split.candidate, required);
             lock().push(scratch);
         };
-        block::partition_parallel(
+        let ends = block::partition_parallel(
             records,
             split.radix,
             classifier,
@@ -287,6 +340,24 @@ impl<T: Send, E: Extract<T> + Clone + Sync> Sorter<'_, T, E> {
             shards,
             &visit,
         );
+        drop(pool);
+        let mut start = 0;
+        for (bucket, &end) in ends.iter().enumerate() {
+            let (s, e) = (start, end);
+            start = end;
+            if e - s > defer_len
+                && split.finished != Some(bucket)
+                && let Some(req) = required.project(s..e)
+                && let Some(varying) = prepare_slice::<false, ParallelRoot, _, _>(
+                    &mut records[s..e],
+                    split.candidate,
+                    self.extractor,
+                    self.tile_len,
+                )
+            {
+                self.sort_root(&mut records[s..e], varying, req);
+            }
+        }
     }
 }
 

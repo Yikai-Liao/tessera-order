@@ -36,13 +36,12 @@ Candidates replace specialized mechanisms with more general operations; they are
 | ID | Scope | Status / Done when |
 |---|---|---|
 | P3 | Unify `tile::Scratch`, `block::Buffers` and parallel job `Pool` into one scratch lifecycle | `engine::Scratch` already pairs the first two; preserve nested/reentrant lifetimes and allocation reuse rather than assuming one buffer per worker. |
-| P5 | Restricted tail-parallel child continuation ([resource model](docs/design/evidence.md#p5-recursive-parallel-nodes)) | Deferred; requires a clear simplification or skewed-scaling payoff within O(P√n) and one active parallel phase per invocation. |
 
 Do not reopen flat-state removal, fused order/variation, block-only tiles or rejected A/B/T2 constructions without a new saving-preserving construction ([evidence](docs/design/evidence.md#structure-analysis)).
 
 ### Rayon
 
-- **Parallel root preparation:** `par_sort`, `par_sort_by_key` and `par_argsort` currently run `prepare` / `resolve_varying` serially on one thread, scanning every record on ordered, constant or narrow-bit inputs. Done when parallel preparation improves multi-core scaling on those inputs under existing `Send`/`Sync` and `Fn + Sync` bounds, keeps zero workspace heap on already ordered/constant inputs, bounds and documents extra reads past serial early exits, and does not regress random or serial controls.
+- **Parallel `par_argsort` root preparation:** `par_sort` and `par_sort_by_key` parallelize order confirmation, varying-bit wave scans and strict descending reversal through shared `ScanOrder`/`RefineRoot`, while `par_argsort` and `par_argsort_by_key` still run root `probe_order` and `resolve_varying` serially on `&[T]`. Done when read-only parallel root preparation improves multi-core `par_argsort` scaling on ordered, constant or narrow-bit inputs under `T: Sync` and `Fn + Sync`, keeps zero workspace heap on already ordered/constant inputs, and does not regress random or serial controls.
 - **Wider host/workload coverage:** extend scaling and memory observations to additional hosts, wide records and expensive key extraction as real workloads demand.
 
 ## Python binding

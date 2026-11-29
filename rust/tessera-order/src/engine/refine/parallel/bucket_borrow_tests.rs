@@ -121,7 +121,7 @@ fn equality_roots_match_serial_policy() {
         let required = Requirement::All;
         let mut extractor = ByKey(|row: &(Cell<u128>, Box<usize>)| row.0.get());
         assert!(
-            matches!(plan_node(&records, u128::MAX, 1, &mut extractor), NodePlan::Equal(pivot) if pivot == equal)
+            matches!(plan_node(&records, u128::MAX, 1, 1, &mut extractor), NodePlan::Equal(pivot) if pivot == equal)
         );
         Sorter::<_, _> {
             scratch: &mut Workspace::new(),
@@ -177,7 +177,7 @@ fn descending_children_keep_equal_key_order() {
         Sorter::<_, _> {
             scratch: &mut Workspace::new(),
             extractor: &mut ByKey(|row: &(u64, usize)| row.0),
-            tile_len: tile::finishing_capacity::<(u64, usize)>(records.len(), 1),
+            tile_len: tile::finishing_capacity::<(u64, usize)>(records.len(), 3, 1),
         }
         .sort_child(&mut records, 3, required);
         assert_eq!(records, expected);
@@ -319,4 +319,152 @@ fn exclusive_borrows_stay_disjoint() {
         storage.map(Cell::into_inner),
         [13, 12, 11, 10, 17, 16, 15, 14]
     );
+}
+
+#[test]
+#[cfg(not(miri))]
+fn parallel_preparation_preserves_order_ties_and_send_only() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    // Large enough to span multiple `MIN_TASK_BYTES` leaves in `confirm_order`
+    // and multiple waves in `scan_varying_waves`, with non-`Sync` `Cell` records.
+    let len = (2 * MIN_TASK_BYTES) / core::mem::size_of::<(Cell<u64>, usize)>() + 17;
+    pool.install(|| {
+        let mut ext = ByKey(|r: &(Cell<u64>, usize)| r.0.get());
+        let mk = |f: &dyn Fn(usize) -> u64| -> Vec<_> {
+            (0..len).map(|i| (Cell::new(f(i)), i)).collect()
+        };
+
+        let mut asc = mk(&|i| i as u64);
+        assert!(matches!(
+            ParallelRoot::confirm_order(&mut asc, &mut ext),
+            Order::Ascending
+        ));
+
+        let mut strict_desc = mk(&|i| (len - i) as u64);
+        assert!(matches!(
+            ParallelRoot::confirm_order(&mut strict_desc, &mut ext),
+            Order::Descending { strict: true }
+        ));
+        ParallelRoot::finish_ordered(
+            &mut strict_desc,
+            Order::Descending { strict: true },
+            &mut ext,
+            tile_capacity::<(Cell<u64>, usize)>(TILE_BYTES),
+        );
+        assert!(
+            strict_desc
+                .iter()
+                .enumerate()
+                .all(|(i, r)| r.1 == len - 1 - i)
+        );
+
+        let mut tied_desc = mk(&|i| ((len - i) / 2) as u64);
+        assert!(matches!(
+            ParallelRoot::confirm_order(&mut tied_desc, &mut ext),
+            Order::Descending { strict: false }
+        ));
+
+        let mut constant = mk(&|_| 42);
+        assert!(matches!(
+            ParallelRoot::confirm_order(&mut constant, &mut ext),
+            Order::Ascending
+        ));
+        assert_eq!(
+            ParallelRoot::scan_varying(
+                &mut constant.as_mut_slice(),
+                u128::from(u64::MAX),
+                &mut ext
+            ),
+            0
+        );
+
+        // Inversion right across the midpoint seam.
+        let mut seam_inv = mk(&|i| i as u64);
+        let mid = len / 2;
+        seam_inv[mid].0.set(0);
+        assert!(matches!(
+            ParallelRoot::confirm_order(&mut seam_inv, &mut ext),
+            Order::Unsorted
+        ));
+
+        // Late witness past the 64-record probe and first wave.
+        let mut late = mk(&|_| 0x100);
+        late[len - 1].0.set(0x105);
+        let (varying, scanned) = scan_varying_waves(&mut late, 0xff, ext.clone(), |e, r| e.key(r));
+        assert_eq!(varying, 0x5);
+        assert_eq!(scanned, len);
+
+        // Early exit within the 64-record probe stops before scanning the tail.
+        let mut early = mk(&|_| 0);
+        early[1].0.set(0xff);
+        let (varying, scanned) = scan_varying_waves(&mut early, 0xff, ext.clone(), |e, r| e.key(r));
+        assert_eq!(varying, 0xff);
+        assert_eq!(scanned, 64);
+    });
+}
+
+#[test]
+#[cfg(not(miri))]
+fn deferred_parallel_children_sort_and_recover() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    // Exceed `MIN_PARALLEL_BYTES` so an oversized unbalanced child defers past
+    // root completion and continues through `sort_root`.
+    let record_bytes = core::mem::size_of::<(u64, usize, &mut Cell<usize>)>();
+    let len = (2 * MIN_PARALLEL_BYTES).div_ceil(record_bytes) + 19;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    for fail in [false, true] {
+        let mut backing: Vec<_> = (0..len).map(Cell::new).collect();
+        let mut records: Vec<_> = backing
+            .iter_mut()
+            .enumerate()
+            .map(|(id, cell)| {
+                // One 75% bucket with varying low bits forces deferred parallel
+                // continuation after the root digit split.
+                let key = if id % 4 == 0 {
+                    (1u64 << 60) | ((id as u64).wrapping_mul(0x9e3779b97f4a7c15) >> 12)
+                } else {
+                    (id as u64).wrapping_mul(0x9e3779b97f4a7c15) >> 20
+                };
+                (key, id, cell)
+            })
+            .collect();
+        let calls = AtomicUsize::new(0);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            pool.install(|| {
+                let ext = ByKey(|row: &(u64, usize, &mut Cell<usize>)| {
+                    if fail && calls.fetch_add(1, Ordering::Relaxed) > 3 * len {
+                        panic!("deferred child panic");
+                    }
+                    row.0
+                });
+                let tile_len = tile_capacity::<(u64, usize, &mut Cell<usize>)>(TILE_BYTES);
+                dispatch_root(&mut records, ext, tile_len, ParallelRoot);
+            });
+        }));
+        assert_eq!(result.is_err(), fail);
+        if !fail {
+            assert!(
+                records
+                    .windows(2)
+                    .all(|w| w[0].0 < w[1].0 || (w[0].0 == w[1].0 && w[0].1 < w[1].1))
+            );
+        }
+        let mut ids: Vec<_> = records
+            .into_iter()
+            .map(|(_, id, cell)| {
+                assert_eq!(cell.get(), id);
+                cell.set(id + 1);
+                id
+            })
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..len).collect::<Vec<_>>());
+        assert!(backing.iter().enumerate().all(|(id, c)| c.get() == id + 1));
+    }
 }

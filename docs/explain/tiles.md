@@ -48,4 +48,4 @@ An MSD pass reads its bucket boundaries from the finished cursor table instead o
 
 ## Parallel child allowance
 
-A complete child of a parallel root may use a larger tile: up to 1 MiB of records, within the same 65,535-record limit. It applies only when the whole child fits; a larger child keeps the ordinary tile size for its descendants. The budget is empirical, not a cache-size claim.
+A complete child of a parallel root may use a larger tile: up to 1 MiB of records, within the same 65,535-record limit, when finishing needs at most two flat LSD passes or the child holds at most `MAX_DIGIT_BUCKETS` (16,384) records. Capping MSD children at 16,384 records keeps average bucket occupancy at most one so oversized children fall back to ordinary descendant tiles instead of overflowing a 14-bit MSD table into scalar insertion. It applies only when the whole child fits; a larger child keeps the ordinary tile size for its descendants. The budget is empirical, not a cache-size claim.

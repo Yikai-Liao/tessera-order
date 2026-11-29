@@ -77,7 +77,7 @@ func finishPackedIndices[T any](records []T, source extractor[T], words []int, p
 	refine(words, &prefix, allRanks, tileBytes)
 	for rest := words; len(rest) > 0; {
 		ties, tail := p.takeTies(rest)
-		if p.remaining != (Uint128{}) {
+		if len(ties) > 1 && p.remaining != (Uint128{}) {
 			refine(ties, &indexed, allRanks, tileBytes)
 		}
 		rest = tail
@@ -98,7 +98,7 @@ func argsortParallel[T any](records []T, source extractor[T], workers int) []int
 	refineParallel(words, prefix, workers)
 	for rest := words; len(rest) > 0; {
 		ties, tail := p.takeTies(rest)
-		if p.remaining != (Uint128{}) {
+		if len(ties) > 1 && p.remaining != (Uint128{}) {
 			refineParallel(ties, indexed, workers)
 		}
 		rest = tail

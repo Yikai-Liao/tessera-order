@@ -8,6 +8,6 @@ pub mod plan;
 pub mod pool;
 pub mod sampling;
 pub use comparison::go;
-pub use comparison::{CaseInput, Kernel, Variant, input_digest, list_variants, main, read_scratch};
+pub use comparison::{CaseInput, Kernel, Variant, list_variants, main, read_scratch};
 
 pub mod allocation;

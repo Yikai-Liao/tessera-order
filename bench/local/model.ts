@@ -93,7 +93,12 @@ export interface RevisionPair {
   /** Executed files relative to the artifact directory. */
   binaryPaths: { baseline: string; current: string };
   builds?: { baseline: BuildProvenance; current: BuildProvenance };
-  go?: { builds: { baseline: GoBuild; current: GoBuild } };
+  go?: {
+    builds: { baseline: GoBuild; current: GoBuild };
+    /** Frozen language workers, beside each role's shared coordinator. */
+    binaryPaths: { baseline: string; current: string };
+    binaries: { baseline: string; current: string };
+  };
   rustc?: string;
   flags?: string;
   configuration: string;
@@ -140,7 +145,13 @@ export async function readPrepared(directory: string): Promise<PreparedPair> {
     !Array.isArray(pair.cases) ||
     !pair.cases.length ||
     new Set(pair.cases).size !== pair.cases.length ||
-    (!pair.go && (!pair.builds?.baseline || !pair.builds?.current)) ||
+    !pair.builds?.baseline ||
+    !pair.builds?.current ||
+    (pair.go &&
+      (!pair.go.binaryPaths?.baseline ||
+        !pair.go.binaryPaths?.current ||
+        !pair.go.binaries?.baseline ||
+        !pair.go.binaries?.current)) ||
     !pair.binaryPaths?.baseline ||
     !pair.binaryPaths?.current
   )

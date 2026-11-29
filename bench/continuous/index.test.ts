@@ -345,7 +345,11 @@ test("Go paired provenance accepts one- and two-shard download layouts", async (
     Settings: [{ Key: "GOEXPERIMENT", Value: "simd" }],
     Deps: [],
   };
-  const go = { builds: { baseline: build, current: build }, requests: {} };
+  const go = {
+    builds: { baseline: build, current: build },
+    binaryPaths: { baseline: "a/go-worker", current: "b/go-worker" },
+    binaries: { baseline: "a".repeat(64), current: "b".repeat(64) },
+  };
   for (const count of [1, 2]) {
     const action = await publication(t, false, false, 1.2, { cases, plan, go }, count);
     const inputs = { ...action.inputs, language: "go" as const };

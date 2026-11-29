@@ -24,7 +24,6 @@ const inputDefaults = z.object({ lengths: z.array(z.number().int().positive()) }
 export const catalog = z
   .object({
     schema: z.literal(3),
-    criterionBatchRecords: z.number().int().positive(),
     pairedBlocks: z.object({ short: blockBudget, extended: blockBudget }),
     revisionSampling: z
       .array(

@@ -2,10 +2,9 @@
 
 import { readFile } from "node:fs/promises";
 import { platform } from "node:os";
-import { basename, dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { command, diagnostic } from "../../tools/process.ts";
 import { parseCriterionId, revisionSampling } from "../catalog.ts";
-import { goCaseRequest } from "../go.ts";
 import { type LocalRun, shardCases } from "./model.ts";
 
 /** Serial cases measured at once on a host reserved for four-thread cases. Each lane
@@ -66,30 +65,19 @@ export async function measureSamples(
     ) => {
       // Identical argv shape avoids changing the initial stack layout by revision name.
       const binary = binaries[role];
-      const go = run.go ? goCaseRequest(id) : undefined;
-      const argv = [
-        ...(mask ? ["taskset", "-c", mask] : []),
-        `./${basename(binary)}`,
-        ...(go ? [] : ["--bench"]),
-      ];
+      const argv = [...(mask ? ["taskset", "-c", mask] : []), `./${basename(binary)}`, "--bench"];
       if (platform() === "linux") argv.unshift("setarch", "-R");
       return command(argv[0], argv.slice(1), {
         cwd: dirname(binary),
-        interact: go
-          ? (exchange) =>
-              interact((message) =>
-                exchange(
-                  message === "start" ? JSON.stringify({ ...go, action: "prepare" }) : message,
-                ),
-              )
-          : interact,
-        env: go
-          ? { GOMAXPROCS: String(go.threads) }
-          : {
-              TESSERA_BENCH_PAIRED: "1",
-              TESSERA_BENCH_IDS: id,
-              TESSERA_BENCH_PLAN: planPath,
-            },
+        interact,
+        env: {
+          TESSERA_BENCH_PAIRED: "1",
+          TESSERA_BENCH_IDS: id,
+          TESSERA_BENCH_PLAN: planPath,
+          TESSERA_GO_WORKER: run.go
+            ? join(dirname(binary), basename(run.go.binaryPaths[role]))
+            : undefined,
+        },
       });
     };
     const samples: { baseline: number; current: number }[] = [];

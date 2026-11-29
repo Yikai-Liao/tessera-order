@@ -1,23 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 import { createHash } from "node:crypto";
-import { cp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { arch, cpus, platform, release } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { parse, stringify } from "smol-toml";
 import { command, diagnostic } from "../../tools/process.ts";
 import { type Execution, parseCriterionId } from "../catalog.ts";
-import {
-  buildGoWorker,
-  type GoRequests,
-  goBuildInfo,
-  goCaseRequest,
-  goDigests,
-  goRequests,
-  listGo,
-} from "../go.ts";
+import { buildGoWorker, goBuildInfo } from "../go.ts";
 import { type Plan, parsePlan, planExecutions, planFeatures, selectCaseIds } from "../plan.ts";
-import { fileHash } from "../session.ts";
+import { admitExecutable, fileHash, retainExecutable } from "../session.ts";
 import {
   ALIGNMENT_RUSTFLAGS,
   benchmarkEnvironment,
@@ -274,15 +266,23 @@ export async function buildRevisions(
   };
 }
 
+/** Both language workers use one frozen coordinator and its canonical inputs. */
+async function revisionHarnessHash(root: string, go: boolean) {
+  const rust = await sourceHash(join(root, "bench/rust"));
+  return go
+    ? createHash("sha256")
+        .update(rust)
+        .update(await sourceHash(join(root, "bench/go")))
+        .digest("hex")
+    : rust;
+}
+
 async function buildGoRevisions(workspace: Workspace, root: string, baseline: string) {
   const { tree, directory } = workspace;
   const path = "go/tessera";
   const library = join(tree, path);
-  const build = async (role: string) => {
-    const destination = join(directory, role);
-    await mkdir(destination);
-    return buildGoWorker(tree, { ...workspace, directory: destination });
-  };
+  const build = (role: string) =>
+    buildGoWorker(tree, { ...workspace, directory: join(directory, role) });
   const old = await withBaselineLibrary(
     root,
     workspace,
@@ -294,13 +294,33 @@ async function buildGoRevisions(workspace: Workspace, root: string, baseline: st
     }),
     path,
   );
-  const current = await build("current");
+  const workers = { baseline: old.binary, current: await build("current") };
+  const builds = {
+    baseline: await goBuildInfo(workers.baseline),
+    current: await goBuildInfo(workers.current),
+  };
+  assertGoBuilds(builds);
+  const coordinator = await buildBenchmark(
+    tree,
+    workspace.target,
+    "smoke",
+    ["parallel-operations"],
+    { profile: "dev" },
+  );
+  const binaries = {
+    baseline: join(directory, "baseline", "worker"),
+    current: join(directory, "current", "worker"),
+  };
+  for (const binary of Object.values(binaries)) await cp(coordinator.executable, binary);
   return {
-    binaries: { baseline: old.binary, current },
+    binaries,
+    builds: { baseline: coordinator.provenance, current: coordinator.provenance },
+    workers,
+    goBuilds: builds,
     source: {
       baseline: old.hash,
       current: await sourceHash(library),
-      harness: await sourceHash(join(tree, "bench/go")),
+      harness: await revisionHarnessHash(tree, true),
       catalog: await fileHash(join(tree, "bench/catalog.toml")),
     },
   };
@@ -313,35 +333,32 @@ export async function selectedCases(
   pattern: string | undefined,
   cwd: string,
   executions: Execution[] = [],
-  requests?: GoRequests,
+  workers?: { baseline: string; current: string },
 ) {
-  const list = async (binary: string) =>
-    requests
-      ? listGo(binary, requests)
-      : (
-          await command(binary, ["--bench"], {
-            cwd,
-            capture: true,
-            env: {
-              TESSERA_BENCH_LIST: "1",
-              TESSERA_BENCH_PLAN: planPath,
-            },
-          })
-        )
-          .split("\n")
-          .filter(Boolean)
-          .sort();
-  const current = await list(binaries.current);
-  for (const execution of requests ? [] : executions)
+  const list = async (role: "baseline" | "current") =>
+    (
+      await command(binaries[role], ["--bench"], {
+        cwd,
+        capture: true,
+        env: {
+          TESSERA_BENCH_LIST: "1",
+          TESSERA_BENCH_PLAN: planPath,
+          TESSERA_GO_WORKER: workers?.[role],
+        },
+      })
+    )
+      .split("\n")
+      .filter(Boolean)
+      .sort();
+  const current = await list("current");
+  for (const execution of executions)
     if (!current.some((id) => parseCriterionId(id).execution === execution))
       throw new Error(`Plan did not list any ${execution} cases`);
-  if (requests && current.join("\n") !== Object.keys(requests).sort().join("\n"))
-    throw new Error("Go Tessera inventory does not cover the prepared plan");
   const cases = selectCaseIds(current, pattern);
   if (
     !cases.length ||
     new Set(cases).size !== cases.length ||
-    cases.join("\n") !== selectCaseIds(await list(binaries.baseline), pattern).join("\n")
+    cases.join("\n") !== selectCaseIds(await list("baseline"), pattern).join("\n")
   )
     throw new Error("Selected case IDs must be nonempty and identical in both builds");
   return cases;
@@ -419,29 +436,38 @@ export async function comparePrepared(options: {
     .update(await readFile(join(root, "bench/catalog.toml")))
     .digest("hex");
   if (
-    pair.source.harness !== (await sourceHash(join(root, pair.go ? "bench/go" : "bench/rust"))) ||
+    pair.source.harness !== (await revisionHarnessHash(root, Boolean(pair.go))) ||
     pair.source.catalog !== catalogHash
   )
     throw new Error("Prepared pair requires its original harness and catalog");
   const cpu = await comparisonCpus(revisionThreads(plan, pair.go ? "go" : "rust"), options.cpu);
   const binaries = { baseline: "", current: "" };
-  const preparedRoot = await realpath(prepared);
+  const workers = pair.go ? { baseline: "", current: "" } : undefined;
   await mkdir(out, { recursive: false });
   await writeFile(join(out, "plan.json"), `${JSON.stringify(plan, null, 2)}\n`);
+  if (
+    pair.go &&
+    (["baseline", "current"] as const).some(
+      (role) =>
+        dirname(pair.go!.binaryPaths[role]) !== dirname(pair.binaryPaths[role]) ||
+        pair.go!.binaryPaths[role] === pair.binaryPaths[role],
+    )
+  )
+    throw new Error("Go sidecars must stay beside their coordinator");
   for (const role of ["baseline", "current"] as const) {
-    const path = pair.binaryPaths[role];
-    if (typeof path !== "string" || !path || isAbsolute(path) || path.split(/[\\/]/).includes(".."))
-      throw new Error("Prepared executable path must stay inside its directory");
-    const input = await realpath(join(preparedRoot, path));
-    const within = relative(preparedRoot, input);
-    if (within.split(sep)[0] === ".." || isAbsolute(within))
-      throw new Error("Prepared executable path escapes its directory");
-    const bytes = await readFile(input);
-    if (createHash("sha256").update(bytes).digest("hex") !== pair.binaries[role])
-      throw new Error("Prepared executable hash differs from build provenance");
-    binaries[role] = join(out, path);
-    await mkdir(dirname(binaries[role]), { recursive: true });
-    await writeFile(binaries[role], bytes, { mode: 0o755 });
+    binaries[role] = await admitExecutable(
+      prepared,
+      out,
+      pair.binaryPaths[role],
+      pair.binaries[role],
+    );
+    if (pair.go && workers)
+      workers[role] = await admitExecutable(
+        prepared,
+        out,
+        pair.go.binaryPaths[role],
+        pair.go.binaries[role],
+      );
   }
   if (basename(binaries.baseline) !== basename(binaries.current))
     throw new Error("Prepared executables must have identical basenames");
@@ -451,7 +477,7 @@ export async function comparePrepared(options: {
     undefined,
     root,
     planExecutions(plan),
-    pair.go ? Object.fromEntries(pair.cases.map((id) => [id, goCaseRequest(id)])) : undefined,
+    workers,
   );
   if (JSON.stringify(allCases) !== JSON.stringify(pair.cases))
     throw new Error("Prepared executable inventory differs from its recorded cases");
@@ -463,22 +489,6 @@ export async function comparePrepared(options: {
   return renderLocalReport(out, run);
 }
 
-export async function inspectGoPair(
-  binaries: { baseline: string; current: string },
-  requests: GoRequests,
-  cases: string[],
-) {
-  const baseline = await goDigests(binaries.baseline, requests, cases);
-  const current = await goDigests(binaries.current, requests, cases);
-  if (baseline.join("\n") !== current.join("\n"))
-    throw new Error("Go revision input digests differ");
-  const builds = {
-    baseline: await goBuildInfo(binaries.baseline),
-    current: await goBuildInfo(binaries.current),
-  };
-  assertGoBuilds(builds);
-  return { builds };
-}
 /** Compare an immutable working-tree snapshot with a commit, retaining only results. */
 export async function compareLocal(options: LocalOptions) {
   const { root, out, language = "rust" } = options;
@@ -536,14 +546,13 @@ export async function compareLocal(options: LocalOptions) {
     const executables: { baseline: string; current: string }[] = [];
     for (const seed of options.layoutSeeds ?? [undefined]) {
       diagnostic(`Building revision pair${seed === undefined ? "" : ` for layout seed ${seed}`}`);
-      const requests = go
-        ? await goRequests(workspace, planPath, options.plan.implementations[0])
-        : undefined;
       const built: {
         binaries: { baseline: string; current: string };
         source: RevisionPair["source"];
         builds?: RevisionPair["builds"];
         hashes?: RevisionPair["binaries"];
+        workers?: { baseline: string; current: string };
+        goBuilds?: NonNullable<RevisionPair["go"]>["builds"];
       } = go
         ? await buildGoRevisions(workspace, root, baseline)
         : await buildRevisions(
@@ -557,12 +566,24 @@ export async function compareLocal(options: LocalOptions) {
       const { binaries, source } = built;
       // Measure the retained copies, so downloads contain the exact executed files.
       const binaryPaths = { baseline: "", current: "" };
+      const goInfo = built.goBuilds
+        ? {
+            builds: built.goBuilds,
+            binaryPaths: { baseline: "", current: "" },
+            binaries: { baseline: "", current: "" },
+          }
+        : undefined;
       for (const role of ["baseline", "current"] as const) {
         const retained = join(out, "binaries", relative(workspace.directory, binaries[role]));
-        await mkdir(dirname(retained), { recursive: true });
-        await cp(binaries[role], retained);
+        await retainExecutable(binaries[role], retained);
         binaries[role] = retained;
         binaryPaths[role] = relative(out, retained);
+        if (built.workers && goInfo) {
+          const worker = join(dirname(retained), basename(built.workers[role]));
+          goInfo.binaries[role] = await retainExecutable(built.workers[role], worker);
+          goInfo.binaryPaths[role] = relative(out, worker);
+          built.workers[role] = worker;
+        }
       }
       const allCases = await selectedCases(
         binaries,
@@ -570,9 +591,9 @@ export async function compareLocal(options: LocalOptions) {
         options.filter,
         workspace.tree,
         planExecutions(options.plan),
-        requests,
+        built.workers,
       );
-      const provenance = requests ? await inspectGoPair(binaries, requests, allCases) : undefined;
+
       const pair: RevisionPair = {
         schema: 1,
         protocol: "paired-samples-v2",
@@ -585,13 +606,10 @@ export async function compareLocal(options: LocalOptions) {
           current: await fileHash(binaries.current),
         },
         binaryPaths,
-        ...(built.builds
-          ? {
-              builds: built.builds,
-              rustc: built.builds.current.rustc,
-              flags: built.builds.current.cargo_encoded_rustflags,
-            }
-          : { go: provenance }),
+        builds: built.builds,
+        ...(goInfo ? { go: goInfo } : {}),
+        rustc: built.builds?.current.rustc,
+        flags: built.builds?.current.cargo_encoded_rustflags,
         configuration: "portable-simd",
         cases: allCases,
       };

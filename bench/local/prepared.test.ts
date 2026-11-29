@@ -16,18 +16,24 @@ const id = "rust/sort/u64/random/48/s1/serial";
 const hash = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
 
 /** Synthetic workers exercise frozen-build execution, never performance claims. */
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, go = false) {
+  const caseId = go ? id.replace("rust/", "go/") : id;
   const root = await mkdtemp(join(tmpdir(), "tessera-prepared-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   await mkdir(join(root, "bench/rust"), { recursive: true });
   await writeFile(join(root, "bench/rust/fixture.rs"), "// fixture\n");
   await writeFile(join(root, "bench/catalog.toml"), "fixture\n");
+  if (go) {
+    await mkdir(join(root, "bench/go"));
+    await writeFile(join(root, "bench/go/fixture.go"), "// Go fixture\n");
+  }
   const prepared = join(root, "prepared");
   const calls = join(root, "calls");
   const worker = `#!/usr/bin/env bun
 const fs = require('node:fs');
-const id = ${JSON.stringify(id)};
+const id = ${JSON.stringify(caseId)};
 fs.appendFileSync(${JSON.stringify(calls)}, 'worker\\n');
+if (${go}) require('node:assert/strict').equal(fs.readFileSync(process.env.TESSERA_GO_WORKER, 'utf8'), 'go sidecar');
 if (process.env.TESSERA_BENCH_LIST) { console.log(id); process.exit(0); }
 require('node:readline').createInterface({input: process.stdin}).on('line', request => {
   const value = request === 'warm' ? {id, samples: ${revisionSampling(48).samples}}
@@ -50,7 +56,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', requ
     kind: "prepared-revisions",
     plan: parsePlan({
       schema: 3,
-      implementations: ["tessera"],
+      implementations: [go ? "go-tessera" : "tessera"],
       include: [{ types: ["u64"], distributions: ["random"], lengths: [48] }],
     }),
     schema: 1,
@@ -61,7 +67,12 @@ require('node:readline').createInterface({input: process.stdin}).on('line', requ
     source: {
       baseline: "b".repeat(64),
       current: "a".repeat(64),
-      harness: await sourceHash(join(root, "bench/rust")),
+      harness: go
+        ? createHash("sha256")
+            .update(await sourceHash(join(root, "bench/rust")))
+            .update(await sourceHash(join(root, "bench/go")))
+            .digest("hex")
+        : await sourceHash(join(root, "bench/rust")),
       catalog: hash("fixture\n"),
     },
     binaries: { baseline: hash(worker), current: hash(worker) },
@@ -70,12 +81,38 @@ require('node:readline').createInterface({input: process.stdin}).on('line', requ
     rustc: "fixture",
     flags: "fixture",
     configuration: "portable-simd",
-    cases: [id],
+    cases: [caseId],
+    ...(go
+      ? {
+          go: {
+            builds: {
+              baseline: {
+                GoVersion: "go1.27.4",
+                Settings: [{ Key: "GOEXPERIMENT", Value: "simd" }],
+                Deps: [],
+              },
+              current: {
+                GoVersion: "go1.27.4",
+                Settings: [{ Key: "GOEXPERIMENT", Value: "simd" }],
+                Deps: [],
+              },
+            },
+            binaryPaths: {
+              baseline: "binaries/baseline/go-worker",
+              current: "binaries/current/go-worker",
+            },
+            binaries: { baseline: hash("go sidecar"), current: hash("go sidecar") },
+          },
+        }
+      : {}),
   };
   for (const path of Object.values(run.binaryPaths!)) {
     await mkdir(join(prepared, path, ".."), { recursive: true });
     await writeFile(join(prepared, path), worker, { mode: 0o755 });
   }
+  if (run.go)
+    for (const path of Object.values(run.go.binaryPaths))
+      await writeFile(join(prepared, path), "go sidecar", { mode: 0o755 });
   await writeFile(join(prepared, "prepared.json"), JSON.stringify(run));
   return { root, prepared, calls, run, worker, out: join(root, "result") };
 }
@@ -118,3 +155,29 @@ for (const damage of ["binary", "source", "escape", "measured", "basename"] as c
     await assert.rejects(readFile(f.calls), { code: "ENOENT" });
   });
 }
+
+test("Go prepared pairs use the shared coordinator and verify frozen sidecars", async (t) => {
+  const f = await fixture(t, true);
+  // Old descriptor fields are untrusted metadata; the coordinator owns the plan.
+  Object.assign(f.run.go!, { requests: { [id]: { case: { distribution: "equal" } } } });
+  await writeFile(join(f.prepared, "prepared.json"), JSON.stringify(f.run));
+  await comparePrepared(f);
+  const measured: LocalRun = JSON.parse(await readFile(join(f.out, "local.json"), "utf8"));
+  assert.equal(measured.samples[f.run.cases[0]].length, revisionSampling(48).samples);
+  for (const damage of ["contents", "source", "escape"] as const)
+    await t.test(damage, async (sub) => {
+      const damaged = await fixture(sub, true);
+      const path = join(damaged.prepared, damaged.run.go!.binaryPaths.current);
+      if (damage === "contents") await writeFile(path, "changed worker");
+      if (damage === "source")
+        await writeFile(join(damaged.root, "bench/go/fixture.go"), "changed source");
+      if (damage === "escape") {
+        const outside = join(damaged.root, "outside");
+        await writeFile(outside, "go sidecar");
+        await rm(path);
+        await symlink(outside, path);
+      }
+      await assert.rejects(comparePrepared(damaged));
+      await assert.rejects(readFile(damaged.calls), { code: "ENOENT" });
+    });
+});

@@ -8,12 +8,11 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { catalog, criterionId, SORT } from "../catalog.ts";
 import { pairedRun } from "../continuous/fixtures/paired.ts";
-import { goCaseRequest } from "../go.ts";
 import { loadPlan, planFeatures } from "../plan.ts";
 import { simdFeatures } from "../workspace.ts";
 import { revisionThreads, summarizeLocal } from "./model.ts";
 import { renderLocalReport } from "./report.ts";
-import { comparisonCpus, inspectGoPair, selectedCases, serialBaselineManifest } from "./runner.ts";
+import { comparisonCpus, selectedCases, serialBaselineManifest } from "./runner.ts";
 import { measureSamples, serialLanes } from "./samples.ts";
 
 test("retained budgets survive catalog changes without accepting incomplete samples", async (t) => {
@@ -264,63 +263,6 @@ test("serial lanes take one CPU per physical core", async () => {
     throw new Error("no topology");
   };
   assert.deepEqual(await serialLanes("4,5,6,7", unreadable), ["4"]);
-});
-
-test("Go preparation checks the full inventory, digests and provenance before sampling", {
-  skip: process.platform === "win32",
-}, async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), "tessera-go-pair-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const id = criterionId(
-    { ty: "u64", distribution: "random", len: 48, operation: SORT },
-    "serial",
-    "go",
-  );
-  const requests = { [id]: goCaseRequest(id) };
-  const binaries = { baseline: join(directory, "baseline"), current: join(directory, "current") };
-  const writeWorker = (path: string, override: object = {}) =>
-    writeFile(
-      path,
-      "#!" +
-        process.execPath +
-        "\n" +
-        "const override = " +
-        JSON.stringify(override) +
-        ";\n" +
-        'for await (const line of require("node:readline").createInterface({input:process.stdin})) {\n' +
-        "  const {action,id} = JSON.parse(line);\n" +
-        '  const replies = {list:{id,route:"sort"},digest:{id,digest:"0123456789abcdef"},info:{GoVersion:"go1.27.4",Settings:[{Key:"GOEXPERIMENT",Value:"simd"}],Deps:[]}};\n' +
-        "  const change = !override.only || id === override.only ? override[action] : {};\n" +
-        "  console.log(JSON.stringify({...replies[action],...change}));\n" +
-        "}\n",
-      { mode: 0o755 },
-    );
-  await writeWorker(binaries.baseline);
-  await writeWorker(binaries.current);
-  const select = () =>
-    selectedCases(binaries, "unused", undefined, directory, ["serial"], requests);
-  assert.deepEqual(await select(), [id]);
-  await inspectGoPair(binaries, requests, [id]);
-  for (const [name, override, message] of [
-    ["missing digest", { digest: { digest: null } }, /Missing Go input digest/],
-    ["differing digest", { digest: { digest: "1123456789abcdef" } }, /input digests differ/],
-    ["altered provenance", { info: { GoVersion: "go1.27.5" } }, /build settings differ/],
-  ] as const)
-    await t.test(name, async () => {
-      await writeWorker(binaries.current, override);
-      await assert.rejects(inspectGoPair(binaries, requests, [id]), message);
-    });
-  await t.test("missing planned ID", async () => {
-    const second = id.replace("/48/", "/49/");
-    const complete = { ...requests, [second]: goCaseRequest(second) };
-    const decline = { only: second, list: { route: null, decline: "unsupported" } };
-    await writeWorker(binaries.baseline, decline);
-    await writeWorker(binaries.current, decline);
-    await assert.rejects(
-      selectedCases(binaries, "unused", undefined, directory, ["serial"], complete),
-      /inventory does not cover the prepared plan/,
-    );
-  });
 });
 
 test("Go preparation returns absent-module baseline before building", {

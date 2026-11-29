@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 import { createHash } from "node:crypto";
-import { copyFile, mkdir, readFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import lockfile from "proper-lockfile";
 import { z } from "zod";
 import { cpuListSchema } from "./affinity.ts";
@@ -61,18 +61,46 @@ export function executables(out: string) {
   };
 }
 
+/** Freeze bytes and identity together, before a temporary build tree disappears. */
+export async function retainExecutable(source: string, destination: string) {
+  const bytes = await readFile(source);
+  await mkdir(dirname(destination), { recursive: true });
+  await writeFile(destination, bytes, { mode: 0o755 });
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+/** Admit and copy an artifact-owned executable before any retained code runs. */
+export async function admitExecutable(
+  prepared: string,
+  out: string,
+  path: string,
+  expected: string,
+) {
+  if (typeof path !== "string" || !path || isAbsolute(path) || path.split(/[\\/]/).includes(".."))
+    throw new Error("Prepared executable path must stay inside its directory");
+  const root = await realpath(prepared);
+  const input = await realpath(join(root, path));
+  const within = relative(root, input);
+  if (within.split(sep)[0] === ".." || isAbsolute(within))
+    throw new Error("Prepared executable path escapes its directory");
+  const bytes = await readFile(input);
+  if (createHash("sha256").update(bytes).digest("hex") !== expected)
+    throw new Error("Prepared executable hash differs from build provenance");
+  const destination = join(out, path);
+  await mkdir(dirname(destination), { recursive: true });
+  await writeFile(destination, bytes, { mode: 0o755 });
+  return destination;
+}
+
 /** Retain both executable roles before removing the temporary build tree. */
 export async function retainBuild(out: string, binary: string, goWorker?: string): Promise<Build> {
   const paths = executables(out);
-  await mkdir(dirname(paths.compare), { recursive: true });
-  await copyFile(binary, paths.compare);
-  await copyFile(join(dirname(binary), basename(paths.memory)), paths.memory);
-  if (goWorker) await copyFile(goWorker, paths.go);
-  return {
-    ...(goWorker ? { goSha256: await fileHash(paths.go) } : {}),
-    compareSha256: await fileHash(paths.compare),
-    memorySha256: await fileHash(paths.memory),
-  };
+  const [compareSha256, memorySha256, goSha256] = await Promise.all([
+    retainExecutable(binary, paths.compare),
+    retainExecutable(join(dirname(binary), basename(paths.memory)), paths.memory),
+    goWorker ? retainExecutable(goWorker, paths.go) : undefined,
+  ]);
+  return { compareSha256, memorySha256, ...(goSha256 ? { goSha256 } : {}) };
 }
 
 /** Load a session for execution; reject plans from earlier schemas and changed inputs. */

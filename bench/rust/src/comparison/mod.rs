@@ -11,7 +11,7 @@ mod record;
 mod run;
 mod variant;
 
-pub use record::{CaseInput, input_digest};
+pub use record::CaseInput;
 pub use variant::{Kernel, Variant, list_variants};
 
 use crate::plan::{Execution, InputCase, Operation, catalog};
@@ -224,7 +224,7 @@ impl Options {
                 .planned_columns(&executions)
                 .filter(|(v, _)| v.adapter == "go")
             {
-                let route = worker.case("list", variant.name, &case, execution)?;
+                let route = worker.case("list", variant.name, &case, execution, None)?;
                 match (route["route"].as_str(), route["decline"].as_str()) {
                     (Some(value), None) | (None, Some(value)) if !value.is_empty() => {}
                     _ => return Err("invalid Go capability response".into()),
@@ -539,7 +539,7 @@ fn validate_cases(options: &Options, cases: &[(InputCase, Vec<Execution>)]) -> R
         for (v, e) in options.supported_columns(case, executions) {
             if v.adapter == "go" {
                 let mut worker = go::Worker::start(options.go_worker.as_ref().unwrap(), e, None)?;
-                let result = worker.case("verify", v.name, case, e)?;
+                let result = worker.case("verify", v.name, case, e, Some(&input))?;
                 go::check_input_digest(case, v.name, &digest, &result)?;
             } else if let Some(mut k) = v.prepare(&input, e, 32_768) {
                 k.restore(1);
@@ -637,17 +637,6 @@ fn measure_cases(
 pub fn main(memory: bool) -> Result<()> {
     #[cfg(feature = "compare-native")]
     native::check_layouts();
-    if !memory && std::env::args().nth(1).as_deref() == Some("describe") {
-        let path = std::env::args().nth(2).ok_or("missing plan path")?;
-        for (case, executions) in crate::plan::Plan::parse(&fs::read_to_string(path)?)?.cases()? {
-            for execution in executions {
-                let mut descriptor = go::case_descriptor(&case, execution);
-                descriptor["batch"] = json!(crate::plan::criterion_batch_iterations(case.len));
-                println!("{descriptor}");
-            }
-        }
-        return Ok(());
-    }
     let mut options = Options::parse(memory)?;
     if options.command == "help" || options.command == "--help" || options.command == "-h" {
         let command = if memory {

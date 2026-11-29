@@ -188,7 +188,7 @@ fn main() {
                 &case,
                 execution,
                 None,
-                &format!("{:016x}", tessera_bench::input_digest(&input)),
+                &input,
             )
             .expect("prepare Go kernel")
         } else {

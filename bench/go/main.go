@@ -43,14 +43,10 @@ type capability struct {
 }
 
 func main() {
-	if err := runWorker(); err != nil {
+	if err := serve(os.Stdin, os.Stdout); err != nil {
 		json.NewEncoder(os.Stdout).Encode(map[string]string{"error": err.Error()})
 		os.Exit(1)
 	}
-}
-
-func runWorker() error {
-	return serve(os.Stdin, os.Stdout)
 }
 
 // One process lists capabilities or prepares one slot. Stdout is protocol data.

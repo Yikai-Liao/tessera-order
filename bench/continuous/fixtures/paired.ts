@@ -91,7 +91,6 @@ export async function writePaired(
     const run = pairedRun(index, ratio, selection?.cases, count);
     if (selection?.go) {
       run.go = selection.go;
-      delete run.builds;
     }
     await writeFile(join(out, "local.json"), JSON.stringify(run));
     await writeFile(join(out, "plan.json"), JSON.stringify(plan));

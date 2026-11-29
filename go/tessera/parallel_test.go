@@ -80,10 +80,14 @@ func checkParallelRows(t testing.TB, rows []testRow) {
 	if !slices.Equal(actual, ordered) {
 		t.Fatal("parallel keyed sort differs from stable reference")
 	}
+	source := slices.Clone(rows)
 	got := ParArgsortByKey(rows, rowKey)
+	if !slices.Equal(rows, source) {
+		t.Fatal("parallel argsort rearranged its source")
+	}
 	checkPermutation(t, got, len(rows))
 	for i, index := range got {
-		if rows[index] != ordered[i] {
+		if source[index] != ordered[i] {
 			t.Fatalf("parallel argsort differs from stable reference at %d", i)
 		}
 	}

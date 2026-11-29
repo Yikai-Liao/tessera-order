@@ -6,6 +6,8 @@ The PyO3 binding in `python/` exposes Tessera's stable ordering to Python. [Rele
 
 All functions accept `a`, `axis=-1` and keyword-only `descending=None`, `key=None`, `threads=1`. The three partition functions also require `kth` after `a`.
 
+The API deliberately exposes the six Tessera operations directly instead of mirroring NumPy's `kind`, `order`, `stable` and `out` keywords. Tessera always provides stable ordering, structured-field ordering is supplied through `key=`, and mutation has explicit `*_inplace` functions; accepting inert NumPy options or adding a second output protocol would create compatibility surface without another ordering capability.
+
 | Function | Result |
 |---|---|
 | `sort` | Sorted copy |
@@ -35,7 +37,7 @@ Floating ordering differs from Rust's bitwise `total_cmp`: signed zeros are equa
 
 PyO3 owns buffer exports and primitive type/alignment validation; rust-numpy supplies actual ndarray metadata; NumPy owns traversal, conversion, snapshots, dtype movement and overlap analysis. Tessera owns ordering and selection. The binding maintains no general buffer-format grammar, multidimensional layout engine or exact overlap solver.
 
-NumPy adapters use a base `ndarray.view` throughout, so subclass properties, indexing and buffer hooks cannot substitute another storage source. `moveaxis`, basic lane indexing and `ravel("C")` cover NumPy-supported dimensionality/axes, positive and negative strides, unaligned input and broadcast reads. Streaming lane views avoids retaining a view object for every lane. Typed Rust `ndarray` views are unnecessary and would add their element-stride/dimension constraints.
+NumPy adapters use a base `ndarray.view` throughout, so subclass properties, indexing and buffer hooks cannot substitute another storage source. `moveaxis`, basic lane indexing and `ravel("C")` cover NumPy-supported dimensionality/axes, positive and negative strides, unaligned input and broadcast reads. Flattened key extraction uses `ravel("C")`, which supports ndarray dimensionality beyond NumPy's legacy `flatiter` limit. Streaming lane views avoids retaining a view object for every lane. Typed Rust `ndarray` views are unnecessary and would add their element-stride/dimension constraints.
 
 `buffer.rs` executes one aligned, native-endian, contiguous numeric lane through `PyUntypedBuffer`. Such writable in-place lanes sort directly in existing storage. NumPy converts other lanes to native aligned scratch and uses `copyto` for writeback, preserving destination byte order. Scalar NumPy inputs become one-dimensional lanes before export, avoiding PyO3 0.30's rejection of scalar buffers with null shape/strides. Standard-library arrays use base descriptors for storage and copying, including platform-dependent integer widths.
 

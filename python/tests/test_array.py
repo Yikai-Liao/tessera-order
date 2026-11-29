@@ -61,6 +61,10 @@ def test_empty_and_argument_errors():
     assert ts.sort(empty) == empty
     assert ts.argsort(empty) == []
     assert ts.sort_inplace(empty) is None
+    unicode_empty = array.array("u")
+    assert ts.sort(unicode_empty, key=lambda value: pytest.fail("key called")) == unicode_empty
+    with pytest.raises(TypeError):
+        ts.sort(unicode_empty)
     for name in ("partition", "partition_inplace", "argpartition"):
         fn = getattr(ts, name)
         with pytest.raises(ValueError):
@@ -394,10 +398,11 @@ def test_key_permutation_preserves_signaling_nan_bits(name, typecode, bits):
     if sys.byteorder == "little":
         nan_bytes = nan_bytes[::-1]
     a = array.array(typecode)
-    a.frombytes(struct.pack("=" + typecode, 1.0) + nan_bytes)
-    before = a.tobytes()
-    result = getattr(ts, name)(a, key=lambda _: 0)
+    finite_bytes = struct.pack("=" + typecode, 1.0)
+    a.frombytes(nan_bytes + finite_bytes)
+    expected = finite_bytes + nan_bytes
+    result = getattr(ts, name)(a, key=lambda value: value)
     if name.endswith("inplace"):
         assert result is None
         result = a
-    assert result.tobytes() == before
+    assert result.tobytes() == expected

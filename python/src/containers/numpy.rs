@@ -105,7 +105,8 @@ fn writable(a: &Bound<'_, PyAny>, np: &Bound<'_, PyAny>) -> PyResult<()> {
 }
 
 /// Move the selected axis last; basic indexing then exposes one native lane.
-/// Iterating `NumPy`'s ndindex avoids a separate Rust shape/stride interpreter.
+/// `ndindex` avoids a separate Rust shape/stride interpreter. Flattened key
+/// callbacks use NumPy's C-order ravel so negative-stride records stay live.
 fn lanes<'py>(
     a: &Bound<'py, PyAny>,
     np: &Bound<'py, PyAny>,
@@ -129,7 +130,12 @@ fn keyed_lanes<'py>(
     axis: Option<usize>,
 ) -> PyResult<Box<dyn Iterator<Item = PyResult<Bound<'py, PyAny>>> + 'py>> {
     if axis.is_none() {
-        return Ok(Box::new(std::iter::once(a.getattr("flat"))));
+        // `flat` uses NumPy's legacy iterator and rejects arrays above 32
+        // dimensions. `ravel` keeps traversal in NumPy while supporting the
+        // full ndarray dimensionality.
+        return Ok(Box::new(std::iter::once(Ok(
+            a.call_method1("ravel", ("C",))?
+        ))));
     }
     lanes(a, np, axis)
 }
@@ -202,15 +208,21 @@ pub(super) fn execute(
     }
     if let Some(key) = key {
         let (saved, raw) = snapshot(&source, np)?;
-        let unchanged = || -> PyResult<()> {
-            let live = base(a, np)?;
-            let array = live.cast::<PyUntypedArray>()?;
-            if array.shape() != shape
-                || array.strides() != strides
-                || !live.getattr("dtype")?.eq(&dtype)?
+        let data = data_pointer(array);
+        let metadata_unchanged = || -> PyResult<()> {
+            let current = a.cast::<PyUntypedArray>()?;
+            if current.shape() != shape
+                || current.strides() != strides
+                || data_pointer(current) != data
+                || !current.dtype().eq(&dtype)?
             {
                 return Err(PyValueError::new_err("array modified during sort"));
             }
+            Ok(())
+        };
+        let unchanged = || -> PyResult<()> {
+            metadata_unchanged()?;
+            let live = base(a, np)?;
             let equal = if raw {
                 live.call_method0("tobytes")?
                     .eq(saved.call_method0("tobytes")?)?
@@ -224,19 +236,19 @@ pub(super) fn execute(
         };
         let mut scalars = keys::ScalarTypes::new(py)?;
         let mut numeric = Vec::new();
-        for lane in keyed_lanes(&source, np, axis)? {
-            let lane = lane?;
+        let mut source_lanes = keyed_lanes(&source, np, axis)?;
+        loop {
+            metadata_unchanged()?;
+            let Some(lane) = source_lanes.next() else {
+                break;
+            };
+            let mut values = lane?.try_iter()?;
             let mut keys = NumericKeys::Empty;
-            for value in lane.try_iter()? {
-                // Check metadata cheaply per callback; contents once before any write.
-                let live = base(a, np)?;
-                let current = live.cast::<PyUntypedArray>()?;
-                if current.shape() != shape
-                    || current.strides() != strides
-                    || !live.getattr("dtype")?.eq(&dtype)?
-                {
-                    return Err(PyValueError::new_err("array modified during sort"));
-                }
+            loop {
+                // A callback can reallocate even when it restores shape and values.
+                // Validate before advancing any iterator backed by the old storage.
+                metadata_unchanged()?;
+                let Some(value) = values.next() else { break };
                 let result = key.call1((value?,));
                 if result.is_err() {
                     unchanged()?;
@@ -322,7 +334,26 @@ pub(super) fn execute(
     {
         return Err(PyValueError::new_err("output buffer aliases the input"));
     }
-    let destination = lanes(&output, np, axis.or(Some(0)))?;
+    // Eight-byte longdouble uses buffer format `g`, which PyO3 cannot type.
+    // A same-width NumPy view keeps its bits and byte order while exposing `d`.
+    let (source, target) = if dtype.getattr("char")?.extract::<String>()? == "g" {
+        let double = np
+            .getattr("dtype")?
+            .call1(("f8",))?
+            .call_method1("newbyteorder", (dtype.getattr("byteorder")?,))?;
+        (
+            source.call_method1("view", (&double,))?,
+            if request.output == Output::Indices {
+                output.clone()
+            } else {
+                output.call_method1("view", (&double,))?
+            },
+        )
+    } else {
+        (source, output.clone())
+    };
+    let destination = lanes(&target, np, axis.or(Some(0)))?;
+    let dtype = source.getattr("dtype")?;
     let native = dtype.call_method1("newbyteorder", ("=",))?;
     let is_native = dtype.eq(&native)?;
     let direct = |lane: &Bound<'_, PyAny>| -> PyResult<bool> {
@@ -364,6 +395,12 @@ pub(super) fn execute(
     } else {
         output.unbind()
     })
+}
+
+fn data_pointer(array: &Bound<'_, PyUntypedArray>) -> *mut std::ffi::c_char {
+    // SAFETY: rust-numpy validated the ndarray and this thread holds the GIL.
+    // Read only the current allocation address; never dereference its storage.
+    unsafe { (*numpy::npyffi::_PyArray_GET_ITEM_DATA(array.as_array_ptr())).data }
 }
 
 /// Compare fields rather than struct padding, and object identities rather than

@@ -48,7 +48,22 @@ pub(super) fn execute(
     let len: usize = ty.getattr("__len__")?.call1((a,))?.extract()?;
     let ranks = validate_1d(request, len)?;
     if len == 0 {
-        buffer::execute_lane(&storage(a, ty)?, request)?;
+        if key.is_none() {
+            let itemsize: usize = ty
+                .getattr("itemsize")?
+                .call_method1("__get__", (a, ty))?
+                .extract()?;
+            let typecode = ty.getattr("typecode")?.call_method1("__get__", (a, ty))?;
+            let probe = ty.call1((typecode,))?;
+            probe.call_method1("frombytes", (PyBytes::new(py, &vec![0; itemsize]),))?;
+            buffer::execute_lane(
+                &storage(&probe, ty)?,
+                Request {
+                    output: Output::Indices,
+                    ..request
+                },
+            )?;
+        }
         return Ok(match request.output {
             Output::Copy => ty.getattr("__copy__")?.call1((a,))?.unbind(),
             Output::Inplace => py.None(),

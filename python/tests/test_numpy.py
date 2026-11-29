@@ -47,8 +47,8 @@ def check_key_operations(a, key, axis, descending=False, threads=1):
     for name in NAMES:
         if axis is None and name.endswith("inplace"):
             continue
-        # Preserve exotic numeric layouts for the in-place path.
-        data = a if key is None else a.copy()
+        # Exercise the actual layout for both keyed and numeric paths.
+        data = a
         before = a.copy()
         calls = []
 
@@ -224,8 +224,12 @@ def test_empty_scalar_and_validation():
         "m8[ns]",
         [("x", "i4")],
     ]
-    if np.dtype(np.longdouble) != np.dtype("f8"):
+    if np.dtype(np.longdouble).itemsize != 8:
         unsupported_dtypes.append(np.longdouble)
+    else:
+        values = np.array([3.0, -0.0, 0.0, np.nan, 1.0], dtype=np.longdouble)
+        for a in (values, values[::-1], values.astype(values.dtype.newbyteorder("S"))):
+            check_operations(a, -1, False, 1)
     for dtype in unsupported_dtypes:
         a = np.empty(0, dtype=dtype)
         for name in NAMES:
@@ -347,11 +351,6 @@ def test_key_strided_layouts(threads):
     ):
         for axis in (None, 0, 1, -1):
             check_key_operations(a, lambda r: r["score"], axis, threads=threads)
-        inplace = a.copy()[..., ::-1]
-        ts.sort_inplace(inplace, key=lambda r: r["score"], threads=threads)
-        np.testing.assert_array_equal(
-            inplace["score"], np.sort(a[..., ::-1]["score"], axis=-1, kind="stable")
-        )
     unaligned = np.ndarray(
         values.shape,
         dtype=structured.dtype,
@@ -1035,3 +1034,33 @@ def test_high_dimensional_arrays():
         assert ts.partition(a, 1, axis=63, key=key).ravel()[1] == 2
         ts.sort_inplace(a, axis=63, key=key)
         assert a.ravel().tolist() == [1, 2, 3]
+
+
+def test_key_resize_cannot_advance_stale_iterators():
+    import subprocess
+
+    code = """
+import numpy as np
+import tessera_order as ts
+for name in ('sort', 'sort_inplace', 'argsort', 'partition', 'partition_inplace', 'argpartition'):
+    for axis in (-1, None):
+        if axis is None and name.endswith('inplace'):
+            continue
+        a = np.arange(12, dtype='i8')
+        calls = []
+        def key(x):
+            value = int(x)
+            calls.append(value)
+            if len(calls) == 1:
+                a.resize(2_000_000, refcheck=False)
+            return value
+        try:
+            getattr(ts, name)(a, *([1] if 'partition' in name else []), axis=axis, key=key)
+        except ValueError as error:
+            assert 'array modified during sort' in str(error), (name, error)
+        else:
+            raise AssertionError((name, axis, 'resize was not detected'))
+        assert len(calls) == 1, (name, calls)
+"""
+    result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr

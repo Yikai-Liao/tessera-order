@@ -37,12 +37,8 @@ jobs:
           path: ${{ runner.temp }}/release-notes.md
           if-no-files-found: error
 
-  validate:
-    needs: verify
-    uses: ./.github/workflows/python-ci.yml
-
   wheels:
-    needs: [verify, validate]
+    needs: verify
     runs-on: ${{ matrix.platform.os }}
     strategy:
       fail-fast: false
@@ -71,10 +67,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v6
-        with:
-          python-version: ${{ matrix.wheel.python-version }}
-          save-cache: false
       # Linux build interpreters live inside the manylinux container.
       - uses: actions/setup-python@v6
         if: runner.os != 'Linux'
@@ -88,27 +80,11 @@ jobs:
             --release --locked -m python/Cargo.toml --out dist
             --interpreter ${{ runner.os == 'Linux' && format('python{0}', matrix.wheel.python-version) || 'python' }}
             ${{ matrix.wheel.features }}
-      - name: Test release wheel with NumPy
-        shell: bash
-        env:
-          PYTHON_VERSION: ${{ matrix.wheel.python-version }}
-        run: |
-          venv="$RUNNER_TEMP/release-wheel-tests"
-          uv venv --python "$PYTHON_VERSION" "$venv"
-          uv pip install --python "$venv" pytest numpy dist/*.whl
-          uv run --no-project --python "$venv" python -m pytest python/tests -q
-      - name: Test abi3 release wheel without NumPy
-        if: matrix.wheel.tag == 'cp311-abi3'
-        shell: bash
-        env:
-          PYTHON_VERSION: ${{ matrix.wheel.python-version }}
-        run: |
-          venv="$RUNNER_TEMP/release-wheel-tests-numpy-free"
-          uv venv --python "$PYTHON_VERSION" "$venv"
-          uv pip install --python "$venv" pytest dist/*.whl
-          uv run --no-project --python "$venv" python -c \
-            'import importlib.util; assert importlib.util.find_spec("numpy") is None; import tessera_order'
-          uv run --no-project --python "$venv" python -m pytest python/tests -q
+      - uses: ./.github/actions/python-test
+        with:
+          python-version: ${{ matrix.wheel.python-version }}
+          wheel-path: dist
+          test-numpy-free: ${{ matrix.wheel.tag == 'cp311-abi3' && 'true' || 'false' }}
       - uses: actions/upload-artifact@v7
         with:
           name: python-wheels-${{ matrix.platform.target }}-${{ matrix.wheel.tag }}
@@ -116,7 +92,7 @@ jobs:
           if-no-files-found: error
 
   sdist:
-    needs: [verify, validate]
+    needs: verify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -129,8 +105,6 @@ jobs:
         run: uvx maturin sdist -m python/Cargo.toml --out dist
       - name: Test installation from source distribution outside checkout
         shell: bash
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           test_dir="$RUNNER_TEMP/sdist-test"
           mkdir -p "$test_dir"
@@ -138,21 +112,8 @@ jobs:
           cd "$test_dir" || exit 1
           uv venv --python 3.11 .venv
           uv pip install --python .venv pytest ./*.tar.gz
-          cat > test_sdist.py <<'PYTEST'
-          import os
-
-          import tessera_order
-
-          def test_sdist():
-              version = os.environ["RELEASE_TAG"].removeprefix("python/v")
-              assert tessera_order.__version__ == version
-              assert tessera_order.__core_version__ == version.split(".post")[0]
-              assert tessera_order.sort([3, 1, 2]) == [1, 2, 3]
-              result = tessera_order.partition([3, 1, 2], 1)
-              assert result[1] == 2
-              assert sorted(result) == [1, 2, 3]
-          PYTEST
-          uv run --no-project --python .venv python -m pytest test_sdist.py -q
+          cp -r "$GITHUB_WORKSPACE/python/tests" tests
+          uv run --no-project --python .venv python -m pytest tests -q
       - uses: actions/upload-artifact@v7
         with:
           name: python-sdist

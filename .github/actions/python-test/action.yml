@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause
-name: Python test cell
-description: >-
-  Build one wheel and test it in fresh environments. Pull request cells and
-  main-only cells share these commands, including optional NumPy-free tests.
+name: Python wheel tests
+description: Build or reuse a wheel, then test installation with and without NumPy.
 
 inputs:
   python-version:
@@ -11,18 +9,20 @@ inputs:
   abi3:
     description: Build an abi3 wheel for Python 3.11 and newer.
     default: "false"
-  with-numpy:
-    description: Install NumPy in the primary test environment.
-    default: "true"
+  wheel-path:
+    description: Directory containing prebuilt wheels; empty builds a wheel.
+    default: ""
   test-numpy-free:
-    description: Also test the same wheel in a second environment without NumPy.
+    description: Also test the wheel in a separate environment without NumPy.
     default: "false"
 
 runs:
   using: composite
   steps:
     - uses: dtolnay/rust-toolchain@stable
+      if: inputs.wheel-path == ''
     - uses: Swatinem/rust-cache@v2
+      if: inputs.wheel-path == ''
       with:
         workspaces: "python -> target"
         save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -31,6 +31,7 @@ runs:
         python-version: ${{ inputs.python-version }}
         save-cache: ${{ github.ref == 'refs/heads/main' }}
     - name: Build wheel
+      if: inputs.wheel-path == ''
       shell: bash
       env:
         PYTHON_VERSION: ${{ inputs.python-version }}
@@ -50,24 +51,23 @@ runs:
       shell: bash
       env:
         PYTHON_VERSION: ${{ inputs.python-version }}
-        WITH_NUMPY: ${{ inputs.with-numpy }}
+        WHEEL_PATH: ${{ inputs.wheel-path }}
+        TEST_NUMPY_FREE: ${{ inputs.test-numpy-free }}
       run: |
-        venv="$RUNNER_TEMP/python-tests"
-        uv venv --python "$PYTHON_VERSION" "$venv"
-        uv pip install --python "$venv" pytest "$RUNNER_TEMP"/python-wheels/*.whl
-        if [ "$WITH_NUMPY" = true ]; then
-          uv pip install --python "$venv" numpy
+        wheel_dir="${WHEEL_PATH:-$RUNNER_TEMP/python-wheels}"
+        modes=(numpy)
+        if [ "$TEST_NUMPY_FREE" = true ]; then
+          modes+=(numpy-free)
         fi
-        uv run --no-project --python "$venv" python -m pytest python/tests -q
-    - name: Test installed wheel without NumPy
-      if: inputs.test-numpy-free == 'true'
-      shell: bash
-      env:
-        PYTHON_VERSION: ${{ inputs.python-version }}
-      run: |
-        venv="$RUNNER_TEMP/python-tests-numpy-free"
-        uv venv --python "$PYTHON_VERSION" "$venv"
-        uv pip install --python "$venv" pytest "$RUNNER_TEMP"/python-wheels/*.whl
-        uv run --no-project --python "$venv" python -c \
-          'import importlib.util; assert importlib.util.find_spec("numpy") is None; import tessera_order'
-        uv run --no-project --python "$venv" python -m pytest python/tests -q
+        for mode in "${modes[@]}"; do
+          venv="$RUNNER_TEMP/python-tests-$mode"
+          uv venv --python "$PYTHON_VERSION" "$venv"
+          uv pip install --python "$venv" pytest "$wheel_dir"/*.whl
+          if [ "$mode" = numpy ]; then
+            uv pip install --python "$venv" numpy
+          else
+            uv run --no-project --python "$venv" python -c \
+              'import importlib.util; assert importlib.util.find_spec("numpy") is None; import tessera_order'
+          fi
+          uv run --no-project --python "$venv" python -m pytest python/tests -q
+        done

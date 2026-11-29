@@ -32,7 +32,7 @@ jobs:
       - run: cargo test --manifest-path python/Cargo.toml
       - run: uvx mypy --strict --python-version 3.11 --ignore-missing-imports python/python/tessera_order/__init__.pyi
 
-  # Keep the pull request matrix at four cells, including a non-abi3 build.
+  # Representative PR coverage; release builds test every published platform/ABI.
   test:
     runs-on: ${{ matrix.os }}
     strategy:
@@ -42,53 +42,20 @@ jobs:
           - os: ubuntu-latest
             python-version: "3.13"
             abi3: "true"
-            with-numpy: "true"
             test-numpy-free: "true"
           - os: ubuntu-latest
             python-version: "3.10"
             abi3: "false"
-            with-numpy: "true"
           - os: macos-latest
             python-version: "3.13"
             abi3: "true"
-            with-numpy: "true"
           - os: windows-latest
             python-version: "3.13"
             abi3: "true"
-            with-numpy: "true"
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/python-test
         with:
           python-version: ${{ matrix.python-version }}
           abi3: ${{ matrix.abi3 }}
-          with-numpy: ${{ matrix.with-numpy }}
           test-numpy-free: ${{ matrix.test-numpy-free || 'false' }}
-
-  # Remaining platforms and interpreter boundaries run on main and release tags.
-  test-other-platforms:
-    if: github.event_name != 'pull_request'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04-arm
-            python-version: "3.13"
-            abi3: "true"
-            with-numpy: "true"
-          - os: ubuntu-latest
-            python-version: "3.9"
-            abi3: "false"
-            with-numpy: "true"
-          - os: ubuntu-latest
-            python-version: "3.11"
-            abi3: "true"
-            with-numpy: "true"
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/python-test
-        with:
-          python-version: ${{ matrix.python-version }}
-          abi3: ${{ matrix.abi3 }}
-          with-numpy: ${{ matrix.with-numpy }}

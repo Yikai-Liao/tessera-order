@@ -105,20 +105,30 @@ func finishTileChild[T any](scratch *tileScratch[T], records []T, candidate Uint
 // each bucket contains identical record values. Keep one representative and
 // count the rest, avoiding record scratch, block movement and inverse codecs.
 // Only complete-window callers may use this operation.
+func canCountWindow[T any](digit Digit, e *extractor[T]) bool {
+	return e.direct && digit.Width >= 1 && digit.Width <= 8
+}
+
+func countKeyWindow[T any](records []T, digit Digit, e *extractor[T]) keyCounts[T] {
+	if e.bulk != nil {
+		return e.bulk.count(records, digit)
+	}
+	counts := newKeyCounts[T](digit.Width)
+	for i := range records {
+		counts.add(byte(keyDigit(e.get(&records[i]), digit)), &records[i])
+	}
+	return counts
+}
+
 func tryCountWindow[T any](records []T, digit Digit, e *extractor[T]) bool {
-	if !e.direct || digit.Width < 1 || digit.Width > 8 {
+	if !canCountWindow(digit, e) {
 		return false
 	}
-	var counts keyCounts[T]
-	if e.bulk != nil {
-		counts = e.bulk.count(records, digit)
-	} else {
-		counts = newKeyCounts[T](digit.Width)
-		for i := range records {
-			counts.add(byte(keyDigit(e.get(&records[i]), digit)), &records[i])
-		}
+	counts := countKeyWindow(records, digit, e)
+	runs := counts.runs(records)
+	for bucket := range runs.values {
+		runs.fill(bucket)
 	}
-	counts.fill(records)
 	return true
 }
 
@@ -141,15 +151,37 @@ func (counts *keyCounts[T]) add(bucket byte, record *T) {
 	counts.counts[bucket]++
 }
 
-func (counts *keyCounts[T]) fill(records []T) {
-	start := 0
-	for bucket, count := range counts.counts[:len(counts.values)] {
-		run := records[start : start+count]
-		value := counts.values[bucket]
-		for i := range run {
-			run[i] = value
+// Merge only disjoint shards of the same complete key window, as Rust
+// KeyCounts::merge does. Any nonempty representative identifies that bucket.
+func (counts *keyCounts[T]) merge(other *keyCounts[T]) {
+	for bucket, count := range other.counts[:len(counts.values)] {
+		if counts.counts[bucket] == 0 && count != 0 {
+			counts.values[bucket] = other.values[bucket]
 		}
-		start += count
+		counts.counts[bucket] += count
+	}
+}
+
+// This is the disjoint-run boundary of Rust KeyCounts::runs. Both schedulers
+// consume the same final ranges and fill operation; only task placement differs.
+type countedRuns[T any] struct {
+	records, values []T
+	ends            [257]int
+}
+
+func (counts *keyCounts[T]) runs(records []T) countedRuns[T] {
+	runs := countedRuns[T]{records: records, values: counts.values}
+	for bucket, count := range counts.counts[:len(counts.values)] {
+		runs.ends[bucket+1] = runs.ends[bucket] + count
+	}
+	return runs
+}
+
+func (runs *countedRuns[T]) fill(bucket int) {
+	run := runs.records[runs.ends[bucket]:runs.ends[bucket+1]]
+	value := runs.values[bucket]
+	for i := range run {
+		run[i] = value
 	}
 }
 

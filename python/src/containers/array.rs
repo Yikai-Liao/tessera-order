@@ -6,21 +6,36 @@ use crate::encoding::NumericKeys;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyList, PyType};
+use pyo3::types::{PyBytes, PyList, PySlice, PyType};
 
 static ARRAY: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
+fn array_type<'py>(py: Python<'py>) -> PyResult<&'py Bound<'py, PyType>> {
+    Ok(ARRAY
+        .get_or_try_init(py, || {
+            Ok::<_, PyErr>(
+                py.import("array")?
+                    .getattr("array")?
+                    .cast_into::<PyType>()?
+                    .unbind(),
+            )
+        })?
+        .bind(py))
+}
+
 pub(super) fn is_array(a: &Bound<'_, PyAny>) -> PyResult<bool> {
-    let ty = ARRAY.get_or_try_init(a.py(), || {
-        Ok::<_, PyErr>(
-            a.py()
-                .import("array")?
-                .getattr("array")?
-                .cast_into::<PyType>()?
-                .unbind(),
-        )
-    })?;
-    a.is_instance(ty.bind(a.py()))
+    a.is_instance(array_type(a.py())?)
+}
+
+/// Bypass Python 3.12+ subclass buffer overrides. No export survives a key
+/// callback, so callbacks can resize the input and mutation checks can report it.
+fn storage<'py>(a: &Bound<'py, PyAny>, ty: &Bound<'py, PyType>) -> PyResult<Bound<'py, PyAny>> {
+    if ty.hasattr("__buffer__")? {
+        ty.getattr("__buffer__")?
+            .call1((a, pyo3::ffi::PyBUF_STRIDES | pyo3::ffi::PyBUF_FORMAT))
+    } else {
+        Ok(a.clone())
+    }
 }
 
 pub(super) fn execute(
@@ -28,51 +43,43 @@ pub(super) fn execute(
     request: Request<'_>,
     key: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    if let Some(key) = key {
-        let ranks = validate_1d(request, a.len()?)?;
-        return execute_key(a, request, key, ranks.as_deref());
-    }
     let py = a.py();
-    match request.output {
-        Output::Copy => {
-            buffer::validate_output(a, request)?;
-            let copy = a.call_method0("__copy__")?;
-            if !copy.getattr("typecode")?.eq(a.getattr("typecode")?)? {
-                return Err(PyValueError::new_err("copy has a different typecode"));
-            }
-            buffer::check_copy(a, &copy, request.axis)?;
-            buffer::execute(
-                &copy,
-                None,
-                Request {
-                    output: Output::Inplace,
-                    ..request
-                },
-            )?;
-            Ok(copy.unbind())
-        }
-        Output::Inplace => {
-            buffer::execute(a, None, request)?;
-            Ok(py.None())
-        }
-        Output::Indices => {
-            let indices = buffer::execute(a, None, request)?;
-            Ok(PyList::new(py, indices)?.into_any().unbind())
-        }
+    let ty = array_type(py)?;
+    let len: usize = ty.getattr("__len__")?.call1((a,))?.extract()?;
+    let ranks = validate_1d(request, len)?;
+    if let Some(key) = key {
+        return execute_key(a, ty, request, key, ranks.as_deref());
     }
+    let output = if request.output == Output::Copy {
+        ty.getattr("__copy__")?.call1((a,))?
+    } else {
+        a.clone()
+    };
+    let indices = buffer::execute_lane(&storage(&output, ty)?, request)?;
+    Ok(match request.output {
+        Output::Inplace => py.None(),
+        Output::Copy => output.unbind(),
+        Output::Indices => PyList::new(py, indices)?.into_any().unbind(),
+    })
 }
 
-fn execute_key(
-    a: &Bound<'_, PyAny>,
+fn execute_key<'py>(
+    a: &Bound<'py, PyAny>,
+    ty: &Bound<'py, PyType>,
     request: Request<'_>,
     key: &Bound<'_, PyAny>,
     ranks: Option<&[usize]>,
 ) -> PyResult<Py<PyAny>> {
     let py = a.py();
-    let len = a.len()?;
-    let snapshot = buffer::RawSnapshot::get(a, request.axis)?;
+    // The stdlib snapshot owns the values used for both keys and movement.
+    let snapshot = ty.getattr("__copy__")?.call1((a,))?;
+    let saved_bytes = snapshot.call_method0("tobytes")?;
+    let length = ty.getattr("__len__")?;
+    let len: usize = snapshot.len()?;
     let unchanged = || {
-        if a.len()? != len || !snapshot.matches(a, request.axis)? {
+        if length.call1((a,))?.extract::<usize>()? != len
+            || !ty.getattr("tobytes")?.call1((a,))?.eq(&saved_bytes)?
+        {
             Err(PyValueError::new_err("array modified during sort"))
         } else {
             Ok(())
@@ -81,15 +88,14 @@ fn execute_key(
     let scalars = keys::ScalarTypes::new(py)?;
     let mut numeric = NumericKeys::Empty;
     for i in 0..len {
-        if a.len()? != len {
+        if length.call1((a,))?.extract::<usize>()? != len {
             return Err(PyValueError::new_err("array modified during sort"));
         }
-        let result = key.call1((a.get_item(i)?,));
+        let result = key.call1((snapshot.get_item(i)?,));
         if result.is_err() {
             unchanged()?;
         }
-        let value = result?;
-        if let Err(err) = scalars.push(&mut numeric, &value) {
+        if let Err(err) = scalars.push(&mut numeric, &result?) {
             unchanged()?;
             return Err(err);
         }
@@ -99,21 +105,29 @@ fn execute_key(
     if request.output == Output::Indices {
         return Ok(PyList::new(py, &indices[0])?.into_any().unbind());
     }
-    let output = if request.output == Output::Copy {
-        let copy = a.call_method0("__copy__")?;
-        if !copy.getattr("typecode")?.eq(a.getattr("typecode")?)? {
-            return Err(PyValueError::new_err("copy has a different typecode"));
-        }
-        buffer::check_copy(a, &copy, request.axis)?;
-        copy
+    // Reorder complete byte records with stdlib operations: scalar float
+    // conversion can quiet signaling NaNs and lose their original payload bits.
+    let itemsize: usize = snapshot.getattr("itemsize")?.extract()?;
+    let pieces = PyList::empty(py);
+    for &index in &indices[0] {
+        pieces.append(saved_bytes.get_item(PySlice::new(
+            py,
+            (index * itemsize) as isize,
+            ((index + 1) * itemsize) as isize,
+            1,
+        ))?)?;
+    }
+    let output = ty.call1((snapshot.getattr("typecode")?,))?;
+    output.call_method1(
+        "frombytes",
+        (PyBytes::new(py, b"").call_method1("join", (pieces,))?,),
+    )?;
+    if request.output == Output::Inplace {
+        unchanged()?;
+        ty.getattr("__setitem__")?
+            .call1((a, PySlice::full(py), output))?;
+        Ok(py.None())
     } else {
-        a.clone()
-    };
-    unchanged()?;
-    snapshot.write(&output, request.axis, &indices)?;
-    Ok(if request.output == Output::Inplace {
-        py.None()
-    } else {
-        output.unbind()
-    })
+        Ok(output.unbind())
+    }
 }

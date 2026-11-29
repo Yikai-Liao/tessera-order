@@ -84,7 +84,7 @@ test("Python releases align package, adapter and embedded Rust core with the pub
       checkPublished: true,
       fetchIndex: async () => entry,
     });
-  assert.deepEqual(await published('{"vers":"0.2.0","yanked":false}\n'), {
+  assert.deepEqual(await published('{"vers":"0.1.0","yanked":false}\n{"vers":"0.2.0","yanked":false}\n'), {
     tag: "python/v0.2.0.post1",
     state: "verified",
   });

@@ -109,7 +109,9 @@ pub(super) fn order_lanes(
                 NumericKeys::U128(v) => v.len(),
                 NumericKeys::F64(v) => v.len(),
             });
-            let inner = crate::buffer::inner_parallel(parallel, lanes.len(), lane_len);
+            let inner = parallel
+                && (lanes.len() == 1
+                    || (lanes.len() < rayon::current_num_threads() && lane_len >= 16_384));
             let order = |keys: &NumericKeys| keys.order_indices(ranks, request.descending, inner);
             if parallel && lanes.len() > 1 {
                 lanes.par_iter().map(order).collect()

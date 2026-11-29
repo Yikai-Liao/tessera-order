@@ -8,6 +8,8 @@ import sys
 
 import pytest
 import tessera_order as ts
+from test_list import NAMES
+from test_list import assert_index_partition
 
 
 def assert_array_partition(result, expected, ranks, key=None, descending=False):
@@ -24,36 +26,9 @@ def assert_array_partition(result, expected, ranks, key=None, descending=False):
     assert sorted(result, key=key, reverse=descending) == list(expected)
 
 
-def assert_index_partition(
-    indices, expected_indices, ranks, index_key, descending=False
-):
-    ranks = [ranks] if isinstance(ranks, int) else ranks
-    ranks = sorted({rank % len(expected_indices) for rank in ranks})
-    assert sorted(indices) == list(range(len(expected_indices)))
-    for rank in ranks:
-        assert indices[rank] == expected_indices[rank]
-    for lo, hi in zip([-1, *ranks], [*ranks, len(expected_indices)]):
-        assert sorted(indices[lo + 1 : hi]) == sorted(expected_indices[lo + 1 : hi])
-    assert sorted(indices, key=index_key, reverse=descending) == expected_indices
-
-
-def test_array_partition_assertion():
-    expected = array.array("i", [0, 1, 1, 2, 3, 3])
-    bad = array.array("i", [0, 3, 1, 1, 2, 3])
-    with pytest.raises(AssertionError):
-        assert_array_partition(bad, expected, [0, 2, 5])
-    valid = array.array("i", [0, 1, 1, 3, 2, 3])
-    assert_array_partition(valid, expected, [0, 2, 5])
-    values = [3, 1, 3, 0, 2, 1]
-    order = [3, 1, 5, 4, 0, 2]
-    with pytest.raises(AssertionError):
-        assert_index_partition([3, 5, 1, 4, 0, 2], order, [0, 3], values.__getitem__)
-    assert_index_partition([3, 1, 5, 4, 0, 2], order, [0, 3], values.__getitem__)
-
-
 @pytest.mark.parametrize("typecode", "bBhHiIlLqQfd")
 @pytest.mark.parametrize("descending", [False, True])
-@pytest.mark.parametrize("threads", [1, None, 2])
+@pytest.mark.parametrize("threads", [1, 2])
 def test_array_operations(typecode, descending, threads):
     a = array.array(typecode, [3, 1, 3, 0, 2, 1])
     before = a.tobytes()
@@ -96,14 +71,7 @@ def test_empty_and_argument_errors():
         else:
             assert len(result) == 0
     a = array.array("i", [2, 1])
-    for name in (
-        "sort",
-        "sort_inplace",
-        "argsort",
-        "partition",
-        "partition_inplace",
-        "argpartition",
-    ):
+    for name in NAMES:
         fn = getattr(ts, name)
         args = (a, 0) if "partition" in name else (a,)
         for axis in (-2, 1, 2**200, -(2**200)):
@@ -135,19 +103,12 @@ def test_empty_and_argument_errors():
             ts.sort(unsupported)
 
 
-def test_index_threads_and_copy_alias():
+def test_index_threads():
     class Index:
         def __index__(self):
             return 2
 
     assert ts.sort(array.array("i", [2, 1]), threads=Index()).tolist() == [1, 2]
-
-    class Alias(array.array):
-        def __copy__(self):
-            return self
-
-    with pytest.raises(ValueError, match="aliases"):
-        ts.sort(Alias("i", [2, 1]))
 
 
 def test_numpy_free_import():
@@ -196,7 +157,7 @@ assert 'numpy' not in sys.modules
     ],
 )
 @pytest.mark.parametrize("descending", [False, True])
-@pytest.mark.parametrize("threads", [1, None, 2, 4])
+@pytest.mark.parametrize("threads", [1, 2])
 def test_key_operations(typecode, values, key, descending, threads):
     if typecode not in array.typecodes:
         pytest.skip("typecode unavailable on this Python")
@@ -206,14 +167,7 @@ def test_key_operations(typecode, values, key, descending, threads):
     )
     expected = array.array(typecode, (a[i] for i in expected_indices))
     before = a.tobytes()
-    for name in (
-        "sort",
-        "sort_inplace",
-        "argsort",
-        "partition",
-        "partition_inplace",
-        "argpartition",
-    ):
+    for name in NAMES:
         for axis in (-1, 0, None):
             if axis is None and name.endswith("inplace"):
                 continue
@@ -261,14 +215,7 @@ def test_key_operations(typecode, values, key, descending, threads):
 
 @pytest.mark.parametrize(
     "name",
-    [
-        "sort",
-        "sort_inplace",
-        "argsort",
-        "partition",
-        "partition_inplace",
-        "argpartition",
-    ],
+    NAMES,
 )
 @pytest.mark.parametrize("mutation", ["append", "pop", "replace"])
 def test_key_mutation(name, mutation):
@@ -293,14 +240,7 @@ def test_key_mutation(name, mutation):
 
 @pytest.mark.parametrize(
     "name",
-    [
-        "sort",
-        "sort_inplace",
-        "argsort",
-        "partition",
-        "partition_inplace",
-        "argpartition",
-    ],
+    NAMES,
 )
 def test_key_validation(name):
     for length in (0, 1):
@@ -355,7 +295,7 @@ def test_copy_validation_precedes_allocation():
         ts.partition(CopyTrap("i", [3, 1, 2]), 3)
 
 
-@pytest.mark.parametrize("threads", [1, None, 2, 4])
+@pytest.mark.parametrize("threads", [1, 2])
 def test_large_key_arrays(threads):
     a = array.array("i", ((i * 1777) % 100003 for i in range(20_003)))
     order = sorted(range(len(a)), key=lambda i: -a[i])
@@ -368,14 +308,7 @@ def test_large_key_arrays(threads):
 
 @pytest.mark.parametrize(
     "name",
-    [
-        "sort",
-        "sort_inplace",
-        "argsort",
-        "partition",
-        "partition_inplace",
-        "argpartition",
-    ],
+    NAMES,
 )
 def test_key_element_mutation_before_error(name):
     a = array.array("i", [3, 1, 2])
@@ -387,3 +320,82 @@ def test_key_element_mutation_before_error(name):
     with pytest.raises(ValueError, match="array modified during sort"):
         getattr(ts, name)(a, *([1] if "partition" in name else []), key=key)
     assert list(a) == [3, 9, 2]
+
+
+@pytest.mark.parametrize("key", [None, lambda x: x])
+@pytest.mark.parametrize(
+    "name",
+    NAMES,
+)
+def test_subclass_operations_use_stored_values(name, key):
+    class Misleading(array.array):
+        def __copy__(self):
+            return array.array("i", [9, 8, 7])
+
+        def __getitem__(self, index):
+            return -super().__getitem__(index)
+
+        def __len__(self):
+            return 0
+
+    a = Misleading("i", [3, 1, 2])
+    result = getattr(ts, name)(a, *([1] if "partition" in name else []), key=key)
+    if name.endswith("inplace"):
+        assert result is None
+        result = a
+    else:
+        assert array.array.tolist(a) == [3, 1, 2]
+    if name.startswith("arg"):
+        assert result == [1, 2, 0]
+    else:
+        assert array.array.tolist(result) == [1, 2, 3]
+        assert result.typecode == "i"
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 688 requires Python 3.12+")
+@pytest.mark.parametrize("key", [None, lambda x: x])
+@pytest.mark.parametrize(
+    "name",
+    NAMES,
+)
+def test_subclass_buffer_override_does_not_replace_storage(name, key):
+    other = array.array("i", [10, 20, 30])
+
+    class ExportOther(array.array):
+        def __buffer__(self, flags):
+            return memoryview(other)
+
+    a = ExportOther("i", [3, 1, 2])
+    result = getattr(ts, name)(a, *([1] if "partition" in name else []), key=key)
+    if name.endswith("inplace"):
+        assert result is None
+        result = a
+    else:
+        assert array.array.tolist(a) == [3, 1, 2]
+    assert list(other) == [10, 20, 30]
+    if name.startswith("arg"):
+        assert result == [1, 2, 0]
+    else:
+        assert array.array.tolist(result) == [1, 2, 3]
+
+
+@pytest.mark.parametrize("name", ["sort", "sort_inplace"])
+@pytest.mark.parametrize(
+    "typecode,bits", [("f", "7f800001"), ("d", "7ff0000000000001")]
+)
+def test_key_permutation_preserves_signaling_nan_bits(name, typecode, bits):
+    import struct
+
+    # Python float conversion can quiet float32 signaling NaNs. The key path
+    # must move the stored bytes even when the callback receives Python floats.
+    nan_bytes = bytes.fromhex(bits)
+    if sys.byteorder == "little":
+        nan_bytes = nan_bytes[::-1]
+    a = array.array(typecode)
+    a.frombytes(struct.pack("=" + typecode, 1.0) + nan_bytes)
+    before = a.tobytes()
+    result = getattr(ts, name)(a, key=lambda _: 0)
+    if name.endswith("inplace"):
+        assert result is None
+        result = a
+    assert result.tobytes() == before

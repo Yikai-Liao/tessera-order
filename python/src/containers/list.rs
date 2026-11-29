@@ -34,11 +34,21 @@ pub(super) fn execute(
             if a.len() != items.len() {
                 return Err(PyValueError::new_err("list modified during sort"));
             }
-            let value = key.call1((item,))?;
+            let value = key.call1((item,));
             if a.len() != items.len() {
                 return Err(PyValueError::new_err("list modified during sort"));
             }
-            scalars.push(&mut numeric, &value)?;
+            let value = match value {
+                Ok(value) => value,
+                Err(error) => {
+                    unchanged()?;
+                    return Err(error);
+                }
+            };
+            if let Err(error) = scalars.push(&mut numeric, &value) {
+                unchanged()?;
+                return Err(error);
+            }
         } else {
             scalars.push(&mut numeric, item.bind(py))?;
         }

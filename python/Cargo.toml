@@ -19,6 +19,7 @@ abi3-py311 = ["pyo3/abi3-py311"]
 
 [dependencies]
 pyo3 = "0.30"
+numpy = "0.30"
 rayon = "1.12"
 tessera-order = { path = "../rust/tessera-order", features = ["rayon"] }
 

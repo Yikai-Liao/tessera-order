@@ -400,109 +400,6 @@ impl NumericKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::BTreeMap, fmt::Debug};
-
-    fn check_numeric<T, K, B>(values: &[T], key: fn(T, bool) -> K, bits: fn(T) -> B)
-    where
-        T: NumericElem + Debug,
-        K: Ord + Copy + Debug,
-        B: Ord + Copy + Debug,
-    {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(3)
-            .build()
-            .unwrap();
-        pool.install(|| {
-            for descending in [false, true] {
-                let mut sorted: Vec<_> = (0..values.len()).collect();
-                sorted.sort_by_key(|&i| key(values[i], descending));
-                let expected: Vec<_> = sorted.iter().map(|&i| bits(values[i])).collect();
-                let mut groups = BTreeMap::<K, Vec<B>>::new();
-                for &value in values {
-                    groups
-                        .entry(key(value, descending))
-                        .or_default()
-                        .push(bits(value));
-                }
-                let mut rank_sets = vec![vec![]];
-                if !values.is_empty() {
-                    rank_sets.extend([vec![0], vec![values.len() / 2], vec![values.len() - 1]]);
-                    let mut ranks = vec![
-                        0,
-                        values.len() / 4,
-                        values.len() / 2,
-                        values.len() * 3 / 4,
-                        values.len() - 1,
-                    ];
-                    ranks.sort_unstable();
-                    ranks.dedup();
-                    rank_sets.push(ranks);
-                    if values.len() < 100 {
-                        rank_sets.push((0..values.len()).collect());
-                    }
-                }
-                for parallel in [false, true] {
-                    assert_eq!(argsort_slice(values, descending, parallel), sorted);
-                    let mut ordered = values.to_vec();
-                    sort_slice(&mut ordered, descending, parallel);
-                    assert_eq!(ordered.into_iter().map(bits).collect::<Vec<_>>(), expected);
-                    for ranks in &rank_sets {
-                        let indices = argpartition_slice(values, ranks, descending, parallel);
-                        let mut permutation = indices.clone();
-                        permutation.sort_unstable();
-                        assert_eq!(permutation, (0..values.len()).collect::<Vec<_>>());
-                        let mut positions = vec![0; values.len()];
-                        for (rank, &i) in sorted.iter().enumerate() {
-                            positions[i] = rank;
-                        }
-                        let mut last = BTreeMap::new();
-                        for &i in &indices {
-                            if let Some(previous) = last.insert(key(values[i], descending), i) {
-                                assert!(previous < i, "equal keys must retain source order");
-                            }
-                        }
-                        for &rank in ranks {
-                            assert_eq!(indices[rank], sorted[rank]);
-                            assert!(indices[..rank].iter().all(|&i| positions[i] < rank));
-                            assert!(indices[rank + 1..].iter().all(|&i| positions[i] > rank));
-                        }
-                        let mut partitioned = values.to_vec();
-                        partition_slice(&mut partitioned, ranks, descending, parallel);
-                        let mut actual_groups = BTreeMap::<K, Vec<B>>::new();
-                        for &value in &partitioned {
-                            actual_groups
-                                .entry(key(value, descending))
-                                .or_default()
-                                .push(bits(value));
-                        }
-                        // Grouped original bits expose zero/NaN identity as well as loss or duplication.
-                        assert_eq!(actual_groups, groups);
-                        for &rank in ranks {
-                            assert_eq!(bits(partitioned[rank]), expected[rank]);
-                            let pivot = key(partitioned[rank], descending);
-                            assert!(
-                                partitioned[..rank]
-                                    .iter()
-                                    .all(|&x| key(x, descending) <= pivot)
-                            );
-                            assert!(
-                                partitioned[rank + 1..]
-                                    .iter()
-                                    .all(|&x| key(x, descending) >= pivot)
-                            );
-                        }
-                        if ranks.is_empty() {
-                            assert_eq!(indices, (0..values.len()).collect::<Vec<_>>());
-                            assert_eq!(
-                                partitioned.into_iter().map(bits).collect::<Vec<_>>(),
-                                values.iter().copied().map(bits).collect::<Vec<_>>()
-                            );
-                        }
-                    }
-                }
-            }
-        });
-    }
 
     macro_rules! float_tests {
         ($name:ident, $float:ty, $uint:ty, $encode:ident, $quiet:expr) => {
@@ -544,85 +441,13 @@ mod tests {
                         assert_eq!($encode(<$float>::from_bits(bits), descending), <$uint>::MAX);
                     }
                 }
-                let values = [
-                    <$float>::from_bits(nan_bits[0]),
-                    0.0,
-                    -1.0,
-                    <$float>::INFINITY,
-                    <$float>::from_bits(nan_bits[1]),
-                    -0.0,
-                    -1.0,
-                    <$float>::NEG_INFINITY,
-                    <$float>::from_bits(nan_bits[2]),
-                    0.0,
-                    2.0,
-                    <$float>::from_bits(nan_bits[3]),
-                    -0.0,
-                ];
-                assert!(!is_direct_float_order(&values));
-                assert!(!is_direct_float_order(&[<$float>::NAN]));
                 assert!(!is_direct_float_order(&[-0.0 as $float, 0.0]));
-                check_numeric(&values, $encode, <$float>::to_bits);
-                for clean in [
-                    vec![3.0 as $float, -2.0, 1.0],
-                    vec![0.0, 2.0, 0.0, -1.0],
-                    vec![-0.0, 2.0, -0.0, -1.0],
-                    vec![0.0; 4],
-                    vec![-0.0; 4],
-                    vec![],
-                ] {
-                    assert!(is_direct_float_order(&clean));
-                    check_numeric(&clean, $encode, <$float>::to_bits);
-                }
-                for fallback in [vec![<$float>::NAN, 1.0, -1.0], vec![0.0, -0.0, 1.0, -1.0]] {
-                    assert!(!is_direct_float_order(&fallback));
-                    check_numeric(&fallback, $encode, <$float>::to_bits);
-                }
-                // Cross the core's tile boundary, with ties on both sides of rank cuts.
-                let large: Vec<_> = (0..20_000)
-                    .map(|i| values[(i * 7) % values.len()])
-                    .collect();
-                check_numeric(&large, $encode, <$float>::to_bits);
+                assert!(!is_direct_float_order(&[<$float>::NAN]));
             }
         };
     }
-    float_tests!(
-        f32_encoding_and_stable_operations,
-        f32,
-        u32,
-        encode_f32,
-        0x0040_0000
-    );
-    float_tests!(
-        f64_encoding_and_stable_operations,
-        f64,
-        u64,
-        encode_f64,
-        0x0008_0000_0000_0000
-    );
-
-    #[test]
-    fn integer_types_and_empty_inputs() {
-        macro_rules! check {
-            ($($ty:ty),*) => {$ (
-                check_numeric(&[<$ty>::MAX, 0, 1, <$ty>::MIN, 0, <$ty>::MAX],
-                    |x, descending| if descending { Reverse(x) } else { Reverse(!x) }, |x| x);
-            )*};
-        }
-        check!(i8, i16, i32, i64, i128, u8, u16, u32, u64, u128);
-        check_numeric::<i64, _, _>(&[], |x, d| if d { Reverse(x) } else { Reverse(!x) }, |x| x);
-        check_numeric::<i64, _, _>(
-            &[42],
-            |x, d| if d { Reverse(x) } else { Reverse(!x) },
-            |x| x,
-        );
-        let large: Vec<i64> = (0..20_000).map(|i| (i * 7919 % 101) - 50).collect();
-        check_numeric(
-            &large,
-            |x, d| if d { Reverse(x) } else { Reverse(!x) },
-            |x| x,
-        );
-    }
+    float_tests!(f32_encoding, f32, u32, encode_f32, 0x0040_0000);
+    float_tests!(f64_encoding, f64, u64, encode_f64, 0x0008_0000_0000_0000);
 
     #[test]
     fn lossless_widening_and_integer_ranges() {

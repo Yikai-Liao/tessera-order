@@ -1,47 +1,45 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
+//! `NumPy` owns array layout, allocation and dtype-aware element movement.
+
 use super::{Output, Request, keys};
 use crate::args::{Axis, normalize_kth};
-use crate::buffer::{self, Layout, RawSnapshot};
+use crate::buffer;
 use crate::encoding::NumericKeys;
+use numpy::{PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString, PyTuple};
+use pyo3::types::{PyDict, PyList, PySlice, PyString, PyTuple};
 
-// NumPy stays optional: even the type lookup must never initiate its import.
 pub(super) fn detect<'py>(a: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
     let Some(np) = keys::loaded_numpy(a.py())? else {
         return Ok(None);
     };
-    if a.is_instance(&np.getattr("ndarray")?)? {
-        Ok(Some(np))
-    } else {
-        Ok(None)
-    }
+    Ok(a.is_instance(&np.getattr("ndarray")?)?.then_some(np))
 }
 
-pub(super) fn execute(
-    a: &Bound<'_, PyAny>,
-    np: &Bound<'_, PyAny>,
-    request: Request<'_>,
-    key: Option<&Bound<'_, PyAny>>,
-) -> PyResult<Py<PyAny>> {
-    if let Some(key) = key {
-        return execute_key(a, np, request, key);
+fn base<'py>(a: &Bound<'py, PyAny>, np: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let ndarray = np.getattr("ndarray")?;
+    ndarray.getattr("view")?.call1((a, &ndarray))
+}
+
+fn axis(a: &Bound<'_, PyAny>, requested: Axis) -> PyResult<Option<usize>> {
+    let ndim = a.cast::<PyUntypedArray>()?.ndim();
+    match requested {
+        Axis::None => Ok(None),
+        Axis::Index(raw) => {
+            let index = if raw < 0 {
+                ndim as i128 + raw as i128
+            } else {
+                raw as i128
+            };
+            if index < 0 || index >= ndim as i128 {
+                Err(PyValueError::new_err("axis is out of bounds"))
+            } else {
+                Ok(Some(index as usize))
+            }
+        }
     }
-    if request.output == Output::Inplace {
-        buffer::execute(a, None, request)?;
-        return Ok(a.py().None());
-    }
-    let shape = buffer::validate_output(a, request)?;
-    let dtype = if request.output == Output::Indices {
-        np.getattr("intp")?
-    } else {
-        a.getattr("dtype")?
-    };
-    let output = empty(np, &shape, &dtype)?;
-    buffer::execute(a, Some(&output), request)?;
-    Ok(output.unbind())
 }
 
 fn empty<'py>(
@@ -51,231 +49,310 @@ fn empty<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let kwargs = PyDict::new(np.py());
     kwargs.set_item("dtype", dtype)?;
-    np.getattr("empty")?.call((shape.to_vec(),), Some(&kwargs))
-}
-
-fn layout(a: &Bound<'_, PyAny>, axis: Axis) -> PyResult<Layout> {
-    let shape: Vec<usize> = a.getattr("shape")?.extract()?;
-    if a.getattr("ndim")?.extract::<usize>()? != shape.len() {
-        return Err(PyValueError::new_err("ndim does not match shape"));
+    let output = np
+        .getattr("empty")?
+        .call((shape.to_vec(),), Some(&kwargs))?;
+    let output = base(&output, np)?;
+    if output.cast::<PyUntypedArray>()?.shape() != shape || !output.getattr("dtype")?.eq(dtype)? {
+        return Err(PyTypeError::new_err("output array does not match request"));
     }
-    Layout::from_shape(
-        shape,
-        a.getattr("strides")?.extract()?,
-        a.getattr("itemsize")?.extract()?,
-        axis,
-    )
+    writable(&output, np)?;
+    Ok(output)
 }
 
-fn writable(base: &Bound<'_, PyAny>, layout: &Layout) -> PyResult<()> {
-    if !base
-        .getattr("flags")?
-        .getattr("writeable")?
-        .extract::<bool>()?
-    {
+/// `NumPy` owns exact overlap analysis for writable strided layouts.
+fn writable(a: &Bound<'_, PyAny>, np: &Bound<'_, PyAny>) -> PyResult<()> {
+    let flags = a.getattr("flags")?;
+    if !flags.getattr("writeable")?.extract::<bool>()? {
         return Err(PyValueError::new_err("array is read-only"));
     }
-    layout.non_overlapping()
+    let array = a.cast::<PyUntypedArray>()?;
+    if array.len() == 0
+        || array.dtype().getattr("itemsize")?.extract::<usize>()? == 0
+        || flags.getattr("c_contiguous")?.extract::<bool>()?
+        || flags.getattr("f_contiguous")?.extract::<bool>()?
+    {
+        return Ok(());
+    }
+    for (dimension, &len) in array.shape().iter().enumerate() {
+        if len <= 1 {
+            continue;
+        }
+        let slices = |start, stop| -> PyResult<Bound<'_, PyTuple>> {
+            let mut indices = Vec::with_capacity(array.ndim());
+            for d in 0..array.ndim() {
+                indices.push(if d == dimension {
+                    PySlice::new(a.py(), start, stop, 1)
+                } else {
+                    PySlice::new(a.py(), 0, isize::MAX, 1)
+                });
+            }
+            PyTuple::new(a.py(), indices)
+        };
+        let left = a.get_item(slices(0, (len / 2) as isize)?)?;
+        let right = a.get_item(slices((len / 2) as isize, len as isize)?)?;
+        let overlap = np
+            .getattr("shares_memory")?
+            .call1((left, right))
+            .map_err(|err| {
+                PyValueError::new_err(format!("unsupported layout overlap analysis: {err}"))
+            })?;
+        if overlap.extract::<bool>()? {
+            return Err(PyValueError::new_err("buffer has overlapping elements"));
+        }
+    }
+    Ok(())
 }
 
-/// Allocates and validates NumPy-owned output before any element writeback.
-fn allocate_output<'py>(
+/// Move the selected axis last; basic indexing then exposes one native lane.
+/// Iterating `NumPy`'s ndindex avoids a separate Rust shape/stride interpreter.
+fn lanes<'py>(
     a: &Bound<'py, PyAny>,
     np: &Bound<'py, PyAny>,
-    ndarray: &Bound<'py, PyAny>,
-    source: &Layout,
-    request: Request<'_>,
-    dtype: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let shape = source.out_shape();
-    let dtype = if request.output == Output::Indices {
-        np.getattr("intp")?
-    } else {
-        dtype.clone()
+    axis: Option<usize>,
+) -> PyResult<Box<dyn Iterator<Item = PyResult<Bound<'py, PyAny>>> + 'py>> {
+    let Some(axis) = axis else {
+        return Ok(Box::new(std::iter::once(a.call_method1("ravel", ("C",)))));
     };
-    let output = empty(np, &shape, &dtype)?;
-    if !output.is_instance(ndarray)? {
-        return Err(PyTypeError::new_err("output array does not match request"));
+    let moved = np.getattr("moveaxis")?.call1((a, axis, -1))?;
+    let shape = moved.cast::<PyUntypedArray>()?.shape().to_vec();
+    let indices = np
+        .getattr("ndindex")?
+        .call1((PyTuple::new(a.py(), &shape[..shape.len() - 1])?,))?
+        .try_iter()?;
+    Ok(Box::new(indices.map(move |index| moved.get_item(index?))))
+}
+
+/// Copy POD as opaque records when `NumPy` authorizes that view. Reference-bearing
+/// and custom dtypes retain `NumPy`'s own lifecycle-aware representation.
+fn snapshot<'py>(
+    a: &Bound<'py, PyAny>,
+    np: &Bound<'py, PyAny>,
+) -> PyResult<(Bound<'py, PyAny>, bool)> {
+    let size = a.getattr("dtype")?.getattr("itemsize")?;
+    let void = np.getattr("dtype")?.call1((("V", size),))?;
+    match a.call_method1("view", (void,)) {
+        Ok(bytes) => Ok((bytes.call_method0("copy")?, true)),
+        Err(_) => Ok((a.call_method0("copy")?, false)),
     }
-    let output_base = ndarray.getattr("view")?.call1((&output, ndarray))?;
-    if output_base.getattr("shape")?.extract::<Vec<usize>>()? != shape
-        || !output_base.getattr("dtype")?.eq(&dtype)?
-    {
-        return Err(PyTypeError::new_err("output array does not match request"));
+}
+
+pub(super) fn execute(
+    a: &Bound<'_, PyAny>,
+    np: &Bound<'_, PyAny>,
+    request: Request<'_>,
+    key: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    let py = a.py();
+    let source = base(a, np)?;
+    let array = source.cast::<PyUntypedArray>()?;
+    let shape = array.shape().to_vec();
+    let strides = array.strides().to_vec();
+    let dtype = source.getattr("dtype")?;
+    if key.is_none() {
+        let kind: String = dtype.getattr("kind")?.extract()?;
+        let size = dtype.getattr("itemsize")?.extract::<usize>()?;
+        if !matches!(
+            (kind.as_str(), size),
+            ("i" | "u", 1 | 2 | 4 | 8) | ("f", 4 | 8)
+        ) {
+            return Err(PyTypeError::new_err("unsupported numeric array dtype"));
+        }
     }
-    if output.is(a)
-        || np
+    let axis = axis(&source, request.axis)?;
+    let lane_len = axis.map_or(array.len(), |axis| shape[axis]);
+    let ranks = request
+        .kth
+        .map(|raw| normalize_kth(raw, lane_len))
+        .transpose()?;
+    if request.output == Output::Inplace {
+        writable(&source, np)?;
+    }
+    let out_shape = if axis.is_none() {
+        vec![array.len()]
+    } else {
+        shape.clone()
+    };
+    if array.len() == 0 {
+        return if request.output == Output::Inplace {
+            Ok(py.None())
+        } else {
+            Ok(empty(
+                np,
+                &out_shape,
+                &if request.output == Output::Indices {
+                    np.getattr("intp")?
+                } else {
+                    dtype
+                },
+            )?
+            .unbind())
+        };
+    }
+    if let Some(key) = key {
+        let (saved, raw) = snapshot(&source, np)?;
+        let values = if raw {
+            saved.call_method1("view", (&dtype,))?
+        } else {
+            saved.clone()
+        };
+        let unchanged = || -> PyResult<()> {
+            let live = base(a, np)?;
+            let array = live.cast::<PyUntypedArray>()?;
+            if array.shape() != shape
+                || array.strides() != strides
+                || !live.getattr("dtype")?.eq(&dtype)?
+            {
+                return Err(PyValueError::new_err("array modified during sort"));
+            }
+            let equal = if raw {
+                live.call_method0("tobytes")?
+                    .eq(saved.call_method0("tobytes")?)?
+            } else {
+                same_elements(&live, &saved)?
+            };
+            if !equal {
+                return Err(PyValueError::new_err("array modified during sort"));
+            }
+            Ok(())
+        };
+        let scalars = keys::ScalarTypes::new(py)?;
+        let mut numeric = Vec::new();
+        for lane in lanes(&values, np, axis)? {
+            let lane = lane?;
+            let mut keys = NumericKeys::Empty;
+            for value in lane.try_iter()? {
+                // Check metadata cheaply per callback; contents once before any write.
+                let live = base(a, np)?;
+                let current = live.cast::<PyUntypedArray>()?;
+                if current.shape() != shape
+                    || current.strides() != strides
+                    || !live.getattr("dtype")?.eq(&dtype)?
+                {
+                    return Err(PyValueError::new_err("array modified during sort"));
+                }
+                let result = key.call1((value?,));
+                if result.is_err() {
+                    unchanged()?;
+                }
+                if let Err(err) = scalars.push(&mut keys, &result?) {
+                    unchanged()?;
+                    return Err(err);
+                }
+            }
+            numeric.push(keys);
+        }
+        unchanged()?;
+        let indices = keys::order_lanes(py, &numeric, ranks.as_deref(), request)?;
+        unchanged()?;
+        let output = if request.output == Output::Inplace {
+            let live = base(a, np)?;
+            writable(&live, np)?;
+            live
+        } else {
+            empty(
+                np,
+                &out_shape,
+                &if request.output == Output::Indices {
+                    np.getattr("intp")?
+                } else {
+                    dtype.clone()
+                },
+            )?
+        };
+        if request.output != Output::Inplace
+            && np
+                .getattr("shares_memory")?
+                .call1((&source, &output))?
+                .extract::<bool>()?
+        {
+            return Err(PyValueError::new_err("output buffer aliases the input"));
+        }
+        unchanged()?;
+        let target = if raw && request.output != Output::Indices {
+            output.call_method1("view", (saved.getattr("dtype")?,))?
+        } else {
+            output.clone()
+        };
+        let destination_axis = axis.or(Some(0));
+        let destination = lanes(&target, np, destination_axis)?;
+        if request.output == Output::Indices {
+            for (dst, order) in destination.zip(&indices) {
+                let dst = dst?;
+                np.getattr("copyto")?
+                    .call1((&dst, PyList::new(py, order)?))?;
+            }
+        } else {
+            for ((dst, src), order) in destination.zip(lanes(&saved, np, axis)?).zip(&indices) {
+                let (dst, src) = (dst?, src?);
+                let values = src.call_method1("take", (PyList::new(py, order)?,))?;
+                np.getattr("copyto")?.call1((&dst, values))?;
+            }
+        }
+        return Ok(if request.output == Output::Inplace {
+            py.None()
+        } else {
+            output.unbind()
+        });
+    }
+    let output = if request.output == Output::Inplace {
+        source.clone()
+    } else {
+        empty(
+            np,
+            &out_shape,
+            &if request.output == Output::Indices {
+                np.getattr("intp")?
+            } else {
+                dtype.clone()
+            },
+        )?
+    };
+    if request.output != Output::Inplace
+        && np
             .getattr("shares_memory")?
-            .call1((a, &output))?
+            .call1((&source, &output))?
             .extract::<bool>()?
     {
         return Err(PyValueError::new_err("output buffer aliases the input"));
     }
-    let axis = if request.axis == Axis::None {
-        Axis::Index(0)
-    } else {
-        request.axis
+    let destination = lanes(&output, np, axis.or(Some(0)))?;
+    let native = dtype.call_method1("newbyteorder", ("=",))?;
+    let is_native = dtype.eq(&native)?;
+    let direct = |lane: &Bound<'_, PyAny>| -> PyResult<bool> {
+        let flags = lane.getattr("flags")?;
+        Ok(is_native
+            && flags.getattr("aligned")?.extract::<bool>()?
+            && flags.getattr("c_contiguous")?.extract::<bool>()?)
     };
-    writable(&output_base, &layout(&output_base, axis)?)?;
-    Ok(output)
-}
-
-// The snapshot owns both mutation evidence and the storage used for writeback.
-enum Snapshot<'py> {
-    Raw(RawSnapshot),
-    RawBytes(RawSnapshot, Bound<'py, PyAny>),
-    Owned(Bound<'py, PyAny>),
-}
-
-impl<'py> Snapshot<'py> {
-    fn get(
-        a: &Bound<'py, PyAny>,
-        base: &Bound<'py, PyAny>,
-        ndarray: &Bound<'py, PyAny>,
-        axis: Axis,
-    ) -> PyResult<Self> {
-        Ok(match RawSnapshot::get(a, axis) {
-            Ok(raw) if raw.byte_comparable() => Self::Raw(raw),
-            // NumPy initializes Python bytes from padding; Rust keeps raw storage
-            // as MaybeUninit throughout capture and permutation.
-            Ok(raw) => Self::RawBytes(raw, base.call_method0("tobytes")?),
-            Err(_) => Self::Owned(ndarray.getattr("copy")?.call1((base,))?),
-        })
-    }
-
-    fn matches(&self, a: &Bound<'py, PyAny>, np: &Bound<'py, PyAny>, axis: Axis) -> PyResult<bool> {
-        match self {
-            Self::Raw(raw) => raw.matches(a, axis),
-            Self::RawBytes(_, saved) => {
-                let ndarray = np.getattr("ndarray")?;
-                let live = ndarray.getattr("view")?.call1((a, &ndarray))?;
-                live.call_method0("tobytes")?.eq(saved)
+    for (src, dst) in lanes(&source, np, axis)?.zip(destination) {
+        let (src, dst) = (src?, dst?);
+        let lane = if request.output == Output::Indices && direct(&src)? {
+            src.clone()
+        } else if request.output != Output::Indices && direct(&dst)? {
+            if request.output == Output::Copy {
+                np.getattr("copyto")?.call1((&dst, &src))?;
             }
-            Self::Owned(saved) => {
-                let ndarray = np.getattr("ndarray")?;
-                let live = ndarray.getattr("view")?.call1((a, &ndarray))?;
-                same_elements(np, &live, saved)
-            }
-        }
-    }
-
-    fn write(
-        &self,
-        output: &Bound<'py, PyAny>,
-        ndarray: &Bound<'py, PyAny>,
-        axis: Axis,
-        source: &Layout,
-        target: &Layout,
-        indices: &[Vec<usize>],
-    ) -> PyResult<()> {
-        match self {
-            Self::Raw(raw) | Self::RawBytes(raw, _) => raw.write(output, axis, indices),
-            Self::Owned(copy) => {
-                // Write through a base ndarray view so subclass __setitem__ overrides
-                // cannot silently drop or alter in-place permutations.
-                let dst = ndarray.getattr("view")?.call1((output, ndarray))?;
-                for (lane, order) in indices.iter().enumerate() {
-                    for (i, &index) in order.iter().enumerate() {
-                        let from = PyTuple::new(output.py(), source.coordinates(lane, index))?;
-                        let to = PyTuple::new(output.py(), target.coordinates(lane, i))?;
-                        dst.set_item(to, copy.get_item(from)?)?;
-                    }
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
-fn execute_key(
-    a: &Bound<'_, PyAny>,
-    np: &Bound<'_, PyAny>,
-    request: Request<'_>,
-    key: &Bound<'_, PyAny>,
-) -> PyResult<Py<PyAny>> {
-    let py = a.py();
-    // The base view exposes the real dtype even when a subclass overrides it.
-    let ndarray = np.getattr("ndarray")?;
-    let base = ndarray.getattr("view")?.call1((a, &ndarray))?;
-    let source = layout(&base, request.axis)?;
-    let ranks = request
-        .kth
-        .map(|raw| normalize_kth(raw, source.lane_len))
-        .transpose()?;
-    if request.output == Output::Inplace {
-        writable(&base, &source)?;
-    }
-    let dtype = base.getattr("dtype")?;
-    if source.total_len == 0 || source.lane_len == 0 {
-        return if request.output == Output::Inplace {
-            Ok(py.None())
+            dst.clone()
         } else {
-            Ok(allocate_output(a, np, &ndarray, &source, request, &dtype)?.unbind())
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("dtype", &native)?;
+            np.getattr("array")?.call((&src,), Some(&kwargs))?
         };
-    }
-    let reported_dtype = a.getattr("dtype")?;
-    let strides: Vec<isize> = a.getattr("strides")?.extract()?;
-    let unchanged = || {
-        if a.getattr("shape")?.extract::<Vec<usize>>()? != source.shape
-            || a.getattr("strides")?.extract::<Vec<isize>>()? != strides
-            || !a.getattr("dtype")?.eq(&reported_dtype)?
-        {
-            return Err(PyValueError::new_err("array modified during sort"));
+        let indices = buffer::execute_lane(
+            &lane,
+            Request {
+                axis: Axis::Index(0),
+                ..request
+            },
+        )?;
+        if request.output == Output::Indices {
+            np.getattr("copyto")?
+                .call1((&dst, PyList::new(py, indices)?))?;
+        } else if !lane.is(&dst) {
+            np.getattr("copyto")?.call1((&dst, lane))?;
         }
-        Ok(())
-    };
-    // Only the exported PEP 3118 format authorizes raw copying. NumPy owns
-    // references and custom dtype storage when that format is unavailable.
-    let snapshot = Snapshot::get(a, &base, &ndarray, request.axis)?;
-    let content_unchanged = || {
-        unchanged()?;
-        let matches = snapshot.matches(a, np, request.axis)?;
-        if !matches {
-            return Err(PyValueError::new_err("array modified during sort"));
-        }
-        Ok(())
-    };
-    let scalars = keys::ScalarTypes::new(py)?;
-    let mut lanes = Vec::with_capacity(source.num_lanes);
-    for lane in 0..source.num_lanes {
-        let mut numeric = NumericKeys::Empty;
-        for i in 0..source.lane_len {
-            unchanged()?;
-            let position = PyTuple::new(py, source.coordinates(lane, i))?;
-            let result = key.call1((base.get_item(position)?,));
-            unchanged()?;
-            if result.is_err() {
-                content_unchanged()?;
-            }
-            let value = result?;
-            if let Err(err) = scalars.push(&mut numeric, &value) {
-                content_unchanged()?;
-                return Err(err);
-            }
-        }
-        lanes.push(numeric);
     }
-    content_unchanged()?;
-    let indices = keys::order_lanes(py, &lanes, ranks.as_deref(), request)?;
-    let out_axis = if request.axis == Axis::None {
-        Axis::Index(0)
-    } else {
-        request.axis
-    };
-    let output = if request.output == Output::Inplace {
-        a.clone()
-    } else {
-        allocate_output(a, np, &ndarray, &source, request, &dtype)?
-    };
-    content_unchanged()?;
-    let output_base = ndarray.getattr("view")?.call1((&output, &ndarray))?;
-    let target = layout(&output_base, out_axis)?;
-    writable(&output_base, &target)?;
-    match request.output {
-        Output::Indices => buffer::write_indices(&output, out_axis, &indices)?,
-        _ => snapshot.write(&output, &ndarray, out_axis, &source, &target, &indices)?,
-    }
-
     Ok(if request.output == Output::Inplace {
         py.None()
     } else {
@@ -285,11 +362,7 @@ fn execute_key(
 
 /// Compare fields rather than struct padding, and object identities rather than
 /// Python equality. Owned copies keep object slots alive throughout callbacks.
-fn same_elements(
-    np: &Bound<'_, PyAny>,
-    live: &Bound<'_, PyAny>,
-    saved: &Bound<'_, PyAny>,
-) -> PyResult<bool> {
+fn same_elements(live: &Bound<'_, PyAny>, saved: &Bound<'_, PyAny>) -> PyResult<bool> {
     if !live.getattr("shape")?.eq(saved.getattr("shape")?)?
         || !live.getattr("dtype")?.eq(saved.getattr("dtype")?)?
     {
@@ -300,7 +373,7 @@ fn same_elements(
     if !names.is_none() {
         for name in names.try_iter()? {
             let name = name?;
-            if !same_elements(np, &live.get_item(&name)?, &saved.get_item(&name)?)? {
+            if !same_elements(&live.get_item(&name)?, &saved.get_item(&name)?)? {
                 return Ok(false);
             }
         }
@@ -309,9 +382,9 @@ fn same_elements(
     let kind: String = dtype.getattr("kind")?.extract()?;
     if kind == "O" || kind == "T" {
         for (a, b) in live
-            .getattr("flat")?
+            .call_method1("ravel", ("C",))?
             .try_iter()?
-            .zip(saved.getattr("flat")?.try_iter()?)
+            .zip(saved.call_method1("ravel", ("C",))?.try_iter()?)
         {
             let (a, b) = (a?, b?);
             if !a.is(&b)
@@ -324,41 +397,6 @@ fn same_elements(
             }
         }
         return Ok(true);
-    }
-    let itemsize = dtype.getattr("itemsize")?.extract::<usize>()?;
-    if kind == "c" && itemsize > 16 {
-        return Ok(
-            same_elements(np, &live.getattr("real")?, &saved.getattr("real")?)?
-                && same_elements(np, &live.getattr("imag")?, &saved.getattr("imag")?)?,
-        );
-    }
-    if kind == "f" && itemsize > 8 {
-        // Compare all significant extended-float bytes (including signed zeros and
-        // NaN payloads) while skipping uninitialized x87 80-bit alignment padding.
-        let finfo = np.getattr("finfo")?.call1((&dtype,))?;
-        let nmant: usize = finfo.getattr("nmant")?.extract()?;
-        let nexp: usize = finfo.getattr("nexp")?.extract()?;
-        let used = if nmant == 63 && nexp == 15 && itemsize >= 10 {
-            10
-        } else {
-            itemsize
-        };
-        let byteorder: String = dtype.getattr("byteorder")?.extract()?;
-        let big_endian = byteorder == ">" || (byteorder == "=" && cfg!(target_endian = "big"));
-        let (start, end) = if big_endian {
-            (itemsize - used, itemsize)
-        } else {
-            (0, used)
-        };
-        let live_bytes: Vec<u8> = live.call_method0("tobytes")?.extract()?;
-        let saved_bytes: Vec<u8> = saved.call_method0("tobytes")?.extract()?;
-        if live_bytes.len() != saved_bytes.len() {
-            return Ok(false);
-        }
-        return Ok(live_bytes
-            .chunks_exact(itemsize)
-            .zip(saved_bytes.chunks_exact(itemsize))
-            .all(|(a, b)| a[start..end] == b[start..end]));
     }
     // NumPy performs the byte copy; Rust never interprets dtype padding as u8.
     live.call_method0("tobytes")?

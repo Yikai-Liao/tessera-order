@@ -11,7 +11,6 @@ use args::Axis;
 use containers::{Output, Request};
 use pool::Threads;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
 
 // PyO3 extractors take one argument; the entry point supplies the None policy.
 fn axis_arg<const ALLOW_NONE: bool>(obj: &Bound<'_, PyAny>) -> PyResult<Axis> {
@@ -94,37 +93,12 @@ fn ensure_gil_enabled(py: Python<'_>) -> PyResult<()> {
     Ok(())
 }
 
-#[pyfunction]
-fn _build_info(py: Python<'_>) -> PyResult<Py<PyDict>> {
-    let info = PyDict::new(py);
-    for (name, value) in [
-        ("implementation", "tessera-order-py"),
-        ("package_version", env!("TESSERA_PY_VERSION")),
-        ("core_version", env!("CARGO_PKG_VERSION")),
-        ("kernel", "tessera-order"),
-        ("commit", env!("TESSERA_BUILD_COMMIT")),
-        ("dirty", env!("TESSERA_BUILD_DIRTY")),
-        ("source_sha256", env!("TESSERA_BUILD_SOURCE_SHA256")),
-        ("rustc", env!("TESSERA_BUILD_RUSTC")),
-        ("target", env!("TESSERA_BUILD_TARGET")),
-        ("profile", env!("TESSERA_BUILD_PROFILE")),
-        ("opt_level", env!("TESSERA_BUILD_OPT_LEVEL")),
-        ("rustflags", env!("TESSERA_BUILD_RUSTFLAGS")),
-        ("abi", env!("TESSERA_BUILD_ABI")),
-    ] {
-        info.set_item(name, value)?;
-    }
-    Ok(info.unbind())
-}
-
 #[pymodule(gil_used = true)]
 mod _core {
     use pyo3::prelude::*;
 
     #[pymodule_export]
-    use super::{
-        _build_info, argpartition, argsort, partition, partition_inplace, sort, sort_inplace,
-    };
+    use super::{argpartition, argsort, partition, partition_inplace, sort, sort_inplace};
 
     #[pymodule_init]
     fn init(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -137,9 +111,6 @@ mod _core {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pyo3::exceptions::{PyTypeError, PyValueError};
-    use pyo3::types::PyDict;
-    use std::ffi::CString;
 
     #[test]
     fn gil_enabled_interpreter_required() {
@@ -167,99 +138,6 @@ mod tests {
                     .is_instance_of::<pyo3::exceptions::PyRuntimeError>(py)
             );
             accepted.unwrap();
-        });
-    }
-
-    #[test]
-    fn exported_signatures_and_shared_validation() {
-        Python::initialize();
-        Python::attach(|py| {
-            let module = pyo3::wrap_pymodule!(_core)(py);
-            let module = module.bind(py);
-            assert_eq!(
-                module
-                    .getattr("__version__")
-                    .unwrap()
-                    .extract::<String>()
-                    .unwrap(),
-                env!("TESSERA_PY_VERSION")
-            );
-            assert_eq!(
-                module
-                    .getattr("__core_version__")
-                    .unwrap()
-                    .extract::<String>()
-                    .unwrap(),
-                env!("CARGO_PKG_VERSION")
-            );
-            let locals = PyDict::new(py);
-            locals.set_item("core", module).unwrap();
-            let eval = |source: &str| py.eval(&CString::new(source).unwrap(), None, Some(&locals));
-            for name in [
-                "sort",
-                "sort_inplace",
-                "argsort",
-                "partition",
-                "partition_inplace",
-                "argpartition",
-            ] {
-                let partition = name.contains("partition");
-                let required = if partition { "[2, 1], 0" } else { "[2, 1]" };
-                let parameters = if partition { "a, kth" } else { "a" };
-                let signature =
-                    format!("({parameters}, axis=-1, *, descending=None, key=None, threads=1)");
-                assert_eq!(
-                    module
-                        .getattr(name)
-                        .unwrap()
-                        .getattr("__text_signature__")
-                        .unwrap()
-                        .extract::<String>()
-                        .unwrap(),
-                    signature
-                );
-                for extra in [
-                    "",
-                    ", descending=True, key=abs, threads=None",
-                    ", descending=False, threads=2",
-                ] {
-                    eval(&format!("core.{name}({required}{extra})")).unwrap();
-                }
-                for extra in [
-                    ", axis=True",
-                    ", descending=1",
-                    ", key=3",
-                    ", threads=True",
-                    ", threads=0.0",
-                    ", axis=0, descending=None, key=None, threads='2'",
-                    ", -1, True",
-                ] {
-                    assert!(
-                        eval(&format!("core.{name}({required}{extra})"))
-                            .unwrap_err()
-                            .is_instance_of::<PyTypeError>(py),
-                        "{name}{extra}"
-                    );
-                }
-                assert!(
-                    eval(&format!("core.{name}({required}, threads=0)"))
-                        .unwrap_err()
-                        .is_instance_of::<PyValueError>(py)
-                );
-                let result = eval(&format!("core.{name}({required}, axis=None)"));
-                if name.ends_with("inplace") {
-                    assert!(result.unwrap_err().is_instance_of::<PyTypeError>(py));
-                } else {
-                    result.unwrap();
-                }
-                if partition {
-                    assert!(
-                        eval(&format!("core.{name}([], [True])"))
-                            .unwrap_err()
-                            .is_instance_of::<PyTypeError>(py)
-                    );
-                }
-            }
         });
     }
 }

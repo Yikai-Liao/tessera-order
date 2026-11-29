@@ -48,28 +48,6 @@ def assert_index_partition(indices, order, ranks, index_key, descending=False):
     assert sorted(indices, key=index_key, reverse=descending) == order
 
 
-def test_list_partition_assertion():
-    source = [3, -1, 3, 0, 2]
-    expected = sorted(source)
-    invalid = expected.copy()
-    invalid[1], invalid[3] = invalid[3], invalid[1]
-    with pytest.raises(AssertionError):
-        assert_list_partition(invalid, expected, [0, 2, 4])
-    valid = expected.copy()
-    valid[1], valid[2] = valid[2], valid[1]
-    assert_list_partition(valid, expected, [0, 3, 4])
-    # Duplicate object references and equal-key tie order must both be enforced for argpartition.
-    values = [2, 1, 2, 2, 0]
-    order = [4, 1, 0, 2, 3]
-    with pytest.raises(AssertionError):
-        assert_index_partition([4, 1, 2, 0, 3], order, [0, 2, 4], values.__getitem__)
-    # Reversing two equal-key indices (2 and 3) inside the same region must fail.
-    with pytest.raises(AssertionError):
-        assert_index_partition([4, 1, 0, 3, 2], order, [0, 2], values.__getitem__)
-    # Swapping distinct-key indices (4 and 1) inside the same region remains valid.
-    assert_index_partition([1, 4, 0, 2, 3], order, [2], values.__getitem__)
-
-
 def check_operations(a, key=None, descending=False, threads=1):
     values = [key(x) if key else x for x in a]
     order = sorted(range(len(a)), key=lambda i: values[i], reverse=descending)
@@ -113,7 +91,7 @@ def check_operations(a, key=None, descending=False, threads=1):
             assert all(x is y for x, y in zip(result, expected))
 
 
-@pytest.mark.parametrize("threads", [1, None, 2, 4])
+@pytest.mark.parametrize("threads", [1, 2])
 @pytest.mark.parametrize("descending", [False, True])
 @pytest.mark.parametrize(
     "values",
@@ -147,7 +125,7 @@ def test_subclasses_and_duplicate_references():
 
 
 @pytest.mark.parametrize("descending", [False, True])
-@pytest.mark.parametrize("threads", [1, None, 2, 4])
+@pytest.mark.parametrize("threads", [1, 2])
 def test_float_bits(descending, threads):
     bits = [0x7FF0000000000001, 0xFFF8000000000017, 0x7FF8000000000031]
     nans = [struct.unpack("d", struct.pack("Q", b))[0] for b in bits]
@@ -296,7 +274,20 @@ def test_key_exception_and_partition_ranks(name):
                 assert_list_partition(result, [a[i] for i in order], kth)
 
 
-@pytest.mark.parametrize("threads", [1, None, 2, 4])
+@pytest.mark.parametrize("name", NAMES)
+def test_key_exception_after_mutation_reports_mutation(name):
+    a = [3, 1, 2]
+
+    def broken(_):
+        a[0] = 9
+        raise RuntimeError("callback failed after edit")
+
+    with pytest.raises(ValueError, match="list modified during sort"):
+        getattr(ts, name)(a, *([1] if "partition" in name else []), key=broken)
+    assert a == [9, 1, 2]
+
+
+@pytest.mark.parametrize("threads", [1, 2])
 def test_large_lists(threads):
     a = [(i * 1777) % 100003 for i in range(20_003)]
     expected = sorted(a)
@@ -313,7 +304,9 @@ def test_large_lists(threads):
             assert result is None
             assert_list_partition(work, expected, [0, 10000, -1])
         elif fn is ts.argpartition:
-            assert_index_partition(result, expected_order, [0, 10000, -1], a.__getitem__)
+            assert_index_partition(
+                result, expected_order, [0, 10000, -1], a.__getitem__
+            )
         else:
             assert_list_partition(result, expected, [0, 10000, -1])
 

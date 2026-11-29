@@ -38,7 +38,7 @@ Benchmark manifests record the implementation, package version, full commit, act
 
 ## Workflows
 
-`release.yml` routes each tag to its language's release workflow, which runs that language's CI, checks the tag against the package metadata and reads the notes from the tag message; each tag has its own concurrency group. Rust and C++ publish from their reusable workflows. Python builds and tests its artifacts in `python-release.yml`, then the `python-publish` job in `release.yml` downloads those artifacts and notes, publishes to PyPI and creates the non-latest GitHub release. The PyPI publish job lives directly in `release.yml` so its OIDC `job_workflow_ref` matches the configured trusted publisher. [CI](docs/development/ci.md) owns check routing.
+`release.yml` routes each tag to its language's release workflow, checks release metadata and reads notes from the tag; each tag has its own concurrency group. Run the language CI on the release commit before tagging. Rust and C++ publish from their reusable workflows. Python verifies the tag, builds every wheel and the sdist, and tests each wheel plus an isolated sdist install in `python-release.yml`. The `python-publish` job in `release.yml` downloads those artifacts and notes, publishes to PyPI and creates the non-latest GitHub release. The PyPI publish job lives directly in `release.yml` so its OIDC `job_workflow_ref` matches the configured trusted publisher. [CI](docs/development/ci.md) owns check routing.
 
 | Language | Active when | Release |
 |---|---|---|

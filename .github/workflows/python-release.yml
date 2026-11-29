@@ -112,6 +112,15 @@ jobs:
           cd "$test_dir" || exit 1
           uv venv --python 3.11 .venv
           uv pip install --python .venv pytest ./*.tar.gz
+          release_version="${GITHUB_REF_NAME#python/v}"
+          core_version="${release_version%%.post*}"
+          EXPECTED_PACKAGE_VERSION="$release_version" \
+            EXPECTED_CORE_VERSION="$core_version" \
+            uv run --no-project --python .venv python -c '
+          import os, tessera_order
+          assert tessera_order.__version__ == os.environ["EXPECTED_PACKAGE_VERSION"]
+          assert tessera_order.__core_version__ == os.environ["EXPECTED_CORE_VERSION"]
+          '
           cp -r "$GITHUB_WORKSPACE/python/tests" tests
           uv run --no-project --python .venv python -m pytest tests -q
       - uses: actions/upload-artifact@v7

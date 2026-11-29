@@ -340,22 +340,24 @@ pub(super) fn execute(
     }
     // Eight-byte longdouble uses buffer format `g`, which PyO3 cannot type.
     // A same-width NumPy view keeps its bits and byte order while exposing `d`.
-    let (source, target) = if dtype.getattr("char")?.extract::<String>()? == "g" {
-        let double = np
-            .getattr("dtype")?
-            .call1(("f8",))?
-            .call_method1("newbyteorder", (dtype.getattr("byteorder")?,))?;
-        (
-            source.call_method1("view", (&double,))?,
-            if request.output == Output::Indices {
-                output.clone()
-            } else {
-                output.call_method1("view", (&double,))?
-            },
-        )
-    } else {
-        (source, output.clone())
-    };
+    let longdouble_bytes = dtype.getattr("itemsize")?.extract::<usize>()?;
+    let (source, target) =
+        if dtype.getattr("char")?.extract::<String>()? == "g" && longdouble_bytes == 8 {
+            let double = np
+                .getattr("dtype")?
+                .call1(("f8",))?
+                .call_method1("newbyteorder", (dtype.getattr("byteorder")?,))?;
+            (
+                source.call_method1("view", (&double,))?,
+                if request.output == Output::Indices {
+                    output.clone()
+                } else {
+                    output.call_method1("view", (&double,))?
+                },
+            )
+        } else {
+            (source, output.clone())
+        };
     let destination = lanes(&target, np, axis.or(Some(0)))?;
     let dtype = source.getattr("dtype")?;
     let native = dtype.call_method1("newbyteorder", ("=",))?;

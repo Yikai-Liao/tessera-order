@@ -224,7 +224,7 @@ def test_empty_scalar_and_validation():
         "m8[ns]",
         [("x", "i4")],
     ]
-    if np.dtype(np.longdouble).itemsize != 8:
+    if np.dtype(np.longdouble) != np.dtype("f8"):
         unsupported_dtypes.append(np.longdouble)
     else:
         values = np.array([3.0, -0.0, 0.0, np.nan, 1.0], dtype=np.longdouble)

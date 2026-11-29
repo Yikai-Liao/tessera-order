@@ -37,6 +37,28 @@ func TestParallelShardTail(t *testing.T) {
 	}
 }
 
+// Invoke a parallel entry from an actual pool worker, independently of where
+// the ordering engine places its key probes or how it divides its records.
+func TestParallelWorkerReentry(t *testing.T) {
+	previous := runtime.GOMAXPROCS(2)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+	var completed atomic.Int32
+	runTasks(2, 2, func(_, _ int) {
+		values := make([]uint64, minParallelBytes/8+1)
+		for i := range values {
+			values[i] = uint64(i) * 0x9e3779b97f4a7c15
+		}
+		DirectParallel(values, Refine)
+		if !slices.IsSorted(values) {
+			t.Error("worker reentry did not finish its nested sort")
+		}
+		completed.Add(1)
+	})
+	if completed.Load() != 2 {
+		t.Fatal("worker reentry returned before joining every nested operation")
+	}
+}
+
 func TestParallelWorkerPanicStopsClaimingAndJoins(t *testing.T) {
 	before := runtime.NumGoroutine()
 	started := make(chan struct{})

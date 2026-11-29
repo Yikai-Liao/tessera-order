@@ -106,7 +106,7 @@ fn writable(a: &Bound<'_, PyAny>, np: &Bound<'_, PyAny>) -> PyResult<()> {
 
 /// Move the selected axis last; basic indexing then exposes one native lane.
 /// `ndindex` avoids a separate Rust shape/stride interpreter. Flattened key
-/// callbacks use NumPy's C-order ravel so negative-stride records stay live.
+/// callbacks use `NumPy`'s C-order ravel so negative-stride records stay live.
 fn lanes<'py>(
     a: &Bound<'py, PyAny>,
     np: &Bound<'py, PyAny>,

@@ -236,6 +236,9 @@ func sortNode[T any](records []T, varying Uint128, rank, tileLen int, scratch *w
 		return
 	}
 	plan := planNode(records, varying, tileLen, e)
+	if finishSparseOrder(records, varying, rank, plan, e) {
+		return
+	}
 	executeNode(records, varying, rank, tileLen, scratch, e, plan)
 }
 

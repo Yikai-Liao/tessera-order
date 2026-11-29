@@ -3,10 +3,8 @@
 package engine
 
 import (
-	"cmp"
 	"math"
 	"slices"
-	"sort"
 )
 
 // A valid cut needs no movement, even when the outer regions are unordered.
@@ -74,28 +72,16 @@ func finishEndpoint[T any](records []T, rank int, e *extractor[T]) bool {
 	return true
 }
 
-type selectionEntry struct {
-	key    Uint128
-	source int
-}
-
-func compareSelection(a, b selectionEntry) int {
-	if order := compareKey(a.key, b.key); order != 0 {
-		return order
-	}
-	return cmp.Compare(a.source, b.source)
-}
-
 // A short end can choose records by metadata before moving wide payloads.
 // Bound candidates by a tile and sqrt(n). If displaced end records cross no
 // outside peers, only end and selected source slots need movement; otherwise
 // ordinary stable refinement owns the operation.
 func finishShortEnd[T any](records []T, rank int, e *extractor[T]) bool {
-	if rank == allRanks || recordBytes[T]() <= recordBytes[selectionEntry]() {
+	if rank == allRanks || recordBytes[T]() <= recordBytes[sourceEntry]() {
 		return false
 	}
 	count := min(rank+1, len(records)-rank)
-	limit := min(tileCapacity[selectionEntry](tileBytes)/2, int(math.Sqrt(float64(len(records)))))
+	limit := min(tileCapacity[sourceEntry](tileBytes)/2, int(math.Sqrt(float64(len(records)))))
 	if count > limit {
 		return false
 	}
@@ -105,14 +91,14 @@ func finishShortEnd[T any](records []T, rank int, e *extractor[T]) bool {
 		start = len(records) - count
 	}
 	original := make(map[Uint128]int, count)
-	entries := make([]selectionEntry, 0, 2*count)
+	entries := make([]sourceEntry, 0, 2*count)
 	for i := start; i < start+count; i++ {
 		key := e.get(&records[i])
 		original[key] = -1
-		entries = append(entries, selectionEntry{key, i})
+		entries = append(entries, sourceEntry{key, i})
 	}
 	keep := func() {
-		slices.SortFunc(entries, compareSelection)
+		slices.SortFunc(entries, compareSource)
 		if len(entries) > count {
 			if upper {
 				copy(entries, entries[len(entries)-count:])
@@ -129,12 +115,12 @@ func finishShortEnd[T any](records []T, rank int, e *extractor[T]) bool {
 		if peer, tracked := original[key]; tracked && (peer < 0 || upper) {
 			original[key] = i
 		}
-		entry := selectionEntry{key, i}
+		entry := sourceEntry{key, i}
 		boundary := entries[count-1]
 		if upper {
 			boundary = entries[0]
 		}
-		order := compareSelection(entry, boundary)
+		order := compareSource(entry, boundary)
 		if !upper && order < 0 || upper && order > 0 {
 			entries = append(entries, entry)
 			if len(entries) == 2*count {
@@ -187,13 +173,6 @@ func finishShortEnd[T any](records []T, rank int, e *extractor[T]) bool {
 	if !upper {
 		sources = append(sources, displaced...)
 	}
-	for i, source := range sources {
-		sources[i] = sort.SearchInts(positions, source)
-	}
-	applyPermutation(sources, func(left, right int) {
-		leftSource := positions[left]
-		rightSource := positions[right]
-		records[leftSource], records[rightSource] = records[rightSource], records[leftSource]
-	})
+	applySparsePermutation(records, positions, sources)
 	return true
 }

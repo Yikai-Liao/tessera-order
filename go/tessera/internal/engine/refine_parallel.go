@@ -24,6 +24,9 @@ func sortParallelRoot[T any](records []T, varying Uint128, tileLen int, scratch 
 		return
 	}
 	plan := planNode(records, varying, tileLen, e)
+	if finishSparseOrder(records, varying, allRanks, plan, e) {
+		return
+	}
 	if plan.boundary != 0 {
 		executeNode(records, varying, allRanks, tileLen, scratch, e, plan)
 		return

@@ -2,7 +2,10 @@
 
 package engine
 
-import "math/bits"
+import (
+	"math/bits"
+	"sort"
+)
 
 // Spare output bits cache the high varying key prefix. Both schedulers use
 // this representation; only unresolved ties read source keys again.
@@ -148,6 +151,19 @@ func identityIndices(length int) []int {
 		indices[i] = i
 	}
 	return indices
+}
+
+// Positions are sorted distinct physical slots; sources is a permutation of
+// those slots in destination order. Translate it once and reuse the cycle rule.
+func applySparsePermutation[T any](records []T, positions, sources []int) {
+	for i, source := range sources {
+		sources[i] = sort.SearchInts(positions, source)
+	}
+	applyPermutation(sources, func(left, right int) {
+		leftSource := positions[left]
+		rightSource := positions[right]
+		records[leftSource], records[rightSource] = records[rightSource], records[leftSource]
+	})
 }
 
 // Apply a destination-to-source permutation and mark finished positions in

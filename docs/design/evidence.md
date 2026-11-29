@@ -19,6 +19,13 @@ PR builds combine 64-byte function entries with LLVM's 32-byte x86 branch-bounda
 
 Do not repeat these directions without a construction that addresses the recorded blocker.
 
+### Go representation and call boundaries
+
+- **Restoring encoded-width engine copies, unproven.** The PR #319 simplification uses one encoded-key representation. Whole-operation comparisons with the original port changed other engine decisions too, so they do not isolate a width-dispatch cost. Profiles instead exposed indirect key access inside scans, classification and counting. Address those complete operations before multiplying the engine by encoded width.
+- **Fused native histogram callback, rejected.** Passing tile cursor tables through an unknown Go function value made them escape to the heap. Native classification therefore fills the existing compact ID buffer; its caller owns the histogram. Generic extraction retains its fused extraction-and-count loop, avoiding an extra pass where native classification is unavailable.
+- **Backward expansion of a sparse source directory, rejected.** Reusing one directory for entries and ranges required a hidden singleton state and several reverse cursors, while worst-case reservation could grow. The representation did not reduce the maintenance burden or establish a memory advantage. Bounded endpoint selection instead uses the standard library and the existing permutation operation; broader span optimization needs a simpler invariant and complete-operation evidence.
+- **Shared serial/parallel keyed dispatch, rejected.** A possible goroutine path made capturing user callbacks escape even on an already ordered serial call. Keep scheduling entry points isolated; sharing the scan algorithm does not require sharing an escaping call context.
+
 ### Root preparation, order probes and insertion
 
 - **Moving insertion-key cache, on hold.** Caching the moving record's encoded key across shifts helped local keyed-row screens, but hosted [PR #210](https://github.com/Yikai-Liao/tessera-order/pull/210) measured `row_u32/random/49` +79.1% without improvement alerts elsewhere; linked local runs did not reproduce the loss. The same case is a hosted outlier without the cache ([PR #224](https://github.com/Yikai-Liao/tessera-order/pull/224): +63.9% hosted, −15.1% on rerun, 0.879 [0.838–0.922] locally). Treat a solo alert on `row_u32/random/49` as hosted variance unless reproduced, and reopen the cache only with cross-placement and hosted evidence.

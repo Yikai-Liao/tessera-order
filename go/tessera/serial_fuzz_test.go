@@ -113,10 +113,7 @@ func checkChangingKeys(t *testing.T, source []testRow, operation, rank int) {
 		}
 	})
 	if p != nil {
-		if operation != 2 || p != "tessera: inconsistent radix partition" {
-			t.Fatalf("unexpected panic: %v", p)
-		}
-		return
+		t.Fatalf("unexpected panic: %v", p)
 	}
 	checkRecordOwners(t, rows, source)
 	if operation == 2 {

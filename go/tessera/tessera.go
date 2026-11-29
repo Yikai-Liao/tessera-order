@@ -19,8 +19,9 @@ func SortByKey[T, K any](records []T, key func(*T) K) {
 
 // SortByCachedKey stably sorts records after extracting each key once in
 // input order. Slices with fewer than two records or zero-sized records
-// need no extraction. It allocates one encoded key and source index per
-// record, also for ordered inputs. A key panic propagates before any record moves.
+// need no extraction. Each cached observation occupies at most a Uint128;
+// compact native keys retain their width. Unordered inputs may also need one
+// source index per record. A key panic propagates before any record moves.
 func SortByCachedKey[T, K any](records []T, key func(*T) K) {
 	engine.SortCached(records, key)
 }

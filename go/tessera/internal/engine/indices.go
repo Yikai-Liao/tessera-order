@@ -2,23 +2,97 @@
 
 package engine
 
-// Argsort changes the records to source positions and reuses the same engine.
-// Source records are only observed by the extractor, never moved.
-func argsort[T any](records []T, source extractor[T]) []int {
-	indices := identityIndices(len(records))
-	indexed := extractor[int]{get: func(index *int) Uint128 { return source.get(&records[*index]) }, mask: source.mask}
-	refine(indices, &indexed, allRanks, tileBytes)
-	return indices
+import "math/bits"
+
+// Spare output bits cache the high varying key prefix. Both schedulers use
+// this representation; only unresolved ties read source keys again.
+type indexPrefix struct {
+	indexBits, shift   uint
+	indexMask          int
+	varying, remaining Uint128
+	order              order
 }
 
-// Keep goroutine escapes out of the serial entry: sharing a worker-count
-// branch here makes even ordered full sorts allocate their extractor closure.
-// The representation and refinement rules remain the same.
+func packIndices[T any](records []T, e *extractor[T]) ([]int, indexPrefix) {
+	if len(records) < 2 {
+		return identityIndices(len(records)), indexPrefix{}
+	}
+	varying, resolved := resolveVarying(records, e.mask, e, probeOrder(records, e))
+	p := indexPrefix{order: resolved}
+	if varying == (Uint128{}) {
+		return identityIndices(len(records)), p
+	}
+	p.indexBits = uint(bits.Len(uint(len(records) - 1)))
+	spare := wordBits - p.indexBits
+	p.indexMask = int(^uint(0) >> spare)
+	prefixBits := min(uint(varying.bitLen())-trailingBits(varying), spare)
+	p.shift = uint(varying.bitLen()) - prefixBits
+	p.varying = varying.rsh(p.shift)
+	p.remaining = varying.and(lowMask(p.shift))
+	mask := uint(1)<<prefixBits - 1
+	words := make([]int, len(records))
+	for i := range records {
+		prefix := uint(e.get(&records[i]).rsh(p.shift).Lo) & mask
+		words[i] = int(prefix<<p.indexBits) | i
+	}
+	return words, p
+}
+
+func (p indexPrefix) prefix(word int) uint { return uint(word) >> p.indexBits }
+
+// Discover a complete prefix tie before erasing any prefix. Unsigned reads
+// preserve int's high bit; source positions stay within the low index mask.
+func (p indexPrefix) takeTies(words []int) ([]int, []int) {
+	prefix := p.prefix(words[0])
+	end := 1
+	for end < len(words) && p.prefix(words[end]) == prefix {
+		end++
+	}
+	ties := words[:end:end]
+	for i := range ties {
+		ties[i] &= p.indexMask
+	}
+	return ties, words[end:]
+}
+
+func argsort[T any](records []T, source extractor[T]) []int {
+	words, p := packIndices(records, &source)
+	indexed := extractor[int]{get: func(index *int) Uint128 { return source.get(&records[*index]) }, mask: p.remaining}
+	if p.varying == (Uint128{}) {
+		finishOrdered(words, p.order, &indexed)
+		return words
+	}
+	prefix := extractor[int]{get: func(word *int) Uint128 { return Uint128{Lo: uint64(p.prefix(*word))} }, mask: p.varying}
+	refine(words, &prefix, allRanks, tileBytes)
+	for rest := words; len(rest) > 0; {
+		ties, tail := p.takeTies(rest)
+		if p.remaining != (Uint128{}) {
+			refine(ties, &indexed, allRanks, tileBytes)
+		}
+		rest = tail
+	}
+	return words
+}
+
+// Separate scheduling entries keep goroutine escapes out of ordered serial
+// sorts. Packing, tie restoration and all refinement rules have one owner.
 func argsortParallel[T any](records []T, source extractor[T], workers int) []int {
-	indices := identityIndices(len(records))
-	indexed := extractor[int]{get: func(index *int) Uint128 { return source.get(&records[*index]) }, mask: source.mask}
-	refineParallel(indices, indexed, workers)
-	return indices
+	words, p := packIndices(records, &source)
+	indexed := extractor[int]{get: func(index *int) Uint128 { return source.get(&records[*index]) }, mask: p.remaining}
+	if p.varying == (Uint128{}) {
+		finishOrdered(words, p.order, &indexed)
+		return words
+	}
+	prefix := extractor[int]{get: func(word *int) Uint128 { return Uint128{Lo: uint64(p.prefix(*word))} }, mask: p.varying}
+	refineParallel(words, prefix, workers)
+	for rest := words; len(rest) > 0; {
+		ties, tail := p.takeTies(rest)
+		if p.remaining != (Uint128{}) {
+			refineParallel(ties, indexed, workers)
+		}
+		rest = tail
+	}
+	return words
 }
 
 func identityIndices(length int) []int {
@@ -27,4 +101,22 @@ func identityIndices(length int) []int {
 		indices[i] = i
 	}
 	return indices
+}
+
+// Apply a destination-to-source permutation and mark finished positions in
+// its own buffer. The caller supplies the physical swap, so dense records and
+// a bounded directory of sparse record positions use the same cycle rule.
+func applyPermutation(order []int, swap func(int, int)) {
+	for start := range order {
+		position := start
+		for {
+			source := order[position]
+			order[position] = position
+			if source == start {
+				break
+			}
+			swap(position, source)
+			position = source
+		}
+	}
 }

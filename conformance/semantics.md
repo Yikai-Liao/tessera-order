@@ -80,7 +80,7 @@ With pool width `P`, parallel calls use O(P√n) auxiliary space for fixed recor
 
 The Go module in `go/tessera/` follows the ordering, stability, key-encoding and cached-key rules above, with one difference for panics. If a key function panics, the panic propagates and the contents of the slice are unspecified: records may be duplicated or missing, as with the Go standard library's sorting functions. Go's garbage collector makes this memory-safe, so the implementation does not restore records. A normal return, including one under inconsistent keys, leaves every record in the slice exactly once, and a returned argsort is a permutation.
 
-Cached Go sorting stores one encoded-key/source-index entry per record, including for already ordered input. The callback still runs exactly once per record in input order, except for the documented empty, singleton and zero-sized-record cases. This cache representation is O(n), in addition to the shared engine's workspace bound.
+Cached Go sorting retains native compact keys, encoding larger padded key layouts so each observation occupies at most a `Uint128`. Ascending inputs need no index output; otherwise a call may also allocate one source index per record. The callback still runs exactly once per record in input order, except for the documented empty, singleton and zero-sized-record cases. The cache and optional permutation are O(n), in addition to the shared engine's workspace bound.
 
 ### Other languages
 

@@ -55,7 +55,7 @@ A pure Go port in [`go/tessera/`](go/tessera/), following the [Go rules](go/AGEN
 
 1. **Hosted validation.** Confirm the simplified implementation and shared benchmark pipeline on the exact PR head. Earlier Go CI runs passed, but the first Go PR has no comparable main baseline. Main tracking and tag publication still need hosted validation before the first `go/tessera/v0.1.0` release; no release tag is part of this PR.
 
-Go keeps one shared engine as its maintainable baseline. Additional specializations belong in separate PRs with complete-operation Go evidence, rather than copying Rust mechanisms in advance.
+Go preserves clear work and storage savings through one shared engine and bounded representations. Additional specializations need complete-operation Go evidence and their maintenance cost explained.
 
 Current language differences:
 

@@ -27,6 +27,9 @@ func refine[T any](records []T, e *extractor[T], rank, budgetBytes int) {
 		return
 	}
 	tileLen := tileCapacity[T](budgetBytes)
+	if finishCut(records, rank, e) || len(records) > tileLen && finishShortEnd(records, rank, e) {
+		return
+	}
 	varying := prepare(records, e.mask, e, tileLen, true)
 	if varying == (Uint128{}) {
 		return
@@ -254,6 +257,9 @@ func executeNode[T any](records []T, varying Uint128, rank, tileLen int, scratch
 	}
 
 	radix, cl, candidate, finished := splitNode(plan, varying)
+	if !plan.mode && candidate == (Uint128{}) && tryCountWindow(records, plan.digit, e) {
+		return
+	}
 	// Finish requested tile-size bands while their final ranges are cache hot.
 	visit := func(bucket, start, end int, band []T) {
 		if len(band) <= tileLen && bucket != finished {

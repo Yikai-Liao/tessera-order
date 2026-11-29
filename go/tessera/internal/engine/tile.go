@@ -70,6 +70,9 @@ func sortTile[T any](scratch *tileScratch[T], records []T, varying Uint128, e *e
 	}
 	plan := planDigits(varying, tileDigitBits(len(records), recordBytes[T]()))
 	digit := plan.digits[0]
+	if !plan.msd && plan.passes == 1 && tryCountWindow(records, digit, e) {
+		return
+	}
 	var counts [maxDigitBuckets]uint16
 	largest := int(countingPasses(scratch, records, plan.digits[:plan.passes], &counts, e))
 	if !plan.msd || largest <= 1 {
@@ -98,6 +101,33 @@ func finishTileChild[T any](scratch *tileScratch[T], records []T, candidate Uint
 		return
 	}
 	sortTile(scratch, records, scanVarying(records, candidate, e), e)
+}
+
+// When a complete digit covers every varying bit of deterministic self-keys,
+// each bucket contains identical record values. Keep one representative and
+// count the rest, avoiding record scratch, block movement and inverse codecs.
+// Only complete-window callers may use this operation.
+func tryCountWindow[T any](records []T, digit Digit, e *extractor[T]) bool {
+	if !e.direct || digit.Width < 1 || digit.Width > 8 {
+		return false
+	}
+	var counts [256]int
+	representatives := make([]T, 1<<digit.Width)
+	for i := range records {
+		bucket := keyDigit(e.get(&records[i]), digit)
+		if counts[bucket] == 0 {
+			representatives[bucket] = records[i]
+		}
+		counts[bucket]++
+	}
+	start := 0
+	for bucket, count := range counts[:1<<digit.Width] {
+		for i := range records[start : start+count] {
+			records[start+i] = representatives[bucket]
+		}
+		start += count
+	}
+	return true
 }
 
 // A counting pass bounds the total by the cursor limit.

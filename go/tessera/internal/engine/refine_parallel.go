@@ -29,6 +29,9 @@ func sortParallelRoot[T any](records []T, varying Uint128, tileLen int, scratch 
 		return
 	}
 	radix, classifier, candidate, finished := splitNode(plan, varying)
+	if !plan.mode && candidate == (Uint128{}) && tryCountWindow(records, plan.digit, e) {
+		return
+	}
 	recordLen := recordBytes[T]()
 	shards := min(workers, max(1, min(len(records), maxInt/recordLen)*recordLen/minTaskBytes))
 	finishers := make([]workspace[T], min(workers, 1<<radix))

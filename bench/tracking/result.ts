@@ -19,7 +19,7 @@ const metric = z
 const reportSchema = z.object({
   uuid: z.uuid(),
   start_time: z.iso.datetime(),
-  adapter: z.enum(["rust_criterion", "json"]),
+  adapter: z.literal("rust_criterion"),
   project: z.object({ slug: z.string() }),
   branch: z.object({
     name: z.string(),
@@ -164,11 +164,9 @@ export function summarizeReport(
   project: string,
   ids: string[],
   branch: string,
-  adapter: "json" | "rust_criterion" = "rust_criterion",
 ) {
   const report = reportSchema.parse(input);
   if (
-    report.adapter !== adapter ||
     report.branch.name !== branch ||
     report.branch.head.version.hash !== hash ||
     report.project.slug !== project

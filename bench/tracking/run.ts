@@ -49,7 +49,6 @@ await reportFailure(`Track (${columnId(column)})`, `${out}.log`, () =>
       { capture: true },
     );
     const branch = trackingBranch(column.implementation);
-    const adapter = "rust_criterion";
     // Submit every job first so that they queue together, then wait for each in order.
     // The CLI's own wait is twice the job timeout and counts queueing, so attach instead.
     const submitted = [];
@@ -65,7 +64,7 @@ await reportFailure(`Track (${columnId(column)})`, `${out}.log`, () =>
           `--spec=${TRACKING_SPEC.slug}`,
           `--image=${image}`,
           `--job-timeout=${JOB_TIMEOUT_S}`,
-          `--adapter=${adapter}`,
+          "--adapter=rust_criterion",
           "--detach",
           "--format=json",
           "--quiet",
@@ -98,7 +97,7 @@ await reportFailure(`Track (${columnId(column)})`, `${out}.log`, () =>
         { capture: true },
       );
       await writeFile(join(out, `bencher-${index + 1}.json`), response);
-      jobs.push(summarizeReport(JSON.parse(response), build.hash, project, ids, branch, adapter));
+      jobs.push(summarizeReport(JSON.parse(response), build.hash, project, ids, branch));
     }
     const run = runSchema.parse({
       ...combineReports(jobs),

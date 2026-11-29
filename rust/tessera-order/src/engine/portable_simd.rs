@@ -97,6 +97,135 @@ pub(crate) fn can_finish_msd<K: RadixKey>() -> bool {
     dispatch!(Level::new(), simd => msd_supported::<_, K>(simd))
 }
 
+/// Whether `K` is eligible for in-place SIMD 3-way equality partitioning.
+/// Covers 4- and 8-byte keys with 4..=16 lanes (AVX-512, AVX2, and 128-bit
+/// 32-bit backends such as SSE4.2, NEON, and `WasmSimd128`).
+#[inline(always)]
+fn partition_equal_supported<S: Simd, K: SimdKey>(simd: S) -> bool {
+    !simd.level().is_fallback() && size_of::<K>() >= 4 && (4..=16).contains(&K::lanes::<S>())
+}
+
+/// Partitions direct keys in place into `[..lt] < pivot`, `[lt..gt] == pivot`,
+/// and `[gt..] > pivot` in one streaming SIMD pass using zero heap memory.
+///
+/// Equal keys are identical bit-for-bit to `K::decode(encoded_pivot)` and are
+/// skipped during the scan, then filled into `[lt..gt]` at the end. Returns
+/// `None` without modifying `keys` when the active backend or slice length is
+/// ineligible.
+#[inline]
+pub(crate) fn partition_equal<K: RadixKey>(
+    keys: &mut [K],
+    encoded_pivot: u128,
+) -> Option<(usize, usize)> {
+    (keys.len() >= SIMD_MIN)
+        .then(|| partition_equal_simd(keys, encoded_pivot))
+        .flatten()
+}
+
+#[inline(never)]
+fn partition_equal_simd<K: RadixKey>(
+    keys: &mut [K],
+    encoded_pivot: u128,
+) -> Option<(usize, usize)> {
+    dispatch!(Level::new(), simd => partition_equal_with(simd, keys, encoded_pivot))
+}
+
+#[inline(always)]
+fn partition_equal_with<S: Simd, K: RadixKey>(
+    simd: S,
+    keys: &mut [K],
+    encoded_pivot: u128,
+) -> Option<(usize, usize)> {
+    use super::key::Unsigned;
+    let (w, len) = (K::lanes::<S>(), keys.len());
+    if !partition_equal_supported::<S, K>(simd) || len < 4 * w {
+        return None;
+    }
+    let pivot_enc = K::Encoded::from_u128(encoded_pivot);
+    let pivot_key = K::decode(pivot_enc);
+    let mut tmp = [pivot_key; 16];
+    let pv = K::load_encoded(simd, &tmp[..w]);
+
+    // Copy both endpoint vectors so left and right write cursors start with `w`
+    // slots of slack (`read_l - write_lt + write_gt - read_r >= 2 * w`).
+    let mut lbuf = [pivot_key; 16];
+    let mut rbuf = [pivot_key; 16];
+    lbuf[..w].copy_from_slice(&keys[..w]);
+    rbuf[..w].copy_from_slice(&keys[len - w..]);
+    let mut write_lt = 0usize;
+    let mut write_gt = len;
+    let mut read_l = w;
+    let mut read_r = len - w;
+
+    macro_rules! process_vec {
+        ($vec:expr, $direct_lt:expr) => {{
+            let v = $vec;
+            let m_lt = v.simd_lt(pv);
+            let m_gt = v.simd_gt(pv);
+            let b_lt = m_lt.to_bitmask();
+            let b_gt = m_gt.to_bitmask();
+            if b_lt != 0 {
+                let c = b_lt.count_ones() as usize;
+                let comp = v.compress(m_lt);
+                if $direct_lt {
+                    K::store_decoded::<S>(comp, &mut keys[write_lt..write_lt + w]);
+                } else {
+                    K::store_decoded::<S>(comp, &mut tmp[..w]);
+                    keys[write_lt..write_lt + c].copy_from_slice(&tmp[..c]);
+                }
+                write_lt += c;
+            }
+            if b_gt != 0 {
+                let c = b_gt.count_ones() as usize;
+                write_gt -= c;
+                if c == w {
+                    K::store_decoded::<S>(v, &mut keys[write_gt..write_gt + w]);
+                } else {
+                    let comp = v.compress(m_gt);
+                    K::store_decoded::<S>(comp, &mut tmp[..w]);
+                    keys[write_gt..write_gt + c].copy_from_slice(&tmp[..c]);
+                }
+            }
+        }};
+    }
+
+    // Always load from the side with less slack; since total slack is >= 2 * w,
+    // loading `w` elements guarantees both `write_lt + w <= read_l` and
+    // `write_gt - w >= read_r` before writing.
+    while read_r - read_l >= w {
+        let v = if read_l - write_lt <= write_gt - read_r {
+            let v = K::load_encoded(simd, &keys[read_l..read_l + w]);
+            read_l += w;
+            v
+        } else {
+            read_r -= w;
+            K::load_encoded(simd, &keys[read_r..read_r + w])
+        };
+        process_vec!(v, true);
+    }
+
+    let rem_len = read_r - read_l;
+    let mut rem_buf = [pivot_key; 16];
+    rem_buf[..rem_len].copy_from_slice(&keys[read_l..read_r]);
+    for &key in &rem_buf[..rem_len] {
+        let enc = key.encode();
+        if enc < pivot_enc {
+            keys[write_lt] = key;
+            write_lt += 1;
+        } else if enc > pivot_enc {
+            write_gt -= 1;
+            keys[write_gt] = key;
+        }
+    }
+    process_vec!(K::load_encoded(simd, &lbuf[..w]), false);
+    process_vec!(K::load_encoded(simd, &rbuf[..w]), false);
+
+    // Every sealed direct key matching `encoded_pivot` is bitwise identical to
+    // `pivot_key`, including signed zeros and NaN payloads.
+    keys[write_lt..write_gt].fill(pivot_key);
+    Some((write_lt, write_gt))
+}
+
 /// Finishes MSD-partitioned keys in place via a branchless odd-even vector
 /// network when every bucket has at most `largest` records and fits within one
 /// vector of overlap. Returns false without changing keys when ineligible.
@@ -973,5 +1102,72 @@ mod tests {
         let mut wide = [3u128; SIMD_MIN];
         assert!(!finish_msd(&mut wide, 2));
         assert_eq!(wide, [3u128; SIMD_MIN]);
+    }
+
+    #[test]
+    fn partition_equal_boundaries_and_encodings() {
+        use crate::engine::key::Unsigned;
+        fn check_slice<K: RadixKey>(level: Level, input: &[K], pivot: K) {
+            let encoded = |keys: &[K]| {
+                keys.iter()
+                    .map(|k| k.encode().to_u128())
+                    .collect::<Vec<_>>()
+            };
+            let p_enc = pivot.encode().to_u128();
+            let mut keys = input.to_vec();
+            let result = dispatch!(level, simd => partition_equal_with(simd, &mut keys, p_enc));
+            fn eq_ok<S: Simd, K: SimdKey>(simd: S, len: usize) -> bool {
+                partition_equal_supported::<S, K>(simd) && len >= 4 * K::lanes::<S>()
+            }
+            let expected_ok = dispatch!(level, simd => eq_ok::<_, K>(simd, input.len()));
+            assert_eq!(result.is_some(), expected_ok);
+            if let Some((lt, gt)) = result {
+                assert!(lt <= gt && gt <= keys.len());
+                assert!(keys[..lt].iter().all(|k| k.encode().to_u128() < p_enc));
+                assert!(keys[lt..gt].iter().all(|k| k.encode().to_u128() == p_enc));
+                assert!(keys[gt..].iter().all(|k| k.encode().to_u128() > p_enc));
+                let mut got = encoded(&keys);
+                let mut want = encoded(input);
+                got.sort_unstable();
+                want.sort_unstable();
+                assert_eq!(got, want);
+            } else {
+                assert_eq!(encoded(&keys), encoded(input));
+            }
+        }
+        for level in msd_levels() {
+            for len in [0usize, 15, 16, 31, 32, 63, 64, 65, 97, 131] {
+                let u32s: Vec<u32> = (0..len).map(|i| ((i * 37) % 7) as u32).collect();
+                for pivot in [0u32, 3, 6, 99] {
+                    check_slice(level, &u32s, pivot);
+                }
+                let all_eq = vec![42u64; len];
+                check_slice(level, &all_eq, 42);
+                check_slice(level, &all_eq, 0);
+                check_slice(level, &all_eq, 99);
+
+                let fbits = [
+                    0u64,
+                    1 << 63, // -0.0
+                    0x7ff8_0000_0000_0001,
+                    0xfff8_0000_0000_0002,
+                    1.0f64.to_bits(),
+                    (-1.0f64).to_bits(),
+                ];
+                let floats: Vec<f64> = (0..len)
+                    .map(|i| f64::from_bits(fbits[(i * 5) % fbits.len()]))
+                    .collect();
+                for &b in &fbits {
+                    let p = f64::from_bits(b);
+                    check_slice(level, &floats, p);
+                    let rev: Vec<_> = floats.iter().copied().map(core::cmp::Reverse).collect();
+                    check_slice(level, &rev, core::cmp::Reverse(p));
+                }
+            }
+        }
+        let mut short = [1u32; SIMD_MIN - 1];
+        assert!(partition_equal(&mut short, 1).is_none());
+        let mut wide = [1u128; SIMD_MIN];
+        assert!(partition_equal(&mut wide, 1).is_none());
     }
 }

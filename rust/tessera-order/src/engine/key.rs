@@ -591,6 +591,7 @@ unsafe impl<K: RadixKey> Extract<K> for Direct {
         count: count_keys::<K>,
         can_finish_msd: crate::engine::portable_simd::can_finish_msd::<K>,
         finish_msd: crate::engine::portable_simd::finish_msd::<K>,
+        partition_equal: crate::engine::portable_simd::partition_equal::<K>,
     });
     type Value = K::Encoded;
     const KEY_MASK: u128 = K::VARYING_MASK;
@@ -616,6 +617,9 @@ unsafe impl<K: RadixKey> Extract<K> for Direct {
     }
 }
 
+/// In-place SIMD 3-way equality partitioner for direct keys.
+pub(crate) type PartitionEqual<T> = fn(&mut [T], u128) -> Option<(usize, usize)>;
+
 /// Counting and SIMD finishing access to the complete encoding of sealed native-key records.
 ///
 /// Only [`Extract::DIRECT`] supplies it, so classification caching and
@@ -632,6 +636,9 @@ pub(crate) struct DirectKeys<T> {
     pub(crate) can_finish_msd: fn() -> bool,
     /// Finishes MSD-partitioned records in place when bounded by `largest`.
     pub(crate) finish_msd: fn(&mut [T], usize) -> bool,
+    /// Partitions direct keys in place into `< pivot`, `== pivot`, `> pivot`,
+    /// returning `(equal_start, equal_end)` or `None` when ineligible.
+    pub(crate) partition_equal: PartitionEqual<T>,
 }
 
 /// Finishes a slice by counting a small encoded-key window and decoding its runs.
@@ -773,6 +780,9 @@ unsafe impl<T, E: Extract<T>, const SHIFT: usize> Extract<T> for KeyHalf<E, SHIF
     const DIRECT: Option<DirectKeys<T>> = match E::DIRECT {
         Some(direct) => Some(DirectKeys {
             shift: direct.shift + SHIFT,
+            // Narrowed projections do not supply complete record encodings for
+            // direct equality decoding.
+            partition_equal: |_, _| None,
             ..direct
         }),
         None => None,

@@ -93,9 +93,9 @@ Records sorted by a key function carry payloads, so equal keys are not interchan
 
 **Idea.** A node of at least four tiles, large enough to pay for it, samples up to 128 keys, one from each equal stratum. If one value fills at least a quarter of the sample, an **equality partition** splits the node into keys below, equal to, and above that value. The equal band is finished.
 
-**Bounding the depth.** The same pass also splits the outer band that crosses the node's highest varying bit, so every remaining band has that bit constant. Without this, an adversarial input could place a new, smaller key on exactly the sampled records at every level: each partition would peel off only those records, giving linear depth and quadratic work. Removing a bit per level caps the depth at the key width.
+**Bounding the depth.** On user-key records, the same block partition pass also splits the outer band that crosses the node's highest varying bit into four ordered buckets, so every remaining band has that bit constant. On eligible direct primitive keys (4- and 8-byte keys on 4+ lane SIMD backends, including `Reverse` wrappers), an in-place SIMD `compress` pass partitions `< pivot`, `== pivot`, and `> pivot` with zero auxiliary heap memory and fills the equal band with the exact decoded pivot; if the equal band removes fewer than one-eighth of the node (an adversarial decoy), a second in-place split at the top-bit midpoint clears that bit on the crossing side so depth remains bounded by the key width. Without this guard, an adversarial input could place a new, smaller key on exactly the sampled records at every level: each partition would peel off only those records, giving linear depth and quadratic work. Removing a bit per level caps the depth at the key width.
 
-The resulting four buckets stay in key order: all keys agree above that bit, so within the crossing band the bit separates smaller keys from larger ones.
+The resulting buckets stay in key order: all keys agree above that bit, so within the crossing band the bit separates smaller keys from larger ones.
 
 The stratum offsets follow the golden ratio so that the sample does not alias with periodic data, and the sorted sample is reused to choose the top digit below.
 

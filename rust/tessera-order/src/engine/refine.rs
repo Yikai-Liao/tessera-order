@@ -572,6 +572,19 @@ impl<T, E: Extract<T>> Sorter<'_, T, E> {
                 return;
             }
             NodePlan::Equal(equal) => {
+                if let Some((lt, gt)) =
+                    E::DIRECT.and_then(|direct| (direct.partition_equal)(records, equal.to_u128()))
+                {
+                    self.finish_direct_equality(
+                        records,
+                        lt,
+                        gt,
+                        equal.to_u128(),
+                        varying,
+                        required,
+                    );
+                    return;
+                }
                 let rank = Rank::new(&mut *self.extractor, equal, varying);
                 let split = Split::equality(&rank, varying);
                 let ends = split.partition(
@@ -613,6 +626,67 @@ impl<T, E: Extract<T>> Sorter<'_, T, E> {
                 self.sort_child(&mut records[start..end], split.candidate, child);
             }
             start = end;
+        }
+    }
+
+    /// Finishes the `< pivot` and `> pivot` bands left by a direct-key 3-way
+    /// equality partition. When a sampled pivot removes fewer than 1/8 of the
+    /// node (adversarial decoy), splits the side retaining the top varying bit
+    /// at the top-bit midpoint so every unfinished child still clears that bit.
+    #[inline(never)]
+    fn finish_direct_equality(
+        &mut self,
+        records: &mut [T],
+        lt: usize,
+        gt: usize,
+        equal: u128,
+        varying: u128,
+        required: Requirement,
+    ) {
+        let top_bit = 1u128 << (bit_len(varying) - 1);
+        let narrowed = without_top_bit(varying);
+        let pivot_high = equal & top_bit != 0;
+        let shallow_peel = gt - lt < records.len() / 8;
+        let finish_side = |sorter: &mut Self,
+                           slice: &mut [T],
+                           range: core::ops::Range<usize>,
+                           keeps_top: bool| {
+            let Some(child) = required.project(range) else {
+                return;
+            };
+            if slice.len() <= 1 {
+                return;
+            }
+            if keeps_top && shallow_peel && slice.len() > sorter.tile_len {
+                let mid = (equal & !(top_bit - 1) & !top_bit) | top_bit;
+                if let Some((mlt, mgt)) =
+                    E::DIRECT.and_then(|direct| (direct.partition_equal)(slice, mid))
+                {
+                    if let Some(sub) = child.project(0..mlt) {
+                        sorter.finish_band(&mut slice[..mlt], narrowed, sub);
+                    }
+                    if let Some(sub) = child.project(mgt..slice.len()) {
+                        sorter.finish_band(&mut slice[mgt..], narrowed, sub);
+                    }
+                    return;
+                }
+            }
+            let candidate = if keeps_top { varying } else { narrowed };
+            sorter.finish_band(slice, candidate, child);
+        };
+        finish_side(self, &mut records[..lt], 0..lt, pivot_high);
+        let len = records.len();
+        finish_side(self, &mut records[gt..], gt..len, !pivot_high);
+    }
+
+    #[inline]
+    fn finish_band(&mut self, band: &mut [T], candidate: u128, required: Requirement) {
+        if band.len() <= self.tile_len {
+            self.scratch
+                .tile
+                .finish_child::<_>(band, candidate, self.extractor);
+        } else {
+            self.sort_child(band, candidate, required);
         }
     }
 }
@@ -881,6 +955,20 @@ mod tests {
         // Each node level reads a key a few times per record; the bound
         // depends on key width, not on the number of peels.
         assert!(calls < 64 * len, "{calls} key calls for {len} records");
+
+        // Direct keys also exercise the SIMD equality path and its shallow-peel
+        // midpoint split for both full sort and ranked selection.
+        let mut direct_keys = keys.clone();
+        sort_with_tile_bytes(&mut direct_keys, Direct, TILE_BYTES);
+        let expected: Vec<u64> = records.iter().map(|r| r.1).collect();
+        assert_eq!(direct_keys, expected);
+
+        let mid = len / 2;
+        let mut selected = keys;
+        refine_with_tile_bytes(&mut selected, Direct, Requirement::Nth(mid), TILE_BYTES);
+        assert_eq!(selected[mid], expected[mid]);
+        assert!(selected[..mid].iter().all(|&k| k <= selected[mid]));
+        assert!(selected[mid + 1..].iter().all(|&k| k >= selected[mid]));
     }
 
     #[test]

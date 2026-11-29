@@ -69,30 +69,10 @@ func FuzzOrdering(f *testing.F) {
 	f.Add([]byte{}, uint8(0), uint16(0))
 	f.Fuzz(func(t *testing.T, data []byte, scale uint8, pick uint16) {
 		source := fuzzRows(data, scale)
-		expected := slices.Clone(source)
-		slices.SortStableFunc(expected, compareRows)
-		actual := slices.Clone(source)
-		SortByKey(actual, rowKey)
-		if !slices.Equal(actual, expected) {
-			t.Fatal("keyed sort differs from reference")
-		}
-		actual = slices.Clone(source)
-		SortByCachedKey(actual, rowKey)
-		if !slices.Equal(actual, expected) {
-			t.Fatal("cached sort differs from reference")
-		}
-		indices := ArgsortByKey(source, rowKey)
-		checkPermutation(t, indices, len(source))
-		for i, j := range indices {
-			if source[j] != expected[i] {
-				t.Fatalf("wrong stable argsort position %d", i)
-			}
-		}
-		if len(source) > 0 {
-			rank := int(pick) % len(source)
-			actual = slices.Clone(source)
-			before, nth, after := SelectNthByKey(actual, rank, rowKey)
-			verifySelection(t, actual, expected, rank, before, nth, after)
+		if len(source) == 0 {
+			checkRecordOrdering(t, source)
+		} else {
+			checkRecordOrdering(t, source, int(pick)%len(source))
 		}
 	})
 }

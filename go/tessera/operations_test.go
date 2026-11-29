@@ -3,6 +3,7 @@
 package tessera_test
 
 import (
+	"cmp"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -17,16 +18,8 @@ type testRow struct {
 	payload *int
 }
 
-func rowKey(row *testRow) uint64 { return row.key }
-func compareRows(a, b testRow) int {
-	if a.key < b.key {
-		return -1
-	}
-	if a.key > b.key {
-		return 1
-	}
-	return 0
-}
+func rowKey(row *testRow) uint64   { return row.key }
+func compareRows(a, b testRow) int { return cmp.Compare(a.key, b.key) }
 
 func testRows(length int, pattern string) []testRow {
 	rng := rand.New(rand.NewPCG(17, 23))
@@ -35,6 +28,12 @@ func testRows(length int, pattern string) []testRow {
 		payload := i
 		key := rng.Uint64()
 		switch pattern {
+		case "sorted", "ascending":
+			key = uint64(i / 3)
+		case "reversed":
+			key = uint64((length - i) / 3)
+		case "constant":
+			key = 8
 		case "categories":
 			key = key&4095 | 1<<49
 		case "repeated":
@@ -80,26 +79,18 @@ func verifySelection(t testing.TB, records, expected []testRow, rank int, before
 	if *nth != expected[rank] || len(before) != rank || cap(before) != rank || len(after) != len(records)-rank-1 {
 		t.Fatalf("wrong record or view at rank %d", rank)
 	}
-	// Verify tie order across both regions before comparing their memberships.
-	ties := make(map[uint64]int)
-	for _, row := range records {
-		if id, ok := ties[row.key]; ok && id >= row.id {
-			t.Fatalf("rank %d moved equal IDs %d and %d", rank, id, row.id)
-		}
-		ties[row.key] = row.id
-	}
+	// Stable sorting each region checks both membership and the original tie
+	// order, while allowing SelectNth to leave different keys unordered.
 	for _, region := range []struct{ got, want []testRow }{{before, expected[:rank]}, {after, expected[rank+1:]}} {
-		left, right := slices.Clone(region.got), slices.Clone(region.want)
-		byID := func(a, b testRow) int { return a.id - b.id }
-		slices.SortFunc(left, byID)
-		slices.SortFunc(right, byID)
-		if !slices.Equal(left, right) {
-			t.Fatalf("wrong region membership at rank %d", rank)
+		actual := slices.Clone(region.got)
+		slices.SortStableFunc(actual, compareRows)
+		if !slices.Equal(actual, region.want) {
+			t.Fatalf("wrong stable region membership at rank %d", rank)
 		}
 	}
 }
 
-func TestSerialRecordShapesAndRoutes(t *testing.T) {
+func TestSerialRecordShapes(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		n    int
@@ -109,25 +100,39 @@ func TestSerialRecordShapesAndRoutes(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			source := testRows(test.n, test.name)
-			expected := slices.Clone(source)
-			slices.SortStableFunc(expected, compareRows)
-			records := slices.Clone(source)
-			SortByKey(records, rowKey)
-			if !slices.Equal(records, expected) {
-				t.Fatalf("sort does not match stable reference, n=%d", test.n)
-			}
-			indices := ArgsortByKey(source, rowKey)
-			for i, index := range indices {
-				if source[index] != expected[i] {
-					t.Fatalf("argsort differs at %d", i)
-				}
-			}
-			for _, rank := range []int{0, 1, test.n / 4, test.n / 2, test.n - 2, test.n - 1} {
-				copy(records, source)
-				before, nth, after := SelectNthByKey(records, rank, rowKey)
-				verifySelection(t, records, expected, rank, before, nth, after)
-			}
+			checkRecordOrdering(t, source, 0, 1, test.n/4, test.n/2, test.n-2, test.n-1)
 		})
+	}
+}
+
+// Verify every serial record operation against one independent stable order.
+// Argsort must also preserve the source, including pointer-bearing payloads.
+func checkRecordOrdering(t testing.TB, source []testRow, ranks ...int) {
+	t.Helper()
+	original := slices.Clone(source)
+	expected := slices.Clone(source)
+	slices.SortStableFunc(expected, compareRows)
+	for _, sort := range []func([]testRow, func(*testRow) uint64){SortByKey[testRow, uint64], SortByCachedKey[testRow, uint64]} {
+		actual := slices.Clone(source)
+		sort(actual, rowKey)
+		if !slices.Equal(actual, expected) {
+			t.Fatal("record sort differs from stable reference")
+		}
+	}
+	indices := ArgsortByKey(source, rowKey)
+	checkPermutation(t, indices, len(source))
+	for i, index := range indices {
+		if source[index] != expected[i] {
+			t.Fatalf("argsort differs at %d", i)
+		}
+	}
+	if !slices.Equal(source, original) {
+		t.Fatal("argsort changed source records")
+	}
+	for _, rank := range ranks {
+		actual := slices.Clone(source)
+		before, nth, after := SelectNthByKey(actual, rank, rowKey)
+		verifySelection(t, actual, expected, rank, before, nth, after)
 	}
 }
 
@@ -160,14 +165,7 @@ func TestDirectNarrowWindowsAndFloatBits(t *testing.T) {
 			return raw ^ (1 << 63)
 		}
 		slices.SortFunc(expectedFloat, func(a, b float64) int {
-			x, y := encode(a), encode(b)
-			if x < y {
-				return -1
-			}
-			if x > y {
-				return 1
-			}
-			return 0
+			return cmp.Compare(encode(a), encode(b))
 		})
 		Sort(floats)
 		for i, value := range floats {
@@ -214,14 +212,6 @@ func TestCachedEvaluatesExactlyOnceInInputOrder(t *testing.T) {
 	for _, pattern := range []string{"categories", "packed", "constant", "ascending"} {
 		for _, n := range []int{2, 519, 10021} {
 			rows := testRows(n, pattern)
-			for i := range rows {
-				switch pattern {
-				case "constant":
-					rows[i].key = 4
-				case "ascending":
-					rows[i].key = uint64(i / 2)
-				}
-			}
 			expected := slices.Clone(rows)
 			slices.SortStableFunc(expected, compareRows)
 			calls := 0

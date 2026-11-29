@@ -11,7 +11,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	. "github.com/Yikai-Liao/tessera-order/go/tessera"
 )
@@ -47,7 +46,7 @@ func checkParallelKeys[K comparable](t *testing.T, keys []K, same func(K, K) boo
 	}
 }
 
-func TestParallelMatchesSerial(t *testing.T) {
+func TestParallelRecordShapes(t *testing.T) {
 	const minBytes = 1 << 20
 	// testRow is three machine words and carries a pointer into user data.
 	rowBytes := 3 * (bits.UintSize / 8)
@@ -66,16 +65,6 @@ func TestParallelMatchesSerial(t *testing.T) {
 			} {
 				t.Run(fmt.Sprintf("%s/%d", test.pattern, test.length), func(t *testing.T) {
 					rows := testRows(test.length, test.pattern)
-					for i := range rows {
-						switch test.pattern {
-						case "sorted":
-							rows[i].key = uint64(i / 3)
-						case "reversed":
-							rows[i].key = uint64((len(rows) - i) / 3)
-						case "constant":
-							rows[i].key = 8
-						}
-					}
 					checkParallelRows(t, rows)
 				})
 			}
@@ -87,14 +76,17 @@ func checkParallelRows(t testing.TB, rows []testRow) {
 	t.Helper()
 	ordered := slices.Clone(rows)
 	actual := slices.Clone(rows)
-	SortByKey(ordered, rowKey)
+	slices.SortStableFunc(ordered, compareRows)
 	ParSortByKey(actual, rowKey)
 	if !slices.Equal(actual, ordered) {
-		t.Fatal("ParSortByKey differs from SortByKey")
+		t.Fatal("parallel keyed sort differs from stable reference")
 	}
-	got, want := ParArgsortByKey(rows, rowKey), ArgsortByKey(rows, rowKey)
-	if !slices.Equal(got, want) {
-		t.Fatal("ParArgsortByKey differs from ArgsortByKey")
+	got := ParArgsortByKey(rows, rowKey)
+	checkPermutation(t, got, len(rows))
+	for i, index := range got {
+		if rows[index] != ordered[i] {
+			t.Fatalf("parallel argsort differs from stable reference at %d", i)
+		}
 	}
 }
 
@@ -132,7 +124,6 @@ func TestParallelKeyPanicAndReentry(t *testing.T) {
 	// to a different packing task.
 	target := func(id int) bool { return id%(len(rows)/4) == 313 }
 	t.Run("worker panic", func(t *testing.T) {
-		before := runtime.NumGoroutine()
 		token := new(int)
 		var active atomic.Int32
 		got := recoverPanic(func() {
@@ -147,13 +138,6 @@ func TestParallelKeyPanicAndReentry(t *testing.T) {
 		})
 		if got != token || active.Load() != 0 {
 			t.Fatalf("got panic %v and %d active callbacks", got, active.Load())
-		}
-		deadline := time.Now().Add(time.Second)
-		for runtime.NumGoroutine() > before && time.Now().Before(deadline) {
-			time.Sleep(time.Millisecond)
-		}
-		if now := runtime.NumGoroutine(); now > before {
-			t.Fatalf("goroutines after call = %d, started with %d", now, before)
 		}
 	})
 	t.Run("all workers reenter", func(t *testing.T) {

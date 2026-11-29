@@ -590,7 +590,7 @@ unsafe impl<K: RadixKey> Extract<K> for Direct {
         shift: 0,
         count: count_keys::<K>,
         can_finish_msd: crate::engine::portable_simd::can_finish_msd::<K>,
-        finish_msd: crate::engine::portable_simd::finish_msd::<K>,
+        finish_msd_k3: crate::engine::portable_simd::finish_msd_k3::<K>,
     });
     type Value = K::Encoded;
     const KEY_MASK: u128 = K::VARYING_MASK;
@@ -616,6 +616,9 @@ unsafe impl<K: RadixKey> Extract<K> for Direct {
     }
 }
 
+/// Cross-buffer SIMD K=3 MSD finisher for direct keys.
+pub(crate) type FinishMsdK3<T> = fn(&[T], &mut [T], &[(u16, u16)]) -> Option<usize>;
+
 /// Counting and SIMD finishing access to the complete encoding of sealed native-key records.
 ///
 /// Only [`Extract::DIRECT`] supplies it, so classification caching and
@@ -630,8 +633,10 @@ pub(crate) struct DirectKeys<T> {
     count: fn(&mut [T], usize, usize, bool),
     /// Whether SIMD MSD finishing supports this key type on the active CPU.
     pub(crate) can_finish_msd: fn() -> bool,
-    /// Finishes MSD-partitioned records in place when bounded by `largest`.
-    pub(crate) finish_msd: fn(&mut [T], usize) -> bool,
+    /// Repairs MSD-partitioned records from `src` directly into `dst` for all
+    /// buckets up to 3 records, sorts small outlier buckets in place, and
+    /// returns the largest outlier count handled (or `None` when ineligible).
+    pub(crate) finish_msd_k3: FinishMsdK3<T>,
 }
 
 /// Finishes a slice by counting a small encoded-key window and decoding its runs.

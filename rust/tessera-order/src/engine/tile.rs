@@ -302,12 +302,96 @@ impl<T> Scratch<T> {
     ) {
         let len = records.len();
         let mut counts = MaybeUninit::<[Cursor; MAX_DIGIT_BUCKETS]>::uninit();
-        let largest = self.counting_passes(records, &[digit], &mut counts, extractor);
-        if largest <= 1
-            || E::DIRECT.is_some_and(|direct| (direct.finish_msd)(records, largest as usize))
+        let largest = if let Some(direct) = E::DIRECT
+            && len >= crate::engine::portable_simd::SIMD_MIN
+            && (direct.can_finish_msd)()
         {
-            return;
-        }
+            const OUTLIER_CAP: usize = 512;
+            let mut outliers = MaybeUninit::<[(Cursor, Cursor); OUTLIER_CAP]>::uninit();
+            let (scratch, _) = self.reserve_scratch::<E>(len);
+            let cursor = counts.as_mut_ptr().cast::<Cursor>();
+            let buckets = 1usize << digit.width;
+            let mask = digit.mask::<E::Value>();
+            let shift = E::Value::from_usize(digit.shift);
+            // SAFETY: `counts` has `MAX_DIGIT_BUCKETS >= buckets` slots, `records`
+            // has `len` initialized elements, `scratch` is disjoint with `len`
+            // writable slots, and `E::DIRECT` guarantees deterministic panic-free
+            // key extraction over sealed `Copy` keys.
+            let (largest, out_count) = unsafe {
+                for slot in 0..buckets {
+                    *cursor.add(slot) = 0;
+                }
+                let src = records.as_ptr();
+                for index in 0..len {
+                    let key = extractor.key(&*src.add(index));
+                    let bucket = ((key & mask) >> shift).to_usize();
+                    *cursor.add(bucket) += 1;
+                }
+                let starts = core::slice::from_raw_parts_mut(cursor, buckets);
+                let out_slice = core::slice::from_raw_parts_mut(
+                    outliers.as_mut_ptr().cast::<(Cursor, Cursor)>(),
+                    OUTLIER_CAP,
+                );
+                let (largest, out_count) =
+                    crate::engine::portable_simd::prefix_sum_and_outliers(starts, out_slice);
+                for index in 0..len {
+                    let record = src.add(index);
+                    let bucket = ((extractor.key(&*record) & mask) >> shift).to_usize();
+                    let slot = *cursor.add(bucket);
+                    *cursor.add(bucket) = slot.wrapping_add(1);
+                    core::ptr::write(scratch.add(slot as usize), core::ptr::read(record));
+                }
+                (largest, out_count)
+            };
+            if largest <= 1 {
+                // SAFETY: `scratch` holds all `len` initialized records disjoint from `records`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(scratch, records.as_mut_ptr(), len);
+                }
+                return;
+            }
+            if out_count <= OUTLIER_CAP {
+                // SAFETY: `scratch` holds `len` initialized records disjoint from `records`,
+                // and `prefix_sum_and_outliers` initialized `outliers[..out_count]`.
+                let (scratch_slice, out_slice) = unsafe {
+                    (
+                        core::slice::from_raw_parts(scratch, len),
+                        core::slice::from_raw_parts(
+                            outliers.as_ptr().cast::<(Cursor, Cursor)>(),
+                            out_count,
+                        ),
+                    )
+                };
+                if let Some(handled_cap) = (direct.finish_msd_k3)(scratch_slice, records, out_slice)
+                {
+                    if largest as usize > handled_cap {
+                        let candidate = varying & !digit.mask::<E::Value>().to_u128();
+                        for &(start, count) in out_slice {
+                            let (start, count) = (start as usize, count as usize);
+                            if count > handled_cap {
+                                self.finish_child::<_>(
+                                    &mut records[start..start + count],
+                                    candidate,
+                                    extractor,
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            // SAFETY: `scratch` holds all `len` initialized records disjoint from `records`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(scratch, records.as_mut_ptr(), len);
+            }
+            largest
+        } else {
+            let largest = self.counting_passes(records, &[digit], &mut counts, extractor);
+            if largest <= 1 {
+                return;
+            }
+            largest
+        };
         // With insertion-sized buckets, whole-tile insertion has the same inversion
         // count as separate bucket sorts and skips the boundary walk.
         if largest as usize <= insertion_limit::<T>() {

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::{
     cell::RefCell,
     fs::File,
-    io::{BufRead, BufReader, BufWriter, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     time::Duration,
@@ -22,6 +22,7 @@ pub(super) struct Worker {
     child: Child,
     input: BufWriter<ChildStdin>,
     output: BufReader<ChildStdout>,
+    diagnostics: Option<(File, u64)>,
 }
 
 pub(super) fn check_input_digest(
@@ -51,15 +52,21 @@ pub(super) fn case_descriptor(case: &InputCase, execution: Execution) -> Value {
 impl Worker {
     pub(super) fn start(binary: &Path, execution: Execution, lock: Option<&File>) -> Result<Self> {
         let mut command = Command::new(binary);
-        if let Some(lock) = lock {
-            // The inherited descriptor keeps the scheduler lease while an
-            // orphaned worker completes its current batch and sees stdin close.
-            command.stderr(lock.try_clone()?);
-        }
-        Self::spawn(command.env("GOMAXPROCS", execution.threads().unwrap_or(1).to_string()))
+        command.env("GOMAXPROCS", execution.threads().unwrap_or(1).to_string());
+        Self::spawn(&mut command, lock)
     }
 
-    fn spawn(command: &mut Command) -> Result<Self> {
+    fn spawn(command: &mut Command, lock: Option<&File>) -> Result<Self> {
+        let diagnostics = if let Some(lock) = lock {
+            // The inherited descriptor keeps the scheduler lease while an
+            // orphaned worker completes its current batch and sees stdin close.
+            let mut file = lock.try_clone()?;
+            let start = file.seek(SeekFrom::End(0))?;
+            command.stderr(file.try_clone()?);
+            Some((file, start))
+        } else {
+            None
+        };
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -68,6 +75,7 @@ impl Worker {
             input: BufWriter::new(child.stdin.take().expect("piped stdin")),
             output: BufReader::new(child.stdout.take().expect("piped stdout")),
             child,
+            diagnostics,
         })
     }
 
@@ -84,7 +92,14 @@ impl Worker {
         self.input.flush()?;
         let mut line = String::new();
         if self.output.read_line(&mut line)? == 0 {
-            return Err(format!("Go worker exited while handling {}", request["action"]).into());
+            self.stop();
+            let mut message = format!("Go worker exited while handling {}\n", request["action"]);
+            if let Some((file, start)) = &mut self.diagnostics {
+                // Clones share a cursor: read only after the child has exited.
+                file.seek(SeekFrom::Start(*start))?;
+                file.read_to_string(&mut message)?;
+            }
+            return Err(message.into());
         }
         let response: Value = serde_json::from_str(&line)?;
         if let Some(message) = response["error"].as_str() {
@@ -125,14 +140,18 @@ impl Worker {
         };
         Ok(Duration::from_nanos(ns))
     }
+
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
         // Once the final response has been read, no worker activity should
         // carry into the next slot. Also reap a failed worker.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stop();
     }
 }
 
@@ -235,6 +254,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_worker_reports_current_diagnostics() {
+        let directory =
+            std::env::temp_dir().join(format!("tessera-go-diagnostics-{}", std::process::id()));
+        let lock = super::super::lock_worker(&directory, "comparison").unwrap();
+        (&lock).write_all(b"previous worker diagnostic\n").unwrap();
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "read -r request; printf 'panic: broken sort\\n\\ngoroutine 1 [running]:\\nmain.main()\\n' >&2",
+        ]);
+        let mut worker = Worker::spawn(&mut command, Some(&lock)).unwrap();
+        let message = worker.batch(1).unwrap_err().to_string();
+        assert!(message.contains("Go worker exited while handling \"batch\""));
+        assert!(message.contains("panic: broken sort\n\ngoroutine 1 [running]:\nmain.main()"));
+        assert!(!message.contains("previous worker diagnostic"));
+        drop(worker);
+        drop(lock);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn active_worker_retains_lock_without_parent_handles() {
+        let directory =
+            std::env::temp_dir().join(format!("tessera-go-lease-{}", std::process::id()));
+        let lock = super::super::lock_worker(&directory, "comparison").unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", "read -r request; printf '{}\\n'; read -r release"]);
+        let mut worker = Worker::spawn(&mut command, Some(&lock)).unwrap();
+        drop(command);
+        worker.request(&json!({"action":"fixture"})).unwrap();
+        // Closing every parent copy models the coordinator exiting mid-batch.
+        drop(lock);
+        drop(worker.diagnostics.take());
+        assert!(super::super::lock_worker(&directory, "comparison").is_err());
+        worker.stop();
+        assert!(super::super::lock_worker(&directory, "comparison").is_ok());
+        drop(worker);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn accepts_only_verified_batch_shape() {
         for (reply, message) in [
             (r#"{"elapsed_ns":11,"sorts":2}"#, None),
@@ -256,7 +316,7 @@ mod tests {
                 "fixture",
                 reply,
             ]);
-            let mut worker = Worker::spawn(&mut child).unwrap();
+            let mut worker = Worker::spawn(&mut child, None).unwrap();
             let result = worker.batch(2);
             if let Some(message) = message {
                 assert!(result.unwrap_err().to_string().contains(message));

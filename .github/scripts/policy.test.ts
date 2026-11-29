@@ -97,6 +97,8 @@ test("routing keeps library, comparison and revision checks with their owners", 
         "bench/rust/src/comparison/record.rs",
         "bench/rust/src/comparison/variant.rs",
         "bench/rust/src/comparison/run.rs",
+        "bench/rust/src/sampling.rs",
+        "bench/rust/src/future-coordinator.rs",
       ],
       { comparison: true, benchmark: true, benchmark_go: true },
     ],
@@ -254,7 +256,12 @@ test("reuse markers follow lane inputs and trusted files block reuse", async () 
     ])
       goInputs.push(await commit(path, "input"));
     const trackingInputs: [string, string, string][] = [];
-    for (const path of ["bench/release.ts", "bench/workspace.ts", "bench/tracking/build.ts"]) {
+    for (const path of [
+      "bench/release.ts",
+      "bench/workspace.ts",
+      "bench/tracking/build.ts",
+      "bench/rust/src/sampling.rs",
+    ]) {
       const baseline = git("rev-parse", "HEAD");
       trackingInputs.push([path, baseline, await commit(path, "input")]);
     }
@@ -279,8 +286,12 @@ test("reuse markers follow lane inputs and trusted files block reuse", async () 
     assert.equal((await routeChanges(rustThresholds, goThresholds)).tracking_go, true);
     assert.equal((await routeChanges(base, docs)).tracking_go, false);
     assert.equal((await routeChanges(goThresholds, vectors)).benchmark_go, false);
-    for (const [path, baseline, head] of trackingInputs)
-      assert.equal((await routeChanges(baseline, head)).tracking_go, true, path);
+    for (const [path, baseline, head] of trackingInputs) {
+      const routed = await routeChanges(baseline, head);
+      assert.equal(routed.tracking_go, true, path);
+      assert.equal(routed.benchmark_go, true, path);
+      assert.equal(routed.benchmark, true, path);
+    }
     for (const [i, head] of goInputs.slice(1).entries()) {
       const baseline = goInputs[i];
       assert.notEqual(marker("benchmark_go", at(baseline)), marker("benchmark_go", at(head)));

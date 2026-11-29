@@ -121,6 +121,12 @@ fn main() {
     } else {
         "rust"
     };
+    let mut go_capabilities = go_worker
+        .as_deref()
+        .filter(|_| variant.adapter == "go")
+        .map(tessera_bench::go::capabilities)
+        .transpose()
+        .expect("start Go capability worker");
     // An adapter's capability decides coverage; unsupported columns are not listed.
     // Serial IDs precede every worker count, and worker counts ascend.
     let mut supported: Vec<_> = plan
@@ -128,13 +134,12 @@ fn main() {
         .unwrap()
         .into_iter()
         .flat_map(|(case, executions)| executions.into_iter().map(move |e| (case.clone(), e)))
-        // A fresh-process sample probes only its selected case. Probing the
-        // entire plan would start one Go process for every unrelated input.
+        // A fresh-process sample probes only its selected case.
         .filter(|(case, e)| selected.as_ref().is_none_or(|ids| ids.lines().any(|id| id == case.worker_id(language, *e))))
-        .filter(|(case, e)| {
-            if let Some(binary) = go_worker.as_ref().filter(|_| variant.adapter == "go") {
-                tessera_bench::go::capability(binary, variant.name, case, *e)
-                    .expect("Go capability")["route"]
+        // The consumed filter drops its untimed worker before timing starts.
+        .filter(move |(case, e)| {
+            if let Some(query) = go_capabilities.as_mut() {
+                query(variant.name, case, *e).expect("Go capability")["route"]
                     .is_string()
             } else {
                 variant.supports(&CaseInput::new(&case.probe()), *e)

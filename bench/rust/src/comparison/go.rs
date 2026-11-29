@@ -160,14 +160,14 @@ pub fn variants() -> impl Iterator<Item = super::Variant> {
     super::variant::go_variants()
 }
 
-/// Probes one language adapter without materializing an input.
-pub fn capability(
+/// Queries capabilities without inputs or timing, reusing one worker until dropped.
+pub fn capabilities(
     binary: &Path,
-    name: &str,
-    case: &InputCase,
-    execution: Execution,
-) -> Result<Value> {
-    Worker::start(binary, execution, None)?.case("list", name, case, execution, None)
+) -> Result<impl FnMut(&str, &InputCase, Execution) -> Result<Value>> {
+    let mut worker = Worker::start(binary, Execution::Serial, None)?;
+    Ok(move |name: &str, case: &InputCase, execution: Execution| {
+        worker.case("list", name, case, execution, None)
+    })
 }
 
 /// Prepares a Go operation behind the same verified-batch boundary as Rust adapters.

@@ -61,6 +61,7 @@ Current language differences:
 
 - **SIMD coverage.** Go 1.27's portable `simd` package has no lane shuffles, slides or mask-to-bitmask extraction, so the `u16` prefix network and SIMD MSD tile finishing stay scalar. Only order scans over direct fixed-width integer slices are vectorized; `int` and `uint` slices stay scalar because loading them as 64-bit lanes needs a copy or `unsafe` reinterpretation. Revisit when the package gains these operations.
 - **Parallel preparation.** Go confirms root order and scans root variation serially, then finishes completed root buckets through ordinary child refinement. Parallel preparation needs complete-operation Go evidence and one shared analysis authority before adding another scheduling mechanism.
+- **Sparse whole-order finishing.** Go certifies a sparse permutation only when the surviving background stays in its original positions. If the background must shift, Go uses ordinary refinement, while Rust can merge ordered source spans. See the [Go engine rationale](docs/design/engine.md#go-engine).
 - **Parallel ledger movement** runs under one mutex instead of Rust's per-owner locks; shard scatter and bucket refinement still run in parallel. Split the lock if the benchmarks show movement limiting scaling.
 
 ## C++

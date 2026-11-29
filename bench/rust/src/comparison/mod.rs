@@ -658,6 +658,11 @@ pub fn main(memory: bool) -> Result<()> {
     }
     match options.command.as_str() {
         "list" => {
+            let mut go_capabilities = options
+                .go_worker
+                .as_deref()
+                .map(go::capabilities)
+                .transpose()?;
             // One row per adapter, planned execution and distinct route, with
             // the types that take that route.
             let operation = options.operation();
@@ -675,11 +680,8 @@ pub fn main(memory: bool) -> Result<()> {
                             operation: probe_operation.clone(),
                         };
                         let route = if v.adapter == "go" {
-                            go::capability(
-                                options.go_worker.as_ref().ok_or("missing Go worker")?,
-                                v.name,
-                                &case,
-                                execution,
+                            go_capabilities.as_mut().ok_or("missing Go worker")?(
+                                v.name, &case, execution,
                             )?["route"]
                                 .as_str()
                                 .map(str::to_owned)

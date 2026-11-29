@@ -24,7 +24,7 @@ func TestNativeScanEligibility(t *testing.T) {
 	if _, used := nativeFirstInversion(make([]int, cutoff), true); used {
 		t.Fatal("native scan accepted a machine-word slice")
 	}
-	if _, used := nativeFirstInversion(make([]Uint128, cutoff), true); used {
-		t.Fatal("native scan accepted a wide-key slice")
+	if _, used := nativeFirstInversion(make([]Uint128, cutoff), true); !used {
+		t.Fatal("native scan declined an encoded Uint128 slice")
 	}
 }

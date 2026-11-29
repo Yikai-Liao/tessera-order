@@ -36,9 +36,24 @@ func nativeFirstInversion[T any](records []T, direct bool) (int, bool) {
 		return floatFirstInversion(values), true
 	case []float64:
 		return floatFirstInversion(values), true
+	case []Uint128:
+		return uint128FirstInversion(values), true
 	default:
 		return nativeIntegerFirstInversion(records)
 	}
+}
+
+// Rust scan_pairs delegates one-lane keys to order::by_key. Direct Uint128
+// records are already encoded, so that scalar scan needs no extractor call.
+func uint128FirstInversion(records []Uint128) int {
+	var previous Uint128
+	for i, current := range records {
+		if less(current, previous) {
+			return i - 1
+		}
+		previous = current
+	}
+	return -1
 }
 
 // Direct floats keep total-order bits in the scan rather than invoking the

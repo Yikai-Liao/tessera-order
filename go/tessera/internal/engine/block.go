@@ -50,12 +50,17 @@ func blockSize(length, recordBytes, buckets, directoryBytes int) int {
 	return max(balanced*blockScale, blockBytesFloor/recordBytes, blockRecordsFloor)
 }
 
-type bucketWriter struct{ next, end int }
+// Like Rust BucketWriter, bind the destination once when acquiring a block.
+// Keep the slice fixed while writing; only its record cursor advances.
+type bucketWriter[T any] struct {
+	destination []T
+	next        int
+}
 
 type blockBuffers[T any] struct {
 	scratch        []T
 	links          []uint32
-	writers        []bucketWriter
+	writers        []bucketWriter[T]
 	writerPhysical []uint32
 }
 
@@ -73,11 +78,12 @@ func newPartition[T any](input []T, bucketCount, size int, buffers *blockBuffers
 	buffers.links = reserve(buffers.links, scratchBlocks+len(input)/size)
 	buffers.writers = reserve(buffers.writers, bucketCount)
 	buffers.writerPhysical = reserve(buffers.writerPhysical, bucketCount)
+	p := partition[T]{input: input, buffers: buffers, blockSize: size, scratchBlocks: scratchBlocks}
 	for bucket := range buffers.writers {
-		buffers.writers[bucket] = bucketWriter{next: bucket * size, end: (bucket + 1) * size}
+		buffers.writers[bucket] = bucketWriter[T]{destination: p.block(bucket)}
 		buffers.writerPhysical[bucket] = uint32(bucket)
 	}
-	return partition[T]{input: input, buffers: buffers, blockSize: size, scratchBlocks: scratchBlocks}
+	return p
 }
 
 func (p *partition[T]) block(physical int) []T {
@@ -97,18 +103,14 @@ func (p *partition[T]) nextBlock(bucket int) {
 	p.buffers.links[p.buffers.writerPhysical[bucket]] = uint32(physical)
 	p.buffers.writerPhysical[bucket] = uint32(physical)
 	p.outputBlocks++
-	p.buffers.writers[bucket] = bucketWriter{next: physical * p.blockSize, end: (physical + 1) * p.blockSize}
+	p.buffers.writers[bucket] = bucketWriter[T]{destination: p.block(physical)}
 }
 
 func (p *partition[T]) write(bucket int, record T) {
 	writer := &p.buffers.writers[bucket]
-	if writer.next < len(p.buffers.scratch) {
-		p.buffers.scratch[writer.next] = record
-	} else {
-		p.input[writer.next-len(p.buffers.scratch)] = record
-	}
+	writer.destination[writer.next] = record
 	writer.next++
-	if writer.next == writer.end {
+	if writer.next == len(writer.destination) {
 		p.nextBlock(bucket)
 	}
 }

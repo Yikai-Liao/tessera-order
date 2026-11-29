@@ -66,7 +66,7 @@ func buildCompletion[T any](input []T, partitions []partition[T]) completion[T] 
 			for local := bucket; ; local = int(part.buffers.links[local]) {
 				prefix := c.blockSize
 				if local == tail {
-					prefix -= writer.end - writer.next
+					prefix = writer.next
 				}
 				if prefix != 0 {
 					physical := shard*p.scratchBlocks + local

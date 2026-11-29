@@ -20,13 +20,15 @@ func countingPass[T any](source, destination []T, digit Digit, cursor, ids []uin
 	clear(cursor)
 	if e.bulk != nil {
 		e.bulk.classify(source, digit, ids)
+		for _, bucket := range ids[:len(source)] {
+			cursor[bucket]++
+		}
 	} else {
 		for i := range source {
-			ids[i] = uint16(keyDigit(e.get(&source[i]), digit))
+			bucket := keyDigit(e.get(&source[i]), digit)
+			ids[i] = uint16(bucket)
+			cursor[bucket]++
 		}
-	}
-	for _, bucket := range ids[:len(source)] {
-		cursor[bucket]++
 	}
 	largest := prefixSum(cursor)
 	for i := range source {

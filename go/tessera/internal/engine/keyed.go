@@ -5,6 +5,8 @@ package engine
 // Keyed operations bind a typed integer reader once. Its scan is Rust
 // order::by_key: retain the previous key and call the user once per record.
 // Other keys retain the ordinary encoded reader.
+// Keep this binding separate from parallel entry: a possible goroutine path
+// makes capturing callbacks escape even on ordered serial calls.
 func Keyed[T, K any](records []T, key func(*T) K, op Serial, rank int) []int {
 	codec := BindKey[K]()
 	switch key := any(key).(type) {

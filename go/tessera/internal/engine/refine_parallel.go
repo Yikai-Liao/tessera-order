@@ -7,13 +7,19 @@ func refineParallel[T any](records []T, e extractor[T], workers int) {
 		refine(records, &e, allRanks, tileBytes)
 		return
 	}
+	refineParallelRoot(records, &e, workers)
+}
+
+// A consumer chooses admission from its source layout. This complete root
+// operation retains the ordinary preparation, workspace and scheduling rules.
+func refineParallelRoot[T any](records []T, e *extractor[T], workers int) {
 	tileLen := tileCapacity[T](tileBytes)
-	varying := prepare(records, e.mask, &e, tileLen, true)
+	varying := prepare(records, e.mask, e, tileLen, true)
 	if varying == (Uint128{}) {
 		return
 	}
 	var scratch workspace[T]
-	sortParallelRoot(records, varying, tileLen, &scratch, &e, workers)
+	sortParallelRoot(records, varying, tileLen, &scratch, e, workers)
 }
 
 // Planning and finishing are shared with the serial engine. Parallelism owns

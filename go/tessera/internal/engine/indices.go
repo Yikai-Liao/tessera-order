@@ -115,9 +115,13 @@ func finishPackedIndices[T any](records []T, source extractor[T], words []int, p
 // Separate scheduling entries keep goroutine escapes out of ordered serial
 // sorts. Packing, tie restoration and all refinement rules have one owner.
 func argsortParallel[T any](records []T, source extractor[T], workers int) []int {
+	// Match Rust parallel argsort: source reads can cost more than index writes,
+	// while the root still needs at least four index tiles to partition.
+	parallel := len(records) >= 4*tileCapacity[int](tileBytes) &&
+		!useSerial(len(records), max(recordBytes[T](), recordBytes[int]()), workers)
 	p := prepareIndexPrefix(records, &source)
 	var words []int
-	if p.varying == (Uint128{}) || useSerial(len(records), recordBytes[int](), workers) {
+	if p.varying == (Uint128{}) || !parallel {
 		words = packIndexPrefix(records, &source, p)
 	} else {
 		words = make([]int, len(records))
@@ -134,7 +138,11 @@ func argsortParallel[T any](records []T, source extractor[T], workers int) []int
 		return words
 	}
 	prefix := extractor[int]{get: func(word *int) Uint128 { return Uint128{Lo: uint64(p.prefix(*word))} }, mask: p.varying}
-	refineParallel(words, prefix, workers)
+	if parallel {
+		refineParallelRoot(words, &prefix, workers)
+	} else {
+		refine(words, &prefix, allRanks, tileBytes)
+	}
 	for rest := words; len(rest) > 0; {
 		ties, tail := p.takeTies(rest)
 		if len(ties) > 1 && p.remaining != (Uint128{}) {

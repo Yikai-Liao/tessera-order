@@ -45,21 +45,16 @@ func sortCached[T, K any](records []T, key func(*T) K, encode func(K) Uint128) {
 		distributeCached(records, keys, encode, Digit{low, width})
 		return
 	}
-	indices := identityIndices(len(records))
-	indexed := extractor[int]{get: func(index *int) Uint128 { return encode(keys[*index]) }, mask: varying}
+	direction := unordered
 	if descending {
-		direction := descendingTies
+		direction = descendingTies
 		if strict {
 			direction = descendingStrict
 		}
-		finishOrdered(indices, direction, &indexed)
-	} else {
-		tileLen := tileCapacity[int](tileBytes)
-		if !insertionProbe(indices, &indexed, tileLen) {
-			var scratch workspace[int]
-			sortNode(indices, varying, allRanks, tileLen, &scratch, &indexed)
-		}
 	}
+	source := extractor[K]{get: func(key *K) Uint128 { return encode(*key) }, mask: varying}
+	words, plan := packPreparedIndices(keys, &source, varying, direction)
+	indices := finishPackedIndices(keys, source, words, plan)
 	applyPermutation(indices, func(a, b int) { records[a], records[b] = records[b], records[a] })
 }
 

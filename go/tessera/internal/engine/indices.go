@@ -18,8 +18,15 @@ func packIndices[T any](records []T, e *extractor[T]) ([]int, indexPrefix) {
 		return identityIndices(len(records)), indexPrefix{}
 	}
 	varying, resolved := resolveVarying(records, e.mask, e, probeOrder(records, e))
+	return packPreparedIndices(records, e, varying, resolved)
+}
+
+// Required facts let cached observations use the same representation without
+// repeating source analysis. Refinement of words and remaining ties stays in
+// the ordinary engine, including its insertion probes.
+func packPreparedIndices[T any](records []T, e *extractor[T], varying Uint128, resolved order) ([]int, indexPrefix) {
 	p := indexPrefix{order: resolved}
-	if varying == (Uint128{}) {
+	if varying == (Uint128{}) || resolved != unordered {
 		return identityIndices(len(records)), p
 	}
 	p.indexBits = uint(bits.Len(uint(len(records) - 1)))
@@ -57,6 +64,10 @@ func (p indexPrefix) takeTies(words []int) ([]int, []int) {
 
 func argsort[T any](records []T, source extractor[T]) []int {
 	words, p := packIndices(records, &source)
+	return finishPackedIndices(records, source, words, p)
+}
+
+func finishPackedIndices[T any](records []T, source extractor[T], words []int, p indexPrefix) []int {
 	indexed := extractor[int]{get: func(index *int) Uint128 { return source.get(&records[*index]) }, mask: p.remaining}
 	if p.varying == (Uint128{}) {
 		finishOrdered(words, p.order, &indexed)

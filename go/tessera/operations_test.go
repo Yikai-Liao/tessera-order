@@ -325,3 +325,33 @@ func checkPermutation(t testing.TB, indices []int, n int) {
 		seen[index] = true
 	}
 }
+
+func TestCompleteFloatWindowPreservesNaNPayloads(t *testing.T) {
+	for _, length := range []int{257, 1 << 17} {
+		for _, sign := range []uint64{0, 1 << 63} {
+			raw := make([]uint64, length)
+			for i := range raw {
+				raw[i] = sign | 0x7ff8000000000000 | uint64(i*61&255)
+			}
+			expected := slices.Clone(raw)
+			slices.SortFunc(expected, func(a, b uint64) int {
+				if sign != 0 {
+					return cmp.Compare(b, a)
+				}
+				return cmp.Compare(a, b)
+			})
+			for _, sort := range []func([]float64){Sort[float64], ParSort[float64]} {
+				values := make([]float64, length)
+				for i, bits := range raw {
+					values[i] = math.Float64frombits(bits)
+				}
+				sort(values)
+				for i, value := range values {
+					if math.Float64bits(value) != expected[i] {
+						t.Fatalf("length %d sign %x payload mismatch at %d", length, sign, i)
+					}
+				}
+			}
+		}
+	}
+}

@@ -3,7 +3,7 @@
 // Package tessera provides stable radix sorting, argsort and selection for
 // slices.
 //
-// A key is a fixed-width value with a defined order: the integer types
+// A key is a fixed-width value with a defined order: the built-in integer types
 // (including int and uint), float32 and float64, bool, byte arrays of 1 to 16
 // bytes, [Uint128], [Int128] and [CharKey], or [Reverse] and [Pair] of keys
 // up to 128 encoded bits. Floats order as negative NaNs, -Inf, negative
@@ -11,6 +11,10 @@
 // order by payload. Functions without ByKey treat each record as its own
 // key. Every entry point checks the key type before reading records and
 // panics for an unsupported one.
+//
+// Aliases of supported types are also supported. A newly defined type such as
+// type AccountID uint64 is not a key, even though its underlying type is uint64.
+// Sort AccountID records with SortByKey and a callback returning uint64.
 //
 // Equal keys keep their input order. Key functions may run more than once per
 // record unless a function says otherwise, and may observe records in any

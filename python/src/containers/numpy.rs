@@ -12,7 +12,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySlice, PyString, PyTuple};
 
 pub(super) fn detect<'py>(a: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
-    let Some(np) = keys::loaded_numpy(a.py())? else {
+    let Some(np) = crate::loaded_numpy(a.py())? else {
         return Ok(None);
     };
     Ok(a.is_instance(&np.getattr("ndarray")?)?.then_some(np))

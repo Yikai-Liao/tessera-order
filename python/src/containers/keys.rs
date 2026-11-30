@@ -4,20 +4,12 @@
 
 use super::Request;
 use crate::encoding::{NumericError, NumericKeys};
+use crate::loaded_numpy;
 use crate::pool::Threads;
 use pyo3::exceptions::{PyOverflowError, PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyFloat, PyInt};
+use pyo3::types::{PyFloat, PyInt};
 use rayon::prelude::*;
-
-pub(super) fn loaded_numpy(py: Python<'_>) -> PyResult<Option<Bound<'_, PyAny>>> {
-    Ok(py
-        .import("sys")?
-        .getattr("modules")?
-        .cast::<PyDict>()?
-        .get_item("numpy")?
-        .filter(|np| !np.is_none()))
-}
 
 /// Resolve optional `NumPy` scalar families once for one public call.
 pub(super) struct ScalarTypes<'py> {

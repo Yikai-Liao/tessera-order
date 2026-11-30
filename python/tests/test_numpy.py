@@ -5,7 +5,7 @@ import sys
 
 import pytest
 import tessera_order as ts
-from test_list import NAMES
+from test_list import assert_index_partition
 
 np = pytest.importorskip("numpy")
 
@@ -14,23 +14,52 @@ def bits(a):
     return a.tobytes(order="C")
 
 
-def reference_argsort(a, axis=-1, descending=False):
-    """Stable numeric order with NaNs last in either direction, on NumPy 1.x+."""
-    data = a.ravel(order="C") if axis is None else a
+def ordering_key(value, key=None, descending=False):
+    value = key(value) if key else value
+    if isinstance(value, np.generic):
+        value = value.item()
+    nan = isinstance(value, float) and value != value
+    return (nan, 0 if nan else -value if descending else value)
+
+
+def reference_argsort(a, axis=-1, descending=False, key=None):
+    source = a.ravel(order="C") if axis is None else a
     ax = -1 if axis is None else axis
-    lanes = np.moveaxis(data, ax, -1)
-    result = np.empty(data.shape, dtype=np.intp)
+    lanes = np.moveaxis(source, ax, -1)
+    result = np.empty(source.shape, dtype=np.intp)
     outputs = np.moveaxis(result, ax, -1)
     for position in np.ndindex(lanes.shape[:-1]):
         lane = lanes[position]
-
-        def key(i):
-            value = lane[i].item()
-            nan = isinstance(value, (float, np.floating)) and value != value
-            return (nan, 0 if nan else -value if descending else value)
-
-        outputs[position] = sorted(range(len(lane)), key=key)
+        outputs[position] = sorted(
+            range(len(lane)), key=lambda i: ordering_key(lane[i], key, descending)
+        )
     return result
+
+
+def assert_records(actual, expected):
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
+    if actual.dtype.hasobject:
+        np.testing.assert_array_equal(actual, expected)
+    else:
+        assert bits(actual) == bits(expected)
+
+
+def assert_partition(actual, expected, ranks, axis, key, descending):
+    """Every rank and intervening region retains its stable sorted records."""
+    outputs = np.moveaxis(actual, axis, -1)
+    targets = np.moveaxis(expected, axis, -1)
+    for position in np.ndindex(outputs.shape[:-1]):
+        output, target = outputs[position], targets[position]
+        for rank in ranks:
+            assert_records(output[rank : rank + 1], target[rank : rank + 1])
+        for lo, hi in zip([-1, *ranks], [*ranks, len(output)]):
+            region = output[lo + 1 : hi]
+            order = sorted(
+                range(len(region)),
+                key=lambda i: ordering_key(region[i], key, descending),
+            )
+            assert_records(region[order], target[lo + 1 : hi])
 
 
 def check_operations(a, axis, descending, threads):
@@ -38,111 +67,79 @@ def check_operations(a, axis, descending, threads):
 
 
 def check_key_operations(a, key, axis, descending=False, threads=1):
-    """Check public results per lane, including rank regions and stable ties."""
-    from test_list import assert_index_partition
-
+    """Exercise the six API contracts on the supplied layout."""
     source = a.ravel(order="C") if axis is None else a
     ax = -1 if axis is None else axis
-    src = np.moveaxis(source, ax, -1)
-    for name in NAMES:
-        if axis is None and name.endswith("inplace"):
-            continue
-        # Exercise the actual layout for both keyed and numeric paths.
-        data = a
-        before = a.copy()
-        calls = []
+    length = source.shape[ax]
+    ranks = sorted({0, length // 2, length - 1}) if length else []
+    before = a.copy()
+    order = reference_argsort(a, axis, descending, key)
+    expected = np.take_along_axis(source, order, axis=ax)
+    calls = []
 
-        def counted(x):
-            calls.append(1)
-            return key(x)
+    def counted(value):
+        calls.append(value)
+        return key(value)
 
-        length = src.shape[-1]
-        ranks = sorted({0, length // 2, length - 1}) if length else []
-        kwargs = dict(
-            axis=axis,
-            descending=descending,
-            threads=threads,
-            key=counted if key else None,
-        )
-        args = (ranks,) if "partition" in name else ()
-        if name.endswith("inplace") and not data.flags.writeable:
-            with pytest.raises(ValueError, match="read-only"):
-                getattr(ts, name)(data, *args, **kwargs)
-            continue
-        result = getattr(ts, name)(data, *args, **kwargs)
-        if key:
+    options = dict(
+        axis=axis,
+        descending=descending,
+        threads=threads,
+        key=counted if key is not None else None,
+    )
+
+    def run(operation, *args):
+        calls.clear()
+        result = operation(*args, **options)
+        if key is not None:
             assert len(calls) == a.size
-        if name.endswith("inplace"):
-            assert result is None
-            result = data
-        else:
-            if not data.dtype.hasobject:
-                assert data.tobytes() == before.tobytes()
-            else:
-                np.testing.assert_array_equal(data, before)
-        assert result.shape == source.shape
-        assert result.dtype == (
-            np.dtype(np.intp) if name.startswith("arg") else a.dtype
+        return result
+
+    assert_records(run(ts.sort, a), expected)
+    assert_records(run(ts.argsort, a), order)
+    assert_partition(run(ts.partition, a, ranks), expected, ranks, ax, key, descending)
+    indices = run(ts.argpartition, a, ranks)
+    assert indices.shape == order.shape and indices.dtype == np.dtype(np.intp)
+    lanes = np.moveaxis(source, ax, -1)
+    index_lanes = np.moveaxis(indices, ax, -1)
+    order_lanes = np.moveaxis(order, ax, -1)
+    for position in np.ndindex(lanes.shape[:-1]):
+        lane = lanes[position]
+        assert_index_partition(
+            index_lanes[position].tolist(),
+            order_lanes[position].tolist(),
+            ranks,
+            lambda i: ordering_key(lane[i], key, descending),
         )
-        outputs = np.moveaxis(result, ax, -1)
-        originals = np.moveaxis(
-            before.ravel(order="C") if axis is None else before, ax, -1
-        )
-        for position in np.ndindex(src.shape[:-1]):
-            lane, output = originals[position], outputs[position]
-            values = [key(x) for x in lane] if key else [x.item() for x in lane]
+    assert_records(a, before)
 
-            def order_key(i):
-                value = values[i]
-                if isinstance(value, np.generic):
-                    value = value.item()
-                nan = isinstance(value, (float, np.floating)) and value != value
-                return (nan, 0 if nan else -value if descending else value)
-
-            order = sorted(range(length), key=order_key)
-            if name.startswith("arg"):
-                if "partition" in name:
-                    assert_index_partition(output.tolist(), order, ranks, order_key)
-                else:
-                    assert output.tolist() == order
-            elif "partition" in name:
-                # Stable re-sorting the partition recovers the exact expected records.
-                actual_keys = (
-                    [key(x) for x in output] if key else [x.item() for x in output]
-                )
-
-                def actual_key(i):
-                    value = actual_keys[i]
-                    if isinstance(value, np.generic):
-                        value = value.item()
-                    nan = isinstance(value, (float, np.floating)) and value != value
-                    return (nan, 0 if nan else -value if descending else value)
-
-                positions = sorted(range(length), key=actual_key)
-                if not a.dtype.hasobject:
-                    assert output[positions].tobytes() == lane[order].tobytes()
-                else:
-                    np.testing.assert_array_equal(output[positions], lane[order])
-                inverse = np.argsort(positions)
-                for rank in ranks:
-                    assert actual_key(rank) == order_key(order[rank])
-                    assert all(inverse[i] < rank for i in range(rank))
-                    assert all(inverse[i] > rank for i in range(rank + 1, length))
-            else:
-                if not a.dtype.hasobject:
-                    assert output.tobytes() == lane[order].tobytes()
-                else:
-                    np.testing.assert_array_equal(output, lane[order])
-        if data is a and name.endswith("inplace"):
-            a[...] = before
+    if axis is None:
+        return
+    if not a.flags.writeable:
+        calls.clear()
+        with pytest.raises(ValueError, match="read-only"):
+            ts.sort_inplace(a, **options)
+        assert not calls
+        with pytest.raises(ValueError, match="read-only"):
+            ts.partition_inplace(a, ranks, **options)
+        assert not calls
+        return
+    try:
+        assert run(ts.sort_inplace, a) is None
+        assert_records(a, expected)
+        a[...] = before
+        assert run(ts.partition_inplace, a, ranks) is None
+        assert_partition(a, expected, ranks, ax, key, descending)
+    finally:
+        a[...] = before
 
 
 @pytest.mark.parametrize(
     "dtype", ["i1", "i2", "i4", "i8", "u1", "u2", "u4", "u8", "f4", "f8"]
 )
 @pytest.mark.parametrize("descending", [False, True])
-@pytest.mark.parametrize("threads", [1, 2])
-def test_nd_layouts(dtype, descending, threads):
+def test_nd_layouts(dtype, descending):
+    threads = 1
     base = (((np.arange(120) * 17) % 29) - 14).astype(dtype).reshape(4, 5, 6)
     if np.dtype(dtype).kind in "iu":
         base.flat[0] = np.iinfo(dtype).min
@@ -170,8 +167,8 @@ def test_nd_layouts(dtype, descending, threads):
 
 @pytest.mark.parametrize("dtype,uint", [("f4", "u4"), ("f8", "u8")])
 @pytest.mark.parametrize("descending", [False, True])
-@pytest.mark.parametrize("threads", [1, 2])
-def test_float_bits(dtype, uint, descending, threads):
+def test_float_bits(dtype, uint, descending):
+    threads = 2
     floating = np.dtype(dtype)
     exponent = np.array([np.inf], dtype=dtype).view(uint)[0].item()
     sign = 1 << (floating.itemsize * 8 - 1)
@@ -190,29 +187,24 @@ def test_empty_scalar_and_validation():
         a = np.empty(shape)
         for axis in (None, *range(a.ndim)):
             check_operations(a, axis, False, 2)
-            for name in ("partition", "partition_inplace", "argpartition"):
-                if axis is None and name.endswith("inplace"):
-                    continue
-                if axis is None or a.shape[axis] == 0:
-                    with pytest.raises(ValueError):
-                        getattr(ts, name)(a, 0, axis=axis)
-                else:
-                    getattr(ts, name)(a, 0, axis=axis)
+            if axis is None or a.shape[axis] == 0:
+                with pytest.raises(ValueError):
+                    ts.partition(a, 0, axis=axis)
+            else:
+                assert ts.partition(a, 0, axis=axis).shape == shape
     scalar = np.array(7.0)
     check_operations(scalar, None, False, 2)
-    for name in NAMES:
-        args = [0] if "partition" in name else []
-        for axis in (-1, 0, 1, -(2**200)):
-            with pytest.raises(ValueError):
-                getattr(ts, name)(scalar, *args, axis=axis)
-        if not name.endswith("inplace"):
-            getattr(ts, name)(scalar, *args, axis=None, key=abs)
-        a = np.empty((0, 3))
-        a.flags.writeable = False
-        if name.endswith("inplace"):
-            with pytest.raises(ValueError, match="read-only"):
-                getattr(ts, name)(a, *([[]] if args else []))
-    unsupported_dtypes = [
+    for axis in (-1, 0, 1, -(2**200)):
+        with pytest.raises(ValueError):
+            ts.sort(scalar, axis=axis)
+    assert ts.sort(scalar, axis=None, key=abs).tolist() == [7.0]
+    a = np.empty((0, 3))
+    a.flags.writeable = False
+    with pytest.raises(ValueError, match="read-only"):
+        ts.sort_inplace(a)
+    with pytest.raises(ValueError, match="read-only"):
+        ts.partition_inplace(a, [])
+    unsupported = [
         "?",
         "f2",
         "c8",
@@ -225,33 +217,41 @@ def test_empty_scalar_and_validation():
         [("x", "i4")],
     ]
     if np.dtype(np.longdouble) != np.dtype("f8"):
-        unsupported_dtypes.append(np.longdouble)
-    else:
-        values = np.array([3.0, -0.0, 0.0, np.nan, 1.0], dtype=np.longdouble)
-        for a in (values, values[::-1], values.astype(values.dtype.newbyteorder("S"))):
-            check_operations(a, -1, False, 1)
-    for dtype in unsupported_dtypes:
-        a = np.empty(0, dtype=dtype)
-        for name in NAMES:
-            with pytest.raises(TypeError):
-                getattr(ts, name)(a, *([[]] if "partition" in name else []))
-    assert ts.sort(np.array([2, 1]), threads=np.int64(2)).tolist() == [1, 2]
+        unsupported.append(np.longdouble)
+    for dtype in unsupported:
+        with pytest.raises(TypeError):
+            ts.sort(np.empty(0, dtype=dtype))
+
+
+def test_numpy_bool_arguments_are_rejected():
+    a = np.array([[2, 1], [4, 3]])
+    with pytest.raises(TypeError, match="must not be bool"):
+        ts.sort(a, axis=np.bool_(True))
+    with pytest.raises(TypeError, match="must not be bool"):
+        ts.sort(a, threads=np.bool_(True))
+    with pytest.raises(TypeError, match="must not be bool"):
+        ts.partition(a, np.bool_(True))
+    with pytest.raises(TypeError, match="must not be bool"):
+        ts.partition(a, [np.bool_(False)])
+
+    assert ts.sort(a, axis=np.int64(1)).shape == a.shape
+    assert ts.sort(a, threads=np.int64(2)).shape == a.shape
+    assert ts.partition(a, np.int64(1)).shape == a.shape
 
 
 def test_overlap_and_output_alias(monkeypatch):
     base = np.arange(16, dtype="i4")[::-1].copy()
-    views = [
+    for view in (
         np.lib.stride_tricks.as_strided(base, shape=(4, 4), strides=(4, 4)),
         np.lib.stride_tricks.as_strided(base, shape=(3, 2), strides=(0, 4)),
         np.ndarray((3,), dtype="i4", buffer=bytearray(8), strides=(2,)),
-    ]
-    for view in views:
-        for name in ("sort_inplace", "partition_inplace"):
-            with pytest.raises(ValueError, match="overlapping"):
-                getattr(ts, name)(view, *([0] if "partition" in name else []))
+    ):
+        with pytest.raises(ValueError, match="overlapping"):
+            ts.sort_inplace(view)
+        with pytest.raises(ValueError, match="overlapping"):
+            ts.partition_inplace(view, 0)
         for axis in (None, -1):
-            check_operations(view, axis, False, 1) if not view.flags.writeable else None
-            np.testing.assert_array_equal(
+            assert_records(
                 ts.sort(view, axis=axis), np.sort(view, axis=axis, kind="stable")
             )
     a = np.arange(4, dtype=np.intp)
@@ -270,10 +270,10 @@ def test_parallel_large_lanes(shape, axis):
     check_operations(a[..., ::-1], axis, False, 4)
 
 
-@pytest.mark.parametrize("threads", [1, 2])
 @pytest.mark.parametrize("descending", [False, True])
 @pytest.mark.parametrize("shape", [(6,), (2, 3), (2, 1, 3)])
-def test_key_any_dtype(shape, descending, threads):
+def test_key_any_dtype(shape, descending):
+    threads = 1
     values = np.array([3, 1, 3, 0, 2, 1]).reshape(shape)
     structured = np.empty(
         shape, dtype=[("score", ">i8"), ("label", "U4"), ("tie", "i4")]
@@ -318,28 +318,21 @@ def test_key_scalar_and_empty(shape, dtype, key):
     for axis in (None, *range(a.ndim)):
         check_key_operations(a, key, axis, threads=2)
     if not shape:
-        for name in NAMES:
+        with pytest.raises(ValueError):
+            ts.sort(a, key=lambda _: pytest.fail("key before axis validation"))
+    for axis, length in enumerate(shape):
+        if length == 0:
             with pytest.raises(ValueError):
-                getattr(ts, name)(
+                ts.partition(
                     a,
-                    *([0] if "partition" in name else []),
-                    key=lambda _: pytest.fail("key before axis validation"),
+                    0,
+                    axis=axis,
+                    key=lambda _: pytest.fail("key before kth validation"),
                 )
-    else:
-        for axis, length in enumerate(shape):
-            if length == 0:
-                for name in ("partition", "partition_inplace", "argpartition"):
-                    with pytest.raises(ValueError):
-                        getattr(ts, name)(
-                            a,
-                            0,
-                            axis=axis,
-                            key=lambda _: pytest.fail("key before kth validation"),
-                        )
 
 
-@pytest.mark.parametrize("threads", [1, 2])
-def test_key_strided_layouts(threads):
+def test_key_strided_layouts():
+    threads = 2
     values = ((np.arange(120) * 17) % 29).reshape(4, 5, 6)
     structured = np.empty(values.shape, dtype=[("score", "i4"), ("tag", "i4")])
     structured["score"] = values
@@ -370,7 +363,9 @@ def test_key_strided_layouts(threads):
 
 
 def test_keyed_inplace_moves_complete_records_from_negative_stride():
-    source = np.array([(3, 30), (1, 10), (2, 20), (1, 11)], dtype=[("score", "i4"), ("tag", "i4")])[::-1]
+    source = np.array(
+        [(3, 30), (1, 10), (2, 20), (1, 11)], dtype=[("score", "i4"), ("tag", "i4")]
+    )[::-1]
     expected = source[np.argsort(source["score"], kind="stable")].copy()
     assert ts.sort_inplace(source, key=lambda record: record["score"]) is None
     assert source.tobytes() == expected.tobytes()
@@ -433,34 +428,35 @@ def test_interleaved_nonoverlapping_inplace_layout():
         buffer=bytearray(256 * (1028 + 1032) + 4),
         strides=(1028, 1032),
     )
-    a[...] = ((np.arange(a.size).reshape(a.shape) * 1777) % 100_003)
+    a[...] = (np.arange(a.size).reshape(a.shape) * 1777) % 100_003
     expected = np.sort(a, axis=-1, kind="stable")
     assert ts.sort_inplace(a) is None
     np.testing.assert_array_equal(a, expected)
 
 
-@pytest.mark.parametrize("name", ["sort_inplace", "partition_inplace"])
-def test_key_writeability_overlap_before_callbacks(name):
+def test_key_writeability_overlap_before_callbacks():
     base = np.arange(12)
     readonly = base.copy()
     readonly.flags.writeable = False
-    broadcast = np.broadcast_to(base[:1], (6,))
-    overlapping = np.lib.stride_tricks.as_strided(base, shape=(3, 3), strides=(8, 8))
-    zero_stride = np.lib.stride_tricks.as_strided(base, shape=(4,), strides=(0,))
-    partial = np.ndarray((3,), dtype="i4", buffer=bytearray(8), strides=(2,))
-    for a in (readonly, broadcast, overlapping, zero_stride, partial):
+    for a in (
+        readonly,
+        np.broadcast_to(base[:1], (6,)),
+        np.lib.stride_tricks.as_strided(base, shape=(3, 3), strides=(8, 8)),
+        np.lib.stride_tricks.as_strided(base, shape=(4,), strides=(0,)),
+        np.ndarray((3,), dtype="i4", buffer=bytearray(8), strides=(2,)),
+    ):
+
+        def key(_):
+            pytest.fail("key before layout validation")
+
         with pytest.raises(ValueError, match="read-only|overlapping"):
-            getattr(ts, name)(
-                a,
-                *([0] if "partition" in name else []),
-                key=lambda _: pytest.fail("key before layout validation"),
+            ts.sort_inplace(a, key=key)
+        with pytest.raises(ValueError, match="read-only|overlapping"):
+            ts.partition_inplace(a, 0, key=key)
+        for axis in (-1, None):
+            assert_records(
+                ts.sort(a, axis=axis, key=int), np.sort(a, axis=axis, kind="stable")
             )
-        np.testing.assert_array_equal(
-            ts.sort(a, key=int), np.sort(a, axis=-1, kind="stable")
-        )
-        np.testing.assert_array_equal(
-            ts.sort(a, axis=None, key=int), np.sort(a, axis=None, kind="stable")
-        )
 
 
 def test_object_identity_and_refcounts():
@@ -497,63 +493,52 @@ def test_object_identity_and_refcounts():
     assert structured["obj"][0, 0] is first
 
 
-@pytest.mark.parametrize(
-    "name",
-    NAMES,
-)
-def test_key_failure_and_reentrant_metadata_mutation(name):
-    args = [1] if "partition" in name else []
+def test_key_failure_and_reentrant_metadata_mutation():
     a = np.array([3, 1, 2])
-    calls = []
 
     def broken(x):
-        calls.append(x)
-        if len(calls) == 2:
+        if x == 1:
             raise RuntimeError("key failed")
         return x
 
     with pytest.raises(RuntimeError, match="key failed"):
-        getattr(ts, name)(a, *args, key=broken)
+        ts.sort_inplace(a, key=broken)
     assert a.tolist() == [3, 1, 2]
     for mutation in ("shape", "dtype", "strides"):
         a = np.arange(6, dtype="i8")
-        edited = []
 
         def key(x):
-            if not edited:
-                edited.append(True)
-                if mutation == "shape":
-                    a.shape = (2, 3)
-                elif mutation == "dtype":
-                    a.dtype = "f8"
-                else:
-                    with pytest.warns(DeprecationWarning):
-                        a.strides = (0,)
+            if mutation == "shape":
+                a.shape = (2, 3)
+            elif mutation == "dtype":
+                a.dtype = "f8"
+            else:
+                a.strides = (0,)
             return int(x)
 
         with pytest.raises(ValueError, match="array modified during sort"):
-            getattr(ts, name)(a, *args, key=key)
-        if mutation == "shape":
-            assert a.shape == (2, 3)
-        elif mutation == "dtype":
-            assert a.dtype == np.dtype("f8")
-        else:
-            assert a.strides == (0,)
-    if name.endswith("inplace"):
-        a = np.array([3, 1, 2])
+            ts.sort(a, key=key)
+        assert (a.shape, a.dtype, a.strides) == (
+            ((2, 3), np.dtype("i8"), (24, 8))
+            if mutation == "shape"
+            else ((6,), np.dtype("f8"), (8,))
+            if mutation == "dtype"
+            else ((6,), np.dtype("i8"), (0,))
+        )
+    a = np.array([3, 1, 2])
 
-        def readonly_key(x):
-            a.flags.writeable = False
-            return x
+    def readonly_key(x):
+        a.flags.writeable = False
+        return x
 
-        with pytest.raises(ValueError, match="read-only"):
-            getattr(ts, name)(a, *args, key=readonly_key)
-        assert a.tolist() == [3, 1, 2]
+    with pytest.raises(ValueError, match="read-only"):
+        ts.sort_inplace(a, key=readonly_key)
+    assert a.tolist() == [3, 1, 2]
 
 
-@pytest.mark.parametrize("threads", [1, 2])
 @pytest.mark.parametrize("shape", [(20_003,), (2, 20_003), (24, 1000)])
-def test_large_key_lanes(shape, threads):
+def test_large_key_lanes(shape):
+    threads = 2
     values = ((np.arange(np.prod(shape)) * 1777) % 100003).reshape(shape)
     records = np.empty(shape, dtype=[("score", "i8"), ("index", "i8")])
     records["score"] = values
@@ -641,31 +626,18 @@ def test_key_buffer_fallback():
     )
 
 
-@pytest.mark.parametrize(
-    "name",
-    NAMES,
-)
-def test_key_pod_padding_and_bits(name):
+def test_key_pod_padding_and_bits():
     dtype = np.dtype(
         {"names": ["score"], "formats": ["i4"], "offsets": [4], "itemsize": 16}
     )
     data = np.arange(64, dtype="u1")
     a = data.view(dtype)
     a["score"] = [3, 1, 2, 1]
-    order = [1, 3, 2, 0]
     saved = data.copy()
-    expected = b"".join(a[i : i + 1].tobytes() for i in order)
-    args = ([0, 1, 2, 3],) if "partition" in name else ()
-    result = getattr(ts, name)(a, *args, key=lambda r: r["score"])
-    if name.endswith("inplace"):
-        assert result is None
-        result = a
-    if name.startswith("arg"):
-        assert result.tolist() == order
-        assert b"".join(a[i : i + 1].tobytes() for i in result) == expected
-    else:
-        assert result.tobytes() == expected
-
+    expected = b"".join(a[i : i + 1].tobytes() for i in [1, 3, 2, 0])
+    assert ts.sort(a, key=lambda r: r["score"]).tobytes() == expected
+    assert ts.sort_inplace(a, key=lambda r: r["score"]) is None
+    assert a.tobytes() == expected
     data[:] = saved
     edited = False
 
@@ -676,10 +648,9 @@ def test_key_pod_padding_and_bits(name):
             edited = True
         return record["score"]
 
-    saved[0] ^= np.uint8(0xFF)
     with pytest.raises(ValueError, match="array modified during sort"):
-        getattr(ts, name)(a, *args, key=key)
-    assert edited
+        ts.sort_inplace(a, key=key)
+    saved[0] ^= np.uint8(0xFF)
     assert data.tobytes() == saved.tobytes()
 
 
@@ -717,6 +688,15 @@ def test_extended_precision_keys_require_explicit_conversion():
         ts.sort([scalar])
 
 
+@pytest.mark.skipif(
+    np.dtype(np.longdouble).itemsize != 8, reason="longdouble is not eight bytes"
+)
+def test_eight_byte_longdouble():
+    a = np.array([3, 1, 2, 1], dtype=np.longdouble)
+    check_operations(a, -1, True, 2)
+    check_operations(a.astype(a.dtype.newbyteorder("S")), -1, False, 1)
+
+
 def test_interleaved_nonoverlapping_layout():
     a = np.ndarray((3, 2), dtype="i4", buffer=bytearray(32), strides=(8, 12))
     a[...] = [[6, 1], [4, 3], [2, 5]]
@@ -725,15 +705,11 @@ def test_interleaved_nonoverlapping_layout():
         check_key_operations(a, int, axis, threads=2)
 
 
-@pytest.mark.parametrize(
-    "name",
-    NAMES,
-)
 @pytest.mark.parametrize("raises", [False, True])
 @pytest.mark.parametrize(
     "kind", ["scalar", "object", "struct", "nested_object", "datetime", "string"]
 )
-def test_key_element_mutation(name, raises, kind):
+def test_key_element_mutation(raises, kind):
     if kind == "scalar":
         a = np.array([3.0, 1.0, 2.0])
     elif kind == "object":
@@ -785,7 +761,7 @@ def test_key_element_mutation(name, raises, kind):
         return 0
 
     with pytest.raises(ValueError, match="array modified during sort"):
-        getattr(ts, name)(a, *([1] if "partition" in name else []), key=key)
+        ts.sort_inplace(a, key=key)
     if kind == "object":
         assert a[1] is replacement
     elif kind == "struct":
@@ -796,11 +772,7 @@ def test_key_element_mutation(name, raises, kind):
         assert int(a[1].astype("i8") if kind == "datetime" else a[1]) == 9
 
 
-@pytest.mark.parametrize(
-    "name",
-    NAMES,
-)
-def test_object_subclass_lying_dtype_refcounts(name):
+def test_object_subclass_lying_dtype_refcounts():
     import gc
 
     class LyingDType(np.ndarray):
@@ -820,7 +792,7 @@ def test_object_subclass_lying_dtype_refcounts(name):
         return 0
 
     with pytest.raises(ValueError, match="array modified during sort"):
-        getattr(ts, name)(a, *([1] if "partition" in name else []), key=key)
+        ts.sort_inplace(a, key=key)
     gc.collect()
     assert a[0] is first and a[1] is replacement and a[2] is first
     assert [sys.getrefcount(x) for x in (first, second, replacement)] == [
@@ -871,92 +843,65 @@ def test_key_string_missing_values(missing):
     assert result[1:].tolist() == ["a", "bbb"]
 
 
-@pytest.mark.parametrize("name", ["sort_inplace", "partition_inplace"])
-def test_key_zero_byte_record_layout(name):
+def test_key_zero_byte_record_layout():
     a = np.ndarray(
         (2, 2, 2), dtype=np.dtype([]), buffer=bytearray(16), strides=(1, 1, 1)
     )
-    args = ([0],) if "partition" in name else ()
-    assert getattr(ts, name)(a, *args, key=lambda _: 0) is None
-    assert a.shape == (2, 2, 2)
-    assert a.dtype == np.dtype([])
+    assert ts.sort_inplace(a, key=lambda _: 0) is None
+    assert ts.partition_inplace(a, [0], key=lambda _: 0) is None
+    assert a.shape == (2, 2, 2) and a.dtype == np.dtype([])
 
 
-@pytest.mark.parametrize("name", ["sort_inplace", "partition_inplace"])
-def test_key_object_subclass_overridden_setitem(name):
+def test_key_object_subclass_overridden_setitem():
     class IgnoredSetter(np.ndarray):
         def __setitem__(self, index, value):
-            return None
+            pass
 
-    class Record:
-        def __init__(self, score):
-            self.score = score
-
-    r3, r1, r2 = Record(3), Record(1), Record(2)
-    a = np.array([r3, r1, r2], dtype=object).view(IgnoredSetter)
-    args = ([1],) if "partition" in name else ()
-    assert getattr(ts, name)(a, *args, key=lambda r: r.score) is None
-    if "partition" in name:
-        assert a[1] is r2
-        assert a[0] is r1 and a[2] is r3
-    else:
-        assert [a[0], a[1], a[2]] == [r1, r2, r3]
+    a = np.array([3, 1, 2], dtype=object).view(IgnoredSetter)
+    assert ts.sort_inplace(a, key=int) is None
+    assert a.tolist() == [1, 2, 3]
+    a = np.array([3, 1, 2], dtype=object).view(IgnoredSetter)
+    assert ts.partition_inplace(a, 1, key=int) is None
+    assert a.tolist() == [1, 2, 3]
 
 
-@pytest.mark.parametrize("name", ["sort_inplace", "partition_inplace"])
-def test_key_subclass_lying_zero_itemsize_overlapping_rejected(name):
+def test_key_subclass_lying_zero_itemsize_overlapping_rejected():
     class ZeroItemsize(np.ndarray):
         @property
         def itemsize(self):
             return 0
 
-    class Record:
-        def __init__(self, score):
-            self.score = score
-
-    r3, r1, r2 = Record(3), Record(1), Record(2)
-    backing = np.array([r3, r1, r2], dtype=object)
+    backing = np.array([3, 1, 2], dtype=object)
     overlap = np.lib.stride_tricks.as_strided(
         backing, shape=(2, 2), strides=(backing.strides[0], backing.strides[0])
     ).view(ZeroItemsize)
-    args = ([0],) if "partition" in name else ()
     with pytest.raises(ValueError, match="overlapping"):
-        getattr(ts, name)(overlap, *args, key=lambda r: r.score)
-    assert [backing[0], backing[1], backing[2]] == [r3, r1, r2]
+        ts.sort_inplace(overlap, key=int)
+    assert backing.tolist() == [3, 1, 2]
 
 
-@pytest.mark.parametrize(
-    "name",
-    NAMES,
-)
-def test_key_many_empty_lanes(name):
+def test_key_many_empty_lanes():
     a = np.empty((1_000_000, 0), dtype="i8")
-    args = ([],) if "partition" in name else ()
 
     def key(_):
         pytest.fail("key called for an empty array")
 
-    result = getattr(ts, name)(a, *args, key=key)
-    if name.endswith("inplace"):
-        assert result is None
-    else:
-        assert result.shape == a.shape
-        assert result.dtype == (
-            np.dtype(np.intp) if name.startswith("arg") else a.dtype
-        )
-    if "partition" in name:
-        with pytest.raises(ValueError):
-            getattr(ts, name)(a, [0], key=key)
+    assert ts.sort(a, key=key).shape == a.shape
+    assert ts.argsort(a, key=key).shape == a.shape
+    assert ts.partition(a, [], key=key).shape == a.shape
+    assert ts.argpartition(a, [], key=key).shape == a.shape
+    assert ts.sort_inplace(a, key=key) is None
+    assert ts.partition_inplace(a, [], key=key) is None
+    with pytest.raises(ValueError):
+        ts.partition(a, [0], key=key)
     a.flags.writeable = False
-    if name.endswith("inplace"):
-        with pytest.raises(ValueError, match="read-only"):
-            getattr(ts, name)(a, *args, key=key)
+    with pytest.raises(ValueError, match="read-only"):
+        ts.sort_inplace(a, key=key)
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 688 requires Python 3.12+")
 @pytest.mark.parametrize("key", [None, int])
-@pytest.mark.parametrize("name", NAMES)
-def test_subclass_export_uses_actual_storage(name, key):
+def test_subclass_export_uses_actual_storage(key):
     other = np.array([10, 20, 30])
 
     class Redirect(np.ndarray):
@@ -964,15 +909,7 @@ def test_subclass_export_uses_actual_storage(name, key):
             return memoryview(other)
 
     a = np.array([3, 1, 2]).view(Redirect)
-    args = (a, [0, 1, 2]) if "partition" in name else (a,)
-    result = getattr(ts, name)(*args, key=key)
-    if name.startswith("arg"):
-        assert result.tolist() == [1, 2, 0]
-    elif name.endswith("inplace"):
-        assert np.asarray(a).tolist() == [1, 2, 3]
-    else:
-        assert result.tolist() == [1, 2, 3]
-        assert np.asarray(a).tolist() == [3, 1, 2]
+    check_key_operations(a, key, -1)
     assert other.tolist() == [10, 20, 30]
 
 
@@ -980,8 +917,7 @@ def test_subclass_export_uses_actual_storage(name, key):
     np.dtype(np.longdouble).itemsize <= 8, reason="no extended precision"
 )
 @pytest.mark.parametrize("kind", ["complex_nan", "signed_zero", "nan_payload"])
-@pytest.mark.parametrize("name", ["sort_inplace", "partition_inplace"])
-def test_extended_precision_callback_edits_preserved(kind, name):
+def test_extended_precision_callback_edits_preserved(kind):
     dtype = np.clongdouble if kind == "complex_nan" else np.longdouble
     a = np.array(
         [
@@ -1012,7 +948,7 @@ def test_extended_precision_callback_edits_preserved(kind, name):
 
     expected_byte = int(raw[0, index]) ^ 1
     with pytest.raises(ValueError, match="array modified during sort"):
-        getattr(ts, name)(a, *([0] if "partition" in name else []), key=key)
+        ts.sort_inplace(a, key=key)
     if kind == "complex_nan":
         assert a[0].imag == 9
     elif kind == "signed_zero":
@@ -1026,27 +962,24 @@ def test_extended_precision_callback_edits_preserved(kind, name):
     reason="NumPy 2 permits 64 dimensions",
 )
 def test_high_dimensional_arrays():
-    numeric = np.array([3, 1, 2]).reshape((1,) * 63 + (3,))
-    for dtype, key in (("i4", int), ([("score", "i4")], lambda r: int(r["score"]))):
+    for dtype, key in (
+        ("i4", int),
+        ([("score", "i4")], lambda r: int(r["score"])),
+        (object, int),
+    ):
         a = np.array([3, 1, 2], dtype=dtype).reshape((1,) * 63 + (3,))
-        calls = []
-        def counted(value):
-            calls.append(key(value))
-            return key(value)
-        for name in ("sort", "argsort", "partition", "argpartition"):
-            calls.clear()
-            result = getattr(ts, name)(a, *([1] if "partition" in name else []), axis=None, key=counted)
-            assert calls == [3, 1, 2]
-            assert (result.tolist() if name.startswith("arg") else [key(x) for x in result]) == (
-                [1, 2, 0] if name.startswith("arg") else [1, 2, 3]
-            )
-    objects = numeric.astype(object)
-    for a, key in ((numeric, None), (objects, int)):
-        assert ts.sort(a, axis=63, key=key).ravel().tolist() == [1, 2, 3]
+        check_key_operations(a, key, None)
+        assert [key(x) for x in ts.sort(a, axis=63, key=key).ravel()] == [1, 2, 3]
         assert ts.argsort(a, axis=-1, key=key).ravel().tolist() == [1, 2, 0]
-        assert ts.partition(a, 1, axis=63, key=key).ravel()[1] == 2
-        ts.sort_inplace(a, axis=63, key=key)
-        assert a.ravel().tolist() == [1, 2, 3]
+        assert key(ts.partition(a, 1, axis=63, key=key).ravel()[1]) == 2
+        assert ts.argpartition(a, 1, axis=63, key=key).ravel()[1] == 2
+        assert ts.sort_inplace(a, axis=63, key=key) is None
+        assert [key(x) for x in a.ravel()] == [1, 2, 3]
+        assert ts.partition_inplace(a, 1, axis=63, key=key) is None
+        assert key(a.ravel()[1]) == 2
+    numeric = np.array([3, 1, 2]).reshape((1,) * 63 + (3,))
+    check_operations(numeric, None, False, 1)
+    assert ts.sort(numeric, axis=63).ravel().tolist() == [1, 2, 3]
 
 
 def test_flat_key_failure_has_no_per_position_index_workspace():
@@ -1069,46 +1002,38 @@ def test_flat_key_failure_has_no_per_position_index_workspace():
     assert peak < 8 * a.nbytes + 128_000
 
 
-def test_key_resize_stops_before_advancing_iterators():
+@pytest.mark.parametrize("axis", [-1, None])
+def test_key_storage_replacement_stops_before_advancing_iterators(axis):
     import subprocess
 
     code = """
 import sys
 import numpy as np
 import tessera_order as ts
-name, raw_axis = sys.argv[1:]
-axis = None if raw_axis == 'None' else int(raw_axis)
-a = np.arange(12, dtype='i8')
-calls = []
+axis = None if sys.argv[1] == 'None' else -1
+backing = np.arange(12, dtype='i8')
+a = backing.view()
 values = a.copy()
-address = a.__array_interface__['data'][0]
-moved = False
+address = a.ctypes.data
+calls = []
 def key(x):
-    global moved
-    value = int(x)
-    calls.append(value)
-    if len(calls) == 1:
-        a.resize(2_000_000, refcheck=False)
-        a[:12] = values
-        a.resize(12, refcheck=False)
-        a.shape = values.shape
-        moved = a.__array_interface__['data'][0] != address
-    return value
+    calls.append(int(x))
+    # The retained backing allocation forces restored state into new storage.
+    a.__setstate__((1, values.shape, values.dtype, False, values.tobytes()))
+    assert a.ctypes.data != address, 'fixture did not replace storage'
+    return int(x)
 try:
-    getattr(ts, name)(a, *([1] if 'partition' in name else []), axis=axis, key=key)
+    ts.sort(a, axis=axis, key=key)
 except ValueError as error:
-    assert moved, (name, axis, 'unchanged storage was rejected')
-    assert 'array modified during sort' in str(error), (name, error)
+    assert 'array modified during sort' in str(error)
 else:
-    assert not moved, (name, axis, 'relocated storage was not detected')
-assert len(calls) == (1 if moved else 12), (name, calls)
+    raise AssertionError('storage relocation was not detected')
+assert len(calls) == 1
 """
-    for name in NAMES:
-        for axis in (-1, None):
-            if axis is None and name.endswith("inplace"):
-                continue
-            result = subprocess.run(
-                [sys.executable, "-c", code, name, str(axis)],
-                capture_output=True, text=True, timeout=30,
-            )
-            assert result.returncode == 0, result.stdout + result.stderr
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(axis)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

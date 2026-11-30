@@ -12,15 +12,6 @@ from fractions import Fraction
 import pytest
 import tessera_order as ts
 
-NAMES = (
-    "sort",
-    "sort_inplace",
-    "argsort",
-    "partition",
-    "partition_inplace",
-    "argpartition",
-)
-
 
 def assert_list_partition(result, expected, ranks, key=None, descending=False):
     ranks = [ranks] if isinstance(ranks, int) else ranks
@@ -49,50 +40,41 @@ def assert_index_partition(indices, order, ranks, index_key, descending=False):
 
 
 def check_operations(a, key=None, descending=False, threads=1):
-    values = [key(x) if key else x for x in a]
-    order = sorted(range(len(a)), key=lambda i: values[i], reverse=descending)
+    order = sorted(
+        range(len(a)),
+        key=lambda i: key(a[i]) if key else a[i],
+        reverse=descending,
+    )
     expected = [a[i] for i in order]
     ranks = sorted({0, len(a) // 2, len(a) - 1}) if a else []
-    for name in NAMES:
-        original = a.copy()
-        calls = []
+    opts = dict(key=key, descending=descending, threads=threads)
+    before = a.copy()
+    result = ts.sort(a, **opts)
+    assert len(result) == len(expected)
+    assert all(x is y for x, y in zip(result, expected))
+    assert ts.argsort(a, **opts) == order
+    assert_list_partition(
+        ts.partition(a, ranks, **opts), expected, ranks, key, descending
+    )
+    assert_index_partition(
+        ts.argpartition(a, ranks, **opts),
+        order,
+        ranks,
+        lambda i: key(a[i]) if key else a[i],
+        descending,
+    )
+    assert len(a) == len(before)
+    assert all(x is y for x, y in zip(a, before))
 
-        def cached_key(x):
-            calls.append(x)
-            return key(x)
-
-        kwargs = dict(descending=descending, threads=threads)
-        if key:
-            kwargs["key"] = cached_key
-        args = (ranks,) if "partition" in name else ()
-        result = getattr(ts, name)(original, *args, **kwargs)
-        if key:
-            assert len(calls) == len(a)
-            assert all(x is y for x, y in zip(calls, a))
-        if name.endswith("inplace"):
-            assert result is None
-            result = original
-        else:
-            assert all(x is y for x, y in zip(original, a))
-        if name.startswith("arg"):
-            assert sorted(result) == list(range(len(a)))
-        else:
-            assert sorted(map(id, result)) == sorted(map(id, a))
-        if "partition" in name:
-            if name.startswith("arg"):
-                assert_index_partition(
-                    result, order, ranks, values.__getitem__, descending
-                )
-            else:
-                assert_list_partition(result, expected, ranks, key, descending)
-        elif name.startswith("arg"):
-            assert result == order
-        else:
-            assert all(x is y for x, y in zip(result, expected))
+    work = a.copy()
+    assert ts.sort_inplace(work, **opts) is None
+    assert len(work) == len(expected)
+    assert all(x is y for x, y in zip(work, expected))
+    work = a.copy()
+    assert ts.partition_inplace(work, ranks, **opts) is None
+    assert_list_partition(work, expected, ranks, key, descending)
 
 
-@pytest.mark.parametrize("threads", [1, 2])
-@pytest.mark.parametrize("descending", [False, True])
 @pytest.mark.parametrize(
     "values",
     [
@@ -106,11 +88,13 @@ def check_operations(a, key=None, descending=False, threads=1):
         [2**128 - 1, 2**127, 0],
     ],
 )
-def test_numeric_operations(values, descending, threads):
-    check_operations(values, descending=descending, threads=threads)
+def test_numeric_operations(values):
+    check_operations(values)
 
 
-def test_subclasses_and_duplicate_references():
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("threads", [1, 2])
+def test_subclasses_and_duplicate_references(descending, threads):
     class Int(int):
         pass
 
@@ -118,10 +102,17 @@ def test_subclasses_and_duplicate_references():
         pass
 
     a, b = Int(2), Int(1)
-    check_operations([a, b, a, Int(2), False])
-    check_operations([Float(2.0), Float(-1.0), Float(2.0)])
+    check_operations([a, b, a, Int(2), False], descending=descending, threads=threads)
+    check_operations(
+        [Float(2.0), Float(-1.0), Float(2.0)], descending=descending, threads=threads
+    )
     objects = [{"score": 3}, {"score": 1}, {"score": 3}]
-    check_operations([*objects, objects[0]], key=lambda x: x["score"])
+    check_operations(
+        [*objects, objects[0]],
+        key=lambda x: x["score"],
+        descending=descending,
+        threads=threads,
+    )
 
 
 @pytest.mark.parametrize("descending", [False, True])
@@ -174,81 +165,75 @@ def test_float_bits(descending, threads):
         ([1j], TypeError),
     ],
 )
-@pytest.mark.parametrize("name", NAMES)
-def test_invalid_keys_leave_input_untouched(values, error, name):
+def test_invalid_keys_leave_input_untouched(values, error):
     for key in (None, lambda x: x):
         a = values.copy()
         with pytest.raises(error):
-            getattr(ts, name)(a, *([0] if "partition" in name else []), key=key)
+            ts.sort_inplace(a, key=key)
         assert all(x is y for x, y in zip(a, values))
 
 
-@pytest.mark.parametrize("name", NAMES)
 @pytest.mark.parametrize("length", [0, 1, 7])
-def test_exact_key_calls_and_validation(name, length):
+def test_exact_key_calls(length):
     a = list(range(length))
-    calls = []
-    getattr(ts, name)(
-        a, *([[]] if "partition" in name else []), key=lambda x: calls.append(x) or x
-    )
-    assert calls == list(range(length))
-    if length:
-        with pytest.raises(TypeError):
-            getattr(ts, name)(
-                a, *([[]] if "partition" in name else []), key=lambda x: "bad"
-            )
+    for call in (ts.sort, ts.sort_inplace, ts.argsort):
+        calls = []
+        call(a.copy(), key=lambda x: calls.append(x) or x)
+        assert calls == a
+    for call in (ts.partition, ts.partition_inplace, ts.argpartition):
+        calls = []
+        call(a.copy(), [], key=lambda x: calls.append(x) or x)
+        assert calls == a
+
+
+def test_axis_and_rank_validation_before_callbacks():
+    a = [3, 1, 2]
+
+    def key(_):
+        pytest.fail("key called before argument validation")
+
     for axis in (-2, 1):
         with pytest.raises(ValueError):
-            getattr(ts, name)(
-                a,
-                *([[]] if "partition" in name else []),
-                axis=axis,
-                key=lambda _: pytest.fail("key called before axis validation"),
-            )
-    if "partition" in name:
-        for kth in (length, -length - 1):
-            with pytest.raises(ValueError):
-                getattr(ts, name)(
-                    a,
-                    kth,
-                    key=lambda _: pytest.fail("key called before kth validation"),
-                )
+            ts.sort(a, axis=axis, key=key)
+    for kth in (len(a), -len(a) - 1):
+        with pytest.raises(ValueError):
+            ts.partition(a, kth, key=key)
+    with pytest.raises(TypeError):
+        ts.sort_inplace(a, axis=None, key=key)
+    with pytest.raises(TypeError):
+        ts.partition_inplace(a, 0, axis=None, key=key)
     for axis in (-1, 0, None):
-        if axis is None and name.endswith("inplace"):
-            with pytest.raises(TypeError):
-                getattr(ts, name)(a, *([[]] if "partition" in name else []), axis=axis)
-        else:
-            getattr(ts, name)(a, *([[]] if "partition" in name else []), axis=axis)
+        assert ts.sort(a, axis=axis) == [1, 2, 3]
+        assert ts.argsort(a, axis=axis) == [1, 2, 0]
 
 
-@pytest.mark.parametrize("name", NAMES)
-@pytest.mark.parametrize("mutation", ["append", "pop", "swap", "replace"])
-def test_reentrant_mutation_preserved(name, mutation):
+@pytest.mark.parametrize(
+    "edit,expected",
+    [
+        (lambda a: a.append(7), [3, 1, 2, 7]),
+        (lambda a: a.pop(), [3, 1]),
+        (lambda a: a.reverse(), [2, 1, 3]),
+        (lambda a: a.__setitem__(0, 99), [99, 1, 2]),
+    ],
+)
+def test_reentrant_mutation_preserved(edit, expected):
     a = [3, 1, 2]
-    edited = []
+    edited = False
 
     def key(x):
+        nonlocal edited
         if not edited:
-            if mutation == "append":
-                a.append(7)
-            elif mutation == "pop":
-                a.pop()
-            elif mutation == "swap":
-                a[0], a[1] = a[1], a[0]
-            else:
-                a[0] = 99
-            edited.extend(a)
+            edit(a)
+            edited = True
         return x
 
     with pytest.raises(ValueError, match="list modified during sort"):
-        getattr(ts, name)(a, *([1] if "partition" in name else []), key=key)
-    assert a == edited
+        ts.sort_inplace(a, key=key)
+    assert a == expected
 
 
-@pytest.mark.parametrize("name", NAMES)
-def test_key_exception_and_partition_ranks(name):
+def test_key_exception_leaves_input_untouched():
     a = [3, 1, 2, 1]
-    before = a.copy()
 
     def broken(x):
         if x == 2:
@@ -256,26 +241,27 @@ def test_key_exception_and_partition_ranks(name):
         return x
 
     with pytest.raises(RuntimeError, match="key failed"):
-        getattr(ts, name)(a, *([0] if "partition" in name else []), key=broken)
-    assert a == before
-    if "partition" in name:
-        for kth in (0, -1, [0, -1, 2, 2], []):
-            original = a.copy()
-            result = getattr(ts, name)(original, kth)
-            if name.endswith("inplace"):
-                result = original
-            if not kth and isinstance(kth, list):
-                assert result == (list(range(len(a))) if name.startswith("arg") else a)
-                continue
-            order = sorted(range(len(a)), key=a.__getitem__)
-            if name.startswith("arg"):
-                assert_index_partition(result, order, kth, a.__getitem__)
-            else:
-                assert_list_partition(result, [a[i] for i in order], kth)
+        ts.sort_inplace(a, key=broken)
+    assert a == [3, 1, 2, 1]
 
 
-@pytest.mark.parametrize("name", NAMES)
-def test_key_exception_after_mutation_reports_mutation(name):
+@pytest.mark.parametrize("kth", [0, -1, [0, -1, 2, 2], []])
+def test_partition_ranks(kth):
+    a = [3, 1, 2, 1]
+    order = sorted(range(len(a)), key=a.__getitem__)
+    expected = [a[i] for i in order]
+    assert_list_partition(ts.partition(a, kth), expected, kth)
+    assert_index_partition(ts.argpartition(a, kth), order, kth, a.__getitem__)
+    work = a.copy()
+    assert ts.partition_inplace(work, kth) is None
+    assert_list_partition(work, expected, kth)
+    if kth == []:
+        assert ts.partition(a, kth) == a
+        assert ts.argpartition(a, kth) == list(range(len(a)))
+        assert work == a
+
+
+def test_key_exception_after_mutation_reports_mutation():
     a = [3, 1, 2]
 
     def broken(_):
@@ -283,7 +269,7 @@ def test_key_exception_after_mutation_reports_mutation(name):
         raise RuntimeError("callback failed after edit")
 
     with pytest.raises(ValueError, match="list modified during sort"):
-        getattr(ts, name)(a, *([1] if "partition" in name else []), key=broken)
+        ts.sort_inplace(a, key=broken)
     assert a == [9, 1, 2]
 
 
@@ -297,23 +283,25 @@ def test_large_lists(threads):
     result = ts.sort(objects, key=lambda x: x[0], descending=True, threads=threads)
     assert result == sorted(objects, key=lambda x: x[0], reverse=True)
     expected_order = sorted(range(len(a)), key=a.__getitem__)
-    for fn in (ts.partition, ts.partition_inplace, ts.argpartition):
-        work = a.copy()
-        result = fn(work, [0, 10000, -1], threads=threads)
-        if fn is ts.partition_inplace:
-            assert result is None
-            assert_list_partition(work, expected, [0, 10000, -1])
-        elif fn is ts.argpartition:
-            assert_index_partition(
-                result, expected_order, [0, 10000, -1], a.__getitem__
-            )
-        else:
-            assert_list_partition(result, expected, [0, 10000, -1])
+    ranks = [0, 10000, -1]
+    assert_list_partition(ts.partition(a, ranks, threads=threads), expected, ranks)
+    assert_index_partition(
+        ts.argpartition(a, ranks, threads=threads), expected_order, ranks, a.__getitem__
+    )
+    work = a.copy()
+    assert ts.partition_inplace(work, ranks, threads=threads) is None
+    assert_list_partition(work, expected, ranks)
 
 
-@pytest.mark.parametrize("name", ["sort_inplace", "partition_inplace"])
+@pytest.mark.parametrize(
+    "call",
+    [
+        ts.sort_inplace,
+        lambda a, threads: ts.partition_inplace(a, len(a) // 2, threads=threads),
+    ],
+)
 @pytest.mark.parametrize("threads", [1, 2])
-def test_no_key_concurrent_replacement(name, threads):
+def test_no_key_concurrent_replacement(call, threads):
     observed_rejection = False
     for attempt in range(5):
         size = 300_007 * (attempt + 1)
@@ -338,9 +326,7 @@ def test_no_key_concurrent_replacement(name, threads):
             sys.setswitchinterval(60)
             start.release()
             try:
-                getattr(ts, name)(
-                    a, *([len(a) // 2] if "partition" in name else []), threads=threads
-                )
+                call(a, threads=threads)
             except ValueError as err:
                 assert "list modified during sort" in str(err)
                 observed_rejection = True

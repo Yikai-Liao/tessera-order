@@ -11,6 +11,16 @@ use args::Axis;
 use containers::{Output, Request};
 use pool::Threads;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
+
+fn loaded_numpy(py: Python<'_>) -> PyResult<Option<Bound<'_, PyAny>>> {
+    Ok(py
+        .import("sys")?
+        .getattr("modules")?
+        .cast::<PyDict>()?
+        .get_item("numpy")?
+        .filter(|np| !np.is_none()))
+}
 
 // PyO3 extractors take one argument; the entry point supplies the None policy.
 fn axis_arg<const ALLOW_NONE: bool>(obj: &Bound<'_, PyAny>) -> PyResult<Axis> {

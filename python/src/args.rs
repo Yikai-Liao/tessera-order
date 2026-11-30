@@ -144,9 +144,16 @@ pub(crate) fn normalize_kth(raw: &RawKth, len: usize) -> PyResult<Vec<usize>> {
 }
 
 fn reject_bool(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<()> {
-    if obj.is_instance_of::<PyBool>() {
+    if obj.is_instance_of::<PyBool>() || is_numpy_bool(obj)? {
         Err(PyTypeError::new_err(format!("{name} must not be bool")))
     } else {
         Ok(())
     }
+}
+
+fn is_numpy_bool(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let Some(numpy) = crate::loaded_numpy(obj.py())? else {
+        return Ok(false);
+    };
+    obj.is_instance(&numpy.getattr("bool_")?)
 }

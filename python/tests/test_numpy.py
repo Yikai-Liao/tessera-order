@@ -1049,6 +1049,26 @@ def test_high_dimensional_arrays():
         assert a.ravel().tolist() == [1, 2, 3]
 
 
+def test_flat_key_failure_has_no_per_position_index_workspace():
+    import tracemalloc
+
+    a = np.zeros(100_000, dtype="i1")
+
+    def fail(_):
+        raise RuntimeError("stop before ordering")
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(RuntimeError, match="stop before ordering"):
+            ts.sort(a, axis=None, key=fail)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    # Allow snapshots and byte comparisons; retaining a tuple and Python int
+    # per position costs over 30 bytes/record before the first callback.
+    assert peak < 8 * a.nbytes + 128_000
+
+
 def test_key_resize_cannot_advance_stale_iterators():
     import subprocess
 

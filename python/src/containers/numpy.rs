@@ -104,8 +104,26 @@ fn writable(a: &Bound<'_, PyAny>, np: &Bound<'_, PyAny>) -> PyResult<()> {
     Ok(())
 }
 
+/// Stream C-order coordinates without retaining per-position indices or a view
+/// of storage that callbacks may resize. `ndindex` materializes axis ranges in
+/// `NumPy` 2.5; `nditer` over a broadcast scalar keeps only dimensional state.
+fn coordinates<'py>(
+    np: &Bound<'py, PyAny>,
+    shape: &[usize],
+) -> PyResult<impl Iterator<Item = PyResult<Bound<'py, PyAny>>> + 'py> {
+    let dummy = np
+        .getattr("broadcast_to")?
+        .call1((0, PyTuple::new(np.py(), shape)?))?;
+    let kwargs = PyDict::new(np.py());
+    kwargs.set_item("flags", ["multi_index", "zerosize_ok"])?;
+    kwargs.set_item("order", "C")?;
+    let iterator = np.getattr("nditer")?.call((dummy,), Some(&kwargs))?;
+    Ok(iterator
+        .try_iter()?
+        .map(move |value| value.and_then(|_| iterator.getattr("multi_index"))))
+}
+
 /// Move the selected axis last; basic indexing then exposes one native lane.
-/// `ndindex` avoids a separate Rust shape/stride interpreter.
 fn lanes<'py>(
     a: &Bound<'py, PyAny>,
     np: &Bound<'py, PyAny>,
@@ -116,10 +134,7 @@ fn lanes<'py>(
     };
     let moved = np.getattr("moveaxis")?.call1((a, axis, -1))?;
     let shape = moved.cast::<PyUntypedArray>()?.shape().to_vec();
-    let indices = np
-        .getattr("ndindex")?
-        .call1((PyTuple::new(a.py(), &shape[..shape.len() - 1])?,))?
-        .try_iter()?;
+    let indices = coordinates(np, &shape[..shape.len() - 1])?;
     Ok(Box::new(indices.map(move |index| moved.get_item(index?))))
 }
 
@@ -235,10 +250,7 @@ pub(super) fn execute(
             let lane = lane?;
             let mut values: Box<dyn Iterator<Item = PyResult<Bound<'_, PyAny>>>> = if axis.is_none()
             {
-                let indices = np
-                    .getattr("ndindex")?
-                    .call1((PyTuple::new(py, &shape)?,))?
-                    .try_iter()?;
+                let indices = coordinates(np, &shape)?;
                 Box::new(indices.map(move |index| lane.get_item(index?)))
             } else {
                 Box::new(lane.try_iter()?)

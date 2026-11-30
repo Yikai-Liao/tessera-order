@@ -54,10 +54,33 @@ jobs:
         with:
           name: python-release-notes
           path: ${{ runner.temp }}/release-notes
-      - uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          skip-existing: true
-      - name: Create Python release
+      - name: Check existing PyPI files before retrying publication
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.request import urlopen
+
+          version = os.environ["GITHUB_REF_NAME"].removeprefix("python/v")
+          artifacts = {path.name: path for path in Path("dist").iterdir() if path.is_file()}
+          try:
+              with urlopen(f"https://pypi.org/pypi/tessera-order/{version}/json") as response:
+                  published = json.load(response)["urls"]
+          except HTTPError as error:
+              if error.code != 404:
+                  raise
+              published = []
+          for entry in published:
+              artifact = artifacts.get(entry["filename"])
+              if artifact is None:
+                  raise SystemExit(f"{entry['filename']} exists on PyPI but is missing from this build; reuse the original tested artifacts or publish a new version")
+              with urlopen(entry["url"]) as response:
+                  if response.read() != artifact.read_bytes():
+                      raise SystemExit(f"{artifact.name} differs from PyPI; reuse the original tested artifacts or publish a new version")
+          PY
+      - name: Prepare Python release assets
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
@@ -73,11 +96,25 @@ jobs:
 
           while IFS= read -r -d '' artifact; do
             name="${artifact##*/}"
-            if ! jq -e --arg name "$name" '.assets | any(.name == $name and .state == "uploaded")' <<< "$release" >/dev/null; then
+            if jq -e --arg name "$name" '.assets | any(.name == $name and .state == "uploaded")' <<< "$release" >/dev/null; then
+              existing="$RUNNER_TEMP/python-release-existing"
+              mkdir -p "$existing"
+              gh release download "$RELEASE_TAG" --pattern "$name" --dir "$existing" --clobber
+              cmp "$artifact" "$existing/$name" || { echo "$name differs from GitHub; reuse the original tested artifacts or publish a new version" >&2; exit 1; }
+              rm "$existing/$name"
+            else
               gh release upload "$RELEASE_TAG" "$artifact" --clobber
             fi
           done < <(find dist -maxdepth 1 -type f -print0)
-
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+      - name: Publish Python release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          release="$(gh release view "$RELEASE_TAG" --json isDraft)"
           if jq -e '.isDraft' <<< "$release" >/dev/null; then
             gh release edit "$RELEASE_TAG" --draft=false --latest=false
           fi

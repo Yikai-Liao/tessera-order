@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package engine
+
+import (
+	"slices"
+	"testing"
+)
+
+func TestOrderConfirmationPreservesDirectionAndTies(t *testing.T) {
+	direct := testDirect[uint64]()
+	keyed := testKeyed[uint64, uint64](func(key *uint64) uint64 { return *key })
+	for length, combinations := 1, 3; length <= 6; length, combinations = length+1, combinations*3 {
+		values := make([]uint64, length)
+		for encoded := range combinations {
+			for i := range values {
+				values[i], encoded = uint64(encoded%3), encoded/3
+			}
+			want := unordered
+			if slices.IsSorted(values) {
+				want = ascending
+			} else {
+				down, strict := true, true
+				for i := 1; i < len(values); i++ {
+					down = down && values[i] <= values[i-1]
+					strict = strict && values[i] < values[i-1]
+				}
+				if down {
+					want = descendingTies
+					if strict {
+						want = descendingStrict
+					}
+				}
+			}
+			if confirmOrder(values, &direct) != want || confirmOrder(values, &keyed) != want {
+				t.Fatalf("order for %v = %v, want %v", values, confirmOrder(values, &direct), want)
+			}
+		}
+	}
+}
+
+func TestVariationRespectsCandidateAndLateBits(t *testing.T) {
+	e := testDirect[Uint128]()
+	narrow := testDirect[uint8]()
+	for _, length := range []int{1, 64, 65, 192, 193, 1025} {
+		keys := make([]Uint128, length)
+		bytes := make([]uint8, length)
+		for i := range keys {
+			keys[i] = Uint128{Lo: 7}
+			bytes[i] = 17
+		}
+		keys[length-1].Hi = 1 << 63
+		for _, candidate := range []Uint128{{}, {Lo: 255}, lowMask(128)} {
+			want := keys[0].xor(keys[length-1]).and(candidate)
+			if got := scanVarying(keys, candidate, &e); got != want {
+				t.Fatalf("length %d, candidate %v, got %v want %v", length, candidate, got, want)
+			}
+		}
+		if got := scanVarying(bytes, lowMask(8), &narrow); got != (Uint128{}) {
+			t.Fatal(got)
+		}
+	}
+	d := testDirect[uint64]()
+	if got := scanVarying([]uint64{0, ^uint64(0)}, lowMask(8), &d); got != lowMask(8) {
+		t.Fatal(got)
+	}
+}
+
+func TestOneSidedCutPreservesStablePrefixAndOutlier(t *testing.T) {
+	const length = 65536
+	type row struct {
+		id  int
+		key uint64
+	}
+	rows := make([]row, length)
+	for i := range rows {
+		rows[i].id = i
+	}
+	rows[2].key = 7
+	e := testKeyed[row, uint64](func(r *row) uint64 {
+		return r.key
+	})
+	refine(rows, &e, 4, tileBytes)
+	for i, id := range []int{0, 1, 3, 4, 5} {
+		if rows[i].id != id {
+			t.Fatalf("row %d has id %d", i, rows[i].id)
+		}
+	}
+	next, outliers := 6, 0
+	for _, r := range rows[5:] {
+		if r.id == 2 {
+			if r.key != 7 {
+				t.Fatal(r)
+			}
+			outliers++
+			continue
+		}
+		if r.id != next || r.key != 0 {
+			t.Fatal(r, next)
+		}
+		next++
+	}
+	if next != length || outliers != 1 {
+		t.Fatal(next, outliers)
+	}
+}
+
+func TestEndpointAndOneSidedCutsPreserveStablePositions(t *testing.T) {
+	cases := [][]uint8{{5, 5, 9, 1, 9, 1, 5, 5}, {5, 6, 9, 1, 9, 1, 6, 5}, {1, 6, 3, 7, 3, 4, 3, 6, 3, 9, 3}, {7, 1, 7, 4, 7, 6, 7, 3, 7, 4, 9}}
+	for c, keys := range cases {
+		ranks := []int{0, len(keys) - 1}
+		if c >= 2 {
+			ranks = []int{4}
+		}
+		if c == 3 {
+			ranks = []int{6}
+		}
+		e := testKeyed[int, uint8](func(id *int) uint8 { return keys[*id] })
+		compare := func(a, b int) int { return int(keys[a]) - int(keys[b]) }
+		for _, rank := range ranks {
+			indices := make([]int, len(keys))
+			for i := range indices {
+				indices[i] = i
+			}
+			expected := slices.Clone(indices)
+			slices.SortStableFunc(expected, compare)
+			refine(indices, &e, rank, tileBytes)
+			if indices[rank] != expected[rank] {
+				t.Fatalf("keys %v rank %d output %v", keys, rank, indices)
+			}
+			slices.SortStableFunc(indices[:rank], compare)
+			slices.SortStableFunc(indices[rank+1:], compare)
+			if !slices.Equal(indices, expected) {
+				t.Fatalf("keys %v rank %d membership %v, expected %v", keys, rank, indices, expected)
+			}
+		}
+	}
+}
+
+func TestConfirmationChecksGroupBoundaries(t *testing.T) {
+	for length := 0; length <= 17; length++ {
+		for inverted := 0; inverted <= length; inverted++ {
+			rows := make([]ownedRow, length)
+			for i := range rows {
+				rows[i] = ownedRow{key: uint64(i/2 + 1), id: i}
+				if i == inverted {
+					rows[i].key = 0
+				}
+			}
+			for _, boundary := range []uint64{0, 10} {
+				want, previous := true, boundary
+				for _, row := range rows {
+					want = want && previous <= row.key
+					previous = row.key
+				}
+				e := testKeyed[ownedRow, uint64](func(row *ownedRow) uint64 {
+					return row.key
+				})
+				if got := confirmAscending(rows, &e, Uint128{Lo: boundary}); got != want {
+					t.Fatalf("length %d inversion %d boundary %d: got %v", length, inverted, boundary, got)
+				}
+			}
+		}
+	}
+}
+
+func TestSparseExceptionsAndRunsProjectStableMembership(t *testing.T) {
+	const length = 193
+	type wideRow struct {
+		id   *int
+		data [1024]byte
+	}
+	for _, kind := range []string{"ordered", "swapped", "dominant"} {
+		keys := make([]uint64, length)
+		for i := range keys {
+			keys[i] = uint64(i / 3)
+			if kind == "dominant" {
+				switch {
+				case i%11 == 0:
+					keys[i] = uint64(i/11) % 2
+				case i%7 == 0:
+					keys[i] = 3 + uint64(i/7)%2
+				default:
+					keys[i] = 2
+				}
+			}
+		}
+		if kind == "swapped" {
+			rotateLeft(keys[:length/2], length/2-1)
+			rotateLeft(keys[length/2:], 1)
+		}
+		compare := func(a, b wideRow) int { return compareKey(Uint128{Lo: keys[*a.id]}, Uint128{Lo: keys[*b.id]}) }
+		for _, rank := range []int{allRanks, 0, 5, 18, 93, 167, 180, length - 1} {
+			rows := make([]wideRow, length)
+			for i := range rows {
+				id := i
+				rows[i].id = &id
+			}
+			want := slices.Clone(rows)
+			slices.SortStableFunc(want, compare)
+			e := testKeyed[wideRow, uint64](func(row *wideRow) uint64 { return keys[*row.id] })
+			refine(rows, &e, rank, tileBytes)
+			if rank != allRanks {
+				if rows[rank].id != want[rank].id {
+					t.Fatalf("%s rank %d: selected %d, want %d", kind, rank, *rows[rank].id, *want[rank].id)
+				}
+				slices.SortStableFunc(rows[:rank], compare)
+				slices.SortStableFunc(rows[rank+1:], compare)
+			}
+			if !slices.Equal(rows, want) {
+				t.Fatalf("%s rank %d: stable membership differs", kind, rank)
+			}
+		}
+	}
+}
+
+func TestTileCachesOddSizedRecords(t *testing.T) {
+	type odd [3]byte
+	values := make([]odd, 65)
+	for i := range values {
+		key := uint16(i*251) & ((1 << maxTileDigitBits) - 1)
+		values[i] = odd{byte(key), byte(key >> 8), byte(i)}
+	}
+	key := func(row *odd) uint16 { return uint16(row[0]) | uint16(row[1])<<8 }
+	expected := slices.Clone(values)
+	slices.SortStableFunc(expected, func(a, b odd) int { return int(key(&a)) - int(key(&b)) })
+	e := testKeyed[odd, uint16](key)
+	var scratch tileScratch[odd]
+	var counts [maxDigitBuckets]uint16
+	countingPasses(&scratch, values, []Digit{{Width: maxTileDigitBits}}, &counts, &e)
+	if !slices.Equal(values, expected) {
+		t.Fatal("odd record layout changed stable scatter")
+	}
+}

@@ -74,6 +74,7 @@ export async function measureSamples(
           TESSERA_BENCH_PAIRED: "1",
           TESSERA_BENCH_IDS: id,
           TESSERA_BENCH_PLAN: planPath,
+          TESSERA_GO_WORKER: run.go ? `./${basename(run.go.binaryPaths[role])}` : undefined,
         },
       });
     };

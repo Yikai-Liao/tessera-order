@@ -47,7 +47,7 @@ impl<T: BenchmarkRecord, F: FnMut(&[T]) -> Vec<usize>> Kernel for IndexKernel<T,
             .first()
             .map_or(0, |v| v.capacity() * size_of::<usize>())
     }
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         self.description
     }
 }
@@ -178,7 +178,7 @@ impl<T: BenchmarkRecord, F: FnMut(&mut [T]) -> Vec<usize>> Kernel for CategoryKe
             .first()
             .map_or(0, |offsets| offsets.capacity() * size_of::<usize>())
     }
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         self.description
     }
 }

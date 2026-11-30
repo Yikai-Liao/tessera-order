@@ -5,12 +5,14 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   caseGroup,
+  catalog,
   columnId,
   operationSchema,
   parseColumnId,
   referenceColumn,
   validateOperation,
 } from "../catalog.ts";
+import { readGoBuild } from "../go-build.ts";
 import { parsePlan, planOperations } from "../plan.ts";
 import { pairedBudget } from "../statistics.ts";
 import {
@@ -104,7 +106,16 @@ function parseManifest(value: unknown): Manifest {
     )
       throw new Error("invalid column plan");
     assertString(column.adapter);
+    const go =
+      catalog.implementations.find((entry) => entry.id === parsed.implementation)?.adapter === "go";
+    if ((column.adapter === "go") !== go || (go && value.go_build === undefined))
+      throw new Error("missing or incompatible Go column provenance");
     columns.add(column.id);
+  }
+  if (value.go_build !== undefined) {
+    assertObject(value.go_build);
+    assertString(value.go_build.binary_sha256);
+    readGoBuild(value.go_build.build_info);
   }
   const ids = new Set<string>();
   for (const c of value.cases) {
@@ -153,8 +164,13 @@ function parseManifest(value: unknown): Manifest {
   }
   return value as unknown as Manifest;
 }
+function suppliesMemory(manifest: Manifest, column: string) {
+  return !manifest.columns.some((entry) => entry.id === column && entry.adapter === "go");
+}
+
 /** Sort memory beyond a million wide records is measured only for Tessera's columns. */
-function requiresMemory(c: Manifest["cases"][number], column: string) {
+function requiresMemory(m: Manifest, c: Manifest["cases"][number], column: string) {
+  if (!suppliesMemory(m, column)) return false;
   if (c.operation.kind !== "sort" || c.len <= 1000000 || c.ty === "u64") return true;
   return parseColumnId(column).implementation === "tessera";
 }
@@ -241,6 +257,7 @@ export function validateRun(dataset: Dataset): void {
       r.build !== build ||
       r.verified !== true ||
       !c?.columns.includes(r.column) ||
+      !suppliesMemory(m, r.column) ||
       memories.has(id)
     )
       throw new Error(`invalid or duplicate memory sample ${id}`);
@@ -262,7 +279,7 @@ export function validateRun(dataset: Dataset): void {
   for (const c of m.cases) {
     if (dataset.partial && !samples.has(measurementId(build, caseId(c), TESSERA))) continue;
     for (const column of c.columns)
-      if (requiresMemory(c, column) && !memories.has(measurementId(build, caseId(c), column)))
+      if (requiresMemory(m, c, column) && !memories.has(measurementId(build, caseId(c), column)))
         throw new Error(`missing memory sample ${build}/${caseId(c)}/${column}`);
   }
 }
@@ -303,6 +320,7 @@ export async function loadRun(directories: string[], partial = false): Promise<D
       "cxx",
       "native_build",
       "native_sources",
+      "go_build",
     ]) {
       if (!isDeepStrictEqual(memory[field], manifest[field]))
         throw new Error(`memory provenance differs: default/${field}`);

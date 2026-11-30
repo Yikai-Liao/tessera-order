@@ -105,6 +105,7 @@ await reportFailure(`Track (${columnId(column)})`, `${out}.log`, () =>
       commit_time: build.commit_time,
       image,
       workflow: `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}/attempts/${process.env.GITHUB_RUN_ATTEMPT}`,
+      go: build.go,
       rustc: build.rustc,
       rustflags: build.rustflags,
       memory: build.memory,

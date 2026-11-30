@@ -49,6 +49,22 @@ Do not reopen flat-state removal, fused order/variation, block-only tiles or rej
 
 An independent track binding the Rust crate; see the [design](docs/design/python-binding.md). It needs its own publication workflow, interpreter/ABI matrix and wheel install tests when it starts, not inactive CI.
 
+## Go
+
+A pure Go port in [`go/tessera/`](go/tessera/), following the [Go rules](go/AGENTS.md); it passes the shared golden vectors.
+
+1. **Hosted validation.** Confirm the simplified implementation and shared benchmark pipeline on the exact PR head. Earlier Go CI runs passed, but the first Go PR has no comparable main baseline. Main tracking and tag publication still need hosted validation before the first `go/tessera/v0.1.0` release; no release tag is part of this PR.
+
+Go preserves clear work and storage savings through one shared engine and bounded representations. Additional specializations need complete-operation Go evidence and their maintenance cost explained.
+
+Current language differences:
+
+- **SIMD coverage.** Go 1.27's portable `simd` package has no lane shuffles, slides or mask-to-bitmask extraction, so the `u16` prefix network and SIMD MSD tile finishing stay scalar. Only order scans over direct fixed-width integer slices are vectorized; `int` and `uint` slices stay scalar because loading them as 64-bit lanes needs a copy or `unsafe` reinterpretation. Revisit when the package gains these operations.
+- **Parallel preparation.** Go confirms root order and scans root variation serially, then finishes completed root buckets through ordinary child refinement. Parallel preparation needs complete-operation Go evidence and one shared analysis authority before adding another scheduling mechanism.
+- **Sparse whole-order finishing.** Go certifies a sparse permutation only when the surviving background stays in its original positions. If the background must shift, Go uses ordinary refinement, while Rust can merge ordered source spans. See the [Go engine rationale](docs/design/engine.md#go-engine).
+- **Sparse-span root partitions.** On 65,536 `f64` records with 16 distinct values, Go is about 7× slower than Rust, compared with about 4× on random floats. The 16 values encode across a 14-bit span, so the root chooses 4,096 buckets and reserves 8 MiB of scratch for a 512 KiB input. Go's typed allocation zeroes that scratch, whereas Rust's `MaybeUninit` scratch is never initialized eagerly. The input also never saturates the key mask, so the variation scan reads every record, and for floats it uses generic encoded-key access instead of a native loop. A CPU profile attributes roughly equal shares to the variation scan, scatter and zeroing. This points to two gaps: the cost model reserves bucket capacity the input cannot fill, and floats lack a native scan loop. It does not justify a new algorithm or an unsafe uninitialized Go buffer. Any fix needs its own complete-operation comparison.
+- **Parallel ledger movement** runs under one mutex instead of Rust's per-owner locks; shard scatter and bucket refinement still run in parallel. Split the lock if the benchmarks show movement limiting scaling.
+
 ## C++
 
 1. **C++ runner.** Measure the C++ implementation with the shared input specification and native-buffer timing. Add cross-language golden hashes in `conformance/vectors/` and verify them in both generators.
@@ -80,4 +96,3 @@ Rerun the StarRocks and ClickHouse benchmarks against a released crate and link 
 - A dedicated unstable kernel without a saving-preserving general primitive ([evidence](docs/design/evidence.md#nodes-movement-and-unstable-contracts)).
 - vcpkg and Conan packages: on demand after C++ releases.
 - A `core`-only build taking scratch from the caller instead of `alloc`: only for a real use case without a global allocator.
-- Go: only if a real use case appears.

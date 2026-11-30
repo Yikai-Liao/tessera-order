@@ -8,6 +8,7 @@ import {
   referenceColumn,
   revisionSampling,
 } from "../catalog.ts";
+import { type GoBuild, readGoBuild } from "../go-build.ts";
 import { type Plan, parsePlan, planExecutions, planOperations } from "../plan.ts";
 import { summarizeRatios } from "../statistics.ts";
 import type { BuildProvenance } from "../workspace.ts";
@@ -16,9 +17,12 @@ import type { BuildProvenance } from "../workspace.ts";
  * Tessera, at the plan's executions; any other implementation would be identical code in both
  * builds. Parallel executions require an operation with a parallel entry point. Returns the CPUs
  * the scheduler must reserve: the largest planned worker count, or one for serial-only plans. */
-export function revisionThreads(plan: Plan): number {
-  if (plan.implementations.join() !== "tessera")
-    throw new Error("Revision comparisons measure only tessera; select executions instead");
+export function revisionThreads(plan: Plan, language: "rust" | "go" = "rust"): number {
+  const implementation = language === "go" ? "go-tessera" : "tessera";
+  if (plan.implementations.join() !== implementation)
+    throw new Error(
+      `Revision comparisons measure only ${implementation}; select executions instead`,
+    );
   if (
     plan.include.some(
       (rule) =>
@@ -88,9 +92,15 @@ export interface RevisionPair {
   binaries: { baseline: string; current: string };
   /** Executed files relative to the artifact directory. */
   binaryPaths: { baseline: string; current: string };
-  builds: { baseline: BuildProvenance; current: BuildProvenance };
-  rustc: string;
-  flags: string;
+  builds?: { baseline: BuildProvenance; current: BuildProvenance };
+  go?: {
+    builds: { baseline: GoBuild; current: GoBuild };
+    /** Frozen language workers, beside each role's shared coordinator. */
+    binaryPaths: { baseline: string; current: string };
+    binaries: { baseline: string; current: string };
+  };
+  rustc?: string;
+  flags?: string;
   configuration: string;
   cases: string[];
 }
@@ -118,6 +128,12 @@ export interface LocalRun extends RevisionPair {
   shard?: Shard;
 }
 
+export function assertGoBuilds(builds: NonNullable<RevisionPair["go"]>["builds"]) {
+  if (JSON.stringify(builds.baseline) !== JSON.stringify(builds.current))
+    throw new Error("Go revision build settings differ");
+  readGoBuild(builds.current);
+}
+
 /** Read frozen preparation metadata. Execution must separately admit its plan. */
 export async function readPrepared(directory: string): Promise<PreparedPair> {
   const pair = JSON.parse(await readFile(join(directory, "prepared.json"), "utf8"));
@@ -131,12 +147,20 @@ export async function readPrepared(directory: string): Promise<PreparedPair> {
     new Set(pair.cases).size !== pair.cases.length ||
     !pair.builds?.baseline ||
     !pair.builds?.current ||
+    (pair.go &&
+      (!pair.go.binaryPaths?.baseline ||
+        !pair.go.binaryPaths?.current ||
+        !pair.go.binaries?.baseline ||
+        !pair.go.binaries?.current)) ||
     !pair.binaryPaths?.baseline ||
     !pair.binaryPaths?.current
   )
     throw new Error("Expected an unmeasured prepared revision pair");
+  if (pair.go) {
+    assertGoBuilds(pair.go.builds);
+  }
   pair.plan = parsePlan(pair.plan);
-  revisionThreads(pair.plan);
+  revisionThreads(pair.plan, pair.go ? "go" : "rust");
   return pair;
 }
 

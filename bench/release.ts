@@ -3,7 +3,16 @@
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { command, diagnostic } from "../tools/process.ts";
-import { catalog, parseColumnId, referenceColumn } from "./catalog.ts";
+import {
+  catalog,
+  columnId,
+  criterionId,
+  type Execution,
+  type Operation,
+  parseColumnId,
+  referenceColumn,
+} from "./catalog.ts";
+import { buildGoWorker } from "./go.ts";
 import { loadPlan, type Plan, parsePlan, planFeatures, planOperations } from "./plan.ts";
 import { writeReport } from "./report/index.ts";
 import { prepareRevisions, type Revisions } from "./revisions.ts";
@@ -47,41 +56,157 @@ export async function withComparisonWorkspace<T>(
   });
 }
 
+const goImplementations = catalog.implementations
+  .filter((entry) => entry.adapter === "go")
+  .map((entry) => entry.id);
+
+/** Default implementation comparisons extend the existing built-in selections. */
+export function includeGoOpponents(plan: Plan): Plan {
+  return parsePlan({
+    ...plan,
+    implementations: [...new Set([...plan.implementations, ...goImplementations])],
+  });
+}
+
+const goSmokeInputs = {
+  types: catalog.types.map((entry) => entry.id),
+  distributions: ["random", "d16"],
+  lengths: [32],
+};
+
+function goSmokeExecutions(operation: Operation): Execution[] {
+  return catalog.operations.find((entry) => entry.id === operation.kind)?.parallel_label
+    ? ["serial", "t1", "t4"]
+    : ["serial"];
+}
+
+/** Require the Go library's complete smoke matrix independently of worker capability replies. */
+export function validateGoInventory(operation: Operation, listed: string, timedIds: string) {
+  const routes = new Set(
+    listed
+      .split("\n")
+      .filter(Boolean)
+      .flatMap((line) => {
+        const [column, , types] = line.split("\t");
+        return (types ?? "").split(",").map((ty) => `${column}\t${ty}`);
+      }),
+  );
+  const timed = new Set(timedIds.split("\n").filter(Boolean));
+  if (!timed.size || [...timed].some((id) => !id.startsWith("go/")))
+    throw new Error("Shared Criterion coordinator returned invalid Go case identities");
+  for (const execution of goSmokeExecutions(operation)) {
+    const column = columnId({ implementation: "go-tessera", execution });
+    for (const ty of goSmokeInputs.types) {
+      if (!routes.has(`${column}\t${ty}`))
+        throw new Error(
+          `Comparison inventory omits supported Go route ${column}/${operation.kind}/${ty}`,
+        );
+      for (const distribution of goSmokeInputs.distributions)
+        for (const len of goSmokeInputs.lengths) {
+          const id = criterionId({ ty, distribution, len, operation }, execution, "go");
+          if (!timed.has(id))
+            throw new Error(`Shared Criterion inventory omits supported Go case ${id}`);
+        }
+    }
+  }
+}
+
+async function validateGoCases(
+  root: string,
+  out: string,
+  workspace: Workspace,
+  executable: string,
+) {
+  const worker = await buildGoWorker(root, workspace);
+  const coordinator = await buildBenchmark(
+    workspace.tree,
+    workspace.target,
+    "smoke",
+    ["parallel-operations"],
+    { profile: "dev" },
+  );
+  const operations = [
+    { kind: "sort" },
+    { kind: "argsort" },
+    { kind: "select_nth", index: 16 },
+    { kind: "partition-buckets", bucket_count: 17 },
+  ] as const;
+  for (const operation of operations) {
+    const plan = includeGoOpponents(
+      await loadPlan("smoke", {
+        operation: operation.kind,
+        index: "index" in operation ? operation.index : undefined,
+        bucketCount: "bucket_count" in operation ? operation.bucket_count : undefined,
+        ...goSmokeInputs,
+        executions: goSmokeExecutions(operation),
+      }),
+    );
+    const planPath = join(out, `${operation.kind}.json`);
+    await writeFile(planPath, JSON.stringify(plan));
+    const listed = await command(executable, ["list", "--plan", planPath, "--go-worker", worker], {
+      capture: true,
+    });
+    await command(executable, [
+      "validate",
+      "--plan",
+      planPath,
+      "--go-worker",
+      worker,
+      "--out",
+      out,
+    ]);
+    await writeFile(planPath, JSON.stringify({ ...plan, implementations: ["go-tessera"] }));
+    const env = { TESSERA_BENCH_PLAN: planPath, TESSERA_GO_WORKER: worker };
+    const timedIds = await command(coordinator.executable, [], {
+      capture: true,
+      env: { ...env, TESSERA_BENCH_LIST: "1" },
+    });
+    validateGoInventory(operation, listed, timedIds);
+    await command(coordinator.executable, ["--test"], { env });
+  }
+}
+
 /** Reproduce CI's harness tests, smoke validation, tiny timing run and offline report. */
-export async function checkImplementations(root: string, out: string, native: boolean) {
+export async function checkImplementations(root: string, out: string, native: boolean, go = false) {
+  if (go) native = false;
   if (native && process.platform !== "linux")
     throw new Error("Native linkage checks require Linux and ldd");
   await mkdir(out, { recursive: false });
-  await withComparisonWorkspace(root, native, async ({ tree, target }) => {
+  await withComparisonWorkspace(root, native, async (workspace) => {
+    const { tree, target } = workspace;
     const features = [
-      "rayon",
-      "operations",
+      ...(go ? [] : ["rayon", "operations"]),
       "parallel-operations",
       ...(native ? ["compare-native"] : []),
     ];
-    await prepareRevisions(root, tree, { baseline: "HEAD" }, features);
-    await withBuildCache(target, async () => {
-      const env = await benchmarkEnvironment(tree);
-      for (const targets of [["--lib", "--bins", "--tests"], ["--doc"]])
-        await command(
-          "cargo",
-          [
-            "test",
-            "--locked",
-            "-p",
-            "tessera-bench",
-            "--features",
-            features.join(","),
-            ...targets,
-            "--target-dir",
-            target,
-          ],
-          { cwd: tree, env },
-        );
-    });
+    if (!go) {
+      const vectors = "conformance/vectors/benchmark-inputs.json";
+      await copySnapshot(join(root, vectors), join(tree, vectors), root);
+      await prepareRevisions(root, tree, { baseline: "HEAD" }, features);
+      await withBuildCache(target, async () => {
+        const env = await benchmarkEnvironment(tree);
+        for (const targets of [["--lib", "--bins", "--tests"], ["--doc"]])
+          await command(
+            "cargo",
+            [
+              "test",
+              "--locked",
+              "-p",
+              "tessera-bench",
+              "--features",
+              features.join(","),
+              ...targets,
+              "--target-dir",
+              target,
+            ],
+            { cwd: tree, env },
+          );
+      });
+    }
     const { executable } = await buildBenchmark(tree, target, "compare", features, {
       profile: "dev",
     });
+    if (go) return validateGoCases(root, out, workspace, executable);
     if (native) {
       for (const name of ["compare", "memory"]) {
         const binary = name === "compare" ? executable : join(dirname(executable), "memory");
@@ -192,12 +317,16 @@ async function prepareComparison(options: ReleaseOptions) {
   );
   const planPath = join(out, "plan.json");
   await writeFile(planPath, `${JSON.stringify(plan, null, 2)}\n`);
-  const build = await withComparisonWorkspace(root, native, async ({ tree, target }) => {
+  const build = await withComparisonWorkspace(root, native, async (workspace) => {
+    const { tree, target } = workspace;
     const features = [...planFeatures(plan), ...(native ? ["compare-native"] : [])];
     if (options.revisions) await prepareRevisions(root, tree, options.revisions, features);
     diagnostic("Building comparison workers");
     const { executable } = await buildBenchmark(tree, target, "compare", features);
-    return retainBuild(out, executable);
+    const goWorker = plan.implementations.some((id) => goImplementations.includes(id))
+      ? await buildGoWorker(root, workspace)
+      : undefined;
+    return retainBuild(out, executable, goWorker);
   });
   const session: Session = {
     schema: 2,
@@ -231,13 +360,15 @@ async function measureComparison(out: string) {
     ...(group ? ["--group", group] : []),
     ...(session.blocks === undefined ? [] : ["--blocks", String(session.blocks)]),
   ];
-  const binary = executables(out).compare;
+  const paths = executables(out);
+  const binary = paths.compare;
   const execute = (args: string[]) =>
     command(cpu ? "taskset" : binary, cpu ? ["-c", cpu, binary, ...args] : args, { cwd: out });
   diagnostic("Measuring; completed groups are retained");
   await execute([
     "run",
     ...selection,
+    ...(session.build.goSha256 ? ["--go-worker", paths.go] : []),
     "--sample-ms",
     String(sampleMs),
     "--memory-mib",

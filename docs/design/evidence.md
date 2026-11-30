@@ -15,9 +15,20 @@ Process-level and three-block screens flag changes to investigate; only linked i
 
 PR builds combine 64-byte function entries with LLVM's 32-byte x86 branch-boundary alignment. Replays across two Xeons and an EPYC narrowed `u64/random/49` on PR #241 from +6.6%..+39.5% to −0.6%..+2.6%, and on PR #248 narrowed `u64/random/49` from −5.2%..−0.3% to +0.1%..+1.1% and `row_u32/random/49` from −1.2%..+60.9% to +1.9%..+2.7% ([PR #241 replay](https://github.com/Yikai-Liao/tessera-order/actions/runs/44876013127), [PR #248 replay](https://github.com/Yikai-Liao/tessera-order/actions/runs/44876213334)). These controls support the PR build choice on the observed runners without isolating either flag or bounding future layouts. Branch alignment itself moved the prototype by −30% to +69% across small cases; stable Rust has no alignment attribute, so placement control belongs in the [benchmark harness](../development/benchmarking.md#additional-source-attribution-controls), not the crate.
 
+## Exploratory Go measurements
+
+The [parallel-variation comparison from PR #319](https://github.com/Yikai-Liao/tessera-order/pull/319#issuecomment-7263139998) is an unlinked, fresh-process paired screen of the complete candidate, including shared-summary and preparation refactoring. On four physical Ryzen 7 8845H cores with Go 1.27.4/SIMD, it observed no demonstrated four-worker D16 improvement and about 7.6% higher serial time. It used no linked in-process A/A copies or independent code placements; no placement-control range was measured. The intervals in the linked report describe paired observations, not placement sensitivity. The cause is not isolated, and this screen neither rejects the parallel algorithm nor establishes a source-attributed reopening gate. The candidate was left out because this screen did not establish a complete-operation benefit; future proposals follow the ordinary performance acceptance procedure.
+
 ## Rejected or on hold
 
 Do not repeat these directions without a construction that addresses the recorded blocker.
+
+### Go representation and call boundaries
+
+- **Restoring encoded-width engine copies, unproven.** The PR #319 simplification uses one encoded-key representation. Whole-operation comparisons with the original port changed other engine decisions too, so they do not isolate a width-dispatch cost. Profiles instead exposed indirect key access inside scans, classification and counting. Address those complete operations before multiplying the engine by encoded width.
+- **Fused native histogram callback, rejected.** Passing tile cursor tables through an unknown Go function value made them escape to the heap. Native classification therefore fills the existing compact ID buffer; its caller owns the histogram. Generic extraction retains its fused extraction-and-count loop, avoiding an extra pass where native classification is unavailable.
+- **Backward expansion of a sparse source directory, rejected.** Reusing one directory for entries and ranges required a hidden singleton state and several reverse cursors, while worst-case reservation could grow. The representation did not reduce the maintenance burden or establish a memory advantage. Bounded endpoint selection instead uses the standard library and the existing permutation operation; broader span optimization needs a simpler invariant and complete-operation evidence.
+- **Shared serial/parallel keyed dispatch, rejected.** A possible goroutine path made capturing user callbacks escape even on an already ordered serial call. Keep scheduling entry points isolated; sharing the scan algorithm does not require sharing an escaping call context.
 
 ### Root preparation, order probes and insertion
 

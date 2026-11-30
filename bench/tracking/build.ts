@@ -13,6 +13,8 @@ import {
   parseCaseId,
   SORT,
 } from "../catalog.ts";
+import { buildGoWorker, goBuildInfo } from "../go.ts";
+import type { GoBuild } from "../go-build.ts";
 import { loadPlan, type Plan, plansByOperation } from "../plan.ts";
 import { withComparisonWorkspace } from "../release.ts";
 import {
@@ -35,11 +37,12 @@ export type TrackingBuild = {
   column: string;
   hash: string;
   commit_time: string;
-  rustc: string;
-  rustflags: string;
+  rustc?: string;
+  rustflags?: string;
+  go?: GoBuild;
   native?: TrackingRun["native"];
   /** Peak extra allocation bytes per timed case ID. */
-  memory: Record<string, number>;
+  memory?: Record<string, number>;
   /** Case IDs of each remote job, in run order; `job-N.ids` in the image holds job N. */
   jobs: string[][];
 };
@@ -123,6 +126,15 @@ if (import.meta.main) {
       await mkdir(out);
       const native = implementation.adapter === "native";
       return withComparisonWorkspace(root, native, async ({ tree, target }) => {
+        const workspace = { tree, target, directory: join(out, "build") };
+        const context = join(out, "image");
+        await mkdir(context);
+        const plan = columnPlan(await loadPlan("continuous"), column);
+        const planPath = join(context, "plan.json");
+        await writeFile(planPath, JSON.stringify(plan));
+        const go = implementation.adapter === "go";
+        const worker = go ? await buildGoWorker(root, workspace) : undefined;
+        if (worker) await copyFile(worker, join(context, "go-worker"));
         const env = await benchmarkEnvironment(tree, {
           targetTriple: "x86_64-unknown-linux-gnu",
           env: { CC: "clang", CXX: "clang++" },
@@ -132,7 +144,9 @@ if (import.meta.main) {
           targetTriple: "x86_64-unknown-linux-gnu",
           env,
         });
-        const headers = await command("readelf", ["-l", "-d", built.executable], { capture: true });
+        const headers = await command("readelf", ["-l", "-d", built.executable], {
+          capture: true,
+        });
         if (!native && /INTERP|\(NEEDED\)/.test(headers))
           throw new Error("Benchmark is not statically linked");
         if (native) {
@@ -140,52 +154,73 @@ if (import.meta.main) {
           if (/libtbb|libgomp|libomp/.test(libraries))
             throw new Error("Unexpected parallel native runtime");
         }
-        const context = join(out, "image");
-        await mkdir(context);
         await copyFile(built.executable, join(context, "benchmark"));
         await command("strip", ["--strip-debug", join(context, "benchmark")]);
-        const plan = columnPlan(await loadPlan("continuous"), column);
-        await writeFile(join(context, "plan.json"), JSON.stringify(plan));
         // Peak extra allocation per case, measured by the same instrumented worker as local
         // comparisons. Counts do not depend on the host, so Actions measures them once per build.
         // The image carries the rows: `glidesort-sqrt` sizes its buffer from Tessera's peak.
-        const memory = await buildBenchmark(tree, target, "memory", features, {
-          profile: "bench",
-          targetTriple: "x86_64-unknown-linux-gnu",
-          env,
-        });
-        const memoryImplementations =
-          implementation.id === "glidesort-sqrt"
-            ? ["tessera", implementation.id]
-            : [implementation.id];
-        // The worker measures one operation per session. The sort session's directory is the
-        // image's scratch evidence; every session's rows give the peaks.
         const journals: string[] = [];
-        for (const [index, part] of plansByOperation(plan).entries()) {
-          const sort = (part.include[0].operation ?? SORT).kind === SORT.kind;
-          const directory = sort ? join(context, "scratch") : join(out, `memory-${index}`);
-          const partPlan = join(out, `memory-plan-${index}.json`);
-          await writeFile(
-            partPlan,
-            JSON.stringify({ ...part, implementations: memoryImplementations }),
-          );
-          await command(memory.executable, ["--plan", partPlan, "--out", directory]);
-          journals.push(await readFile(join(directory, "memory.jsonl"), "utf8"));
+        if (!go) {
+          const memory = await buildBenchmark(tree, target, "memory", features, {
+            profile: "bench",
+            targetTriple: "x86_64-unknown-linux-gnu",
+            env,
+          });
+          const memoryImplementations =
+            implementation.id === "glidesort-sqrt"
+              ? ["tessera", implementation.id]
+              : [implementation.id];
+          // The worker measures one operation per session. The sort session's directory is the
+          // image's scratch evidence; every session's rows give the peaks.
+          for (const [index, part] of plansByOperation(plan).entries()) {
+            const sort = (part.include[0].operation ?? SORT).kind === SORT.kind;
+            const directory = sort ? join(context, "scratch") : join(out, `memory-${index}`);
+            const partPlan = join(out, `memory-plan-${index}.json`);
+            await writeFile(
+              partPlan,
+              JSON.stringify({ ...part, implementations: memoryImplementations }),
+            );
+            await command(memory.executable, ["--plan", partPlan, "--out", directory]);
+            journals.push(await readFile(join(directory, "memory.jsonl"), "utf8"));
+          }
         }
         const ids = (
           await command(built.executable, [], {
             capture: true,
-            env: { TESSERA_BENCH_PLAN: join(context, "plan.json"), TESSERA_BENCH_LIST: "1" },
+            env: {
+              TESSERA_BENCH_PLAN: planPath,
+              TESSERA_BENCH_LIST: "1",
+              TESSERA_GO_WORKER: worker,
+            },
           })
         )
           .split("\n")
           .filter(Boolean);
+        const provenance: Pick<TrackingBuild, "rustc" | "rustflags" | "native" | "memory" | "go"> =
+          go
+            ? { go: await goBuildInfo(worker!) }
+            : {
+                rustc: built.provenance.rustc,
+                rustflags: built.provenance.cargo_encoded_rustflags,
+                ...(native
+                  ? {
+                      native: runSchema.shape.native.parse({
+                        cc: built.provenance.cc,
+                        cxx: built.provenance.cxx,
+                        build: built.provenance.native_build,
+                      }),
+                    }
+                  : {}),
+                memory: trackingMemory(journals.join("\n"), column, ids),
+              };
         if (!ids.length) throw new Error("Tracking plan selects no supported cases");
-        await writeFile(join(context, "cases.ids"), ids.join("\n") + "\n");
-        const peaks = trackingMemory(journals.join("\n"), column, ids);
         const jobs = remoteJobs(ids);
-        for (const [index, job] of jobs.entries())
-          await writeFile(join(context, `job-${index + 1}.ids`), job.join("\n") + "\n");
+        for (const [name, cases] of [
+          ["cases", ids] as const,
+          ...jobs.map((job, index) => [`job-${index + 1}`, job] as const),
+        ]) {
+          await writeFile(join(context, name + ".ids"), cases.join("\n") + "\n");
+        }
         for (const name of ["Dockerfile", "run.sh"])
           await copyFile(join(root, "bench/tracking", name), join(context, name));
         const image = localImage(column);
@@ -204,19 +239,7 @@ if (import.meta.main) {
           column: columnId(column),
           hash: source,
           commit_time: commitTime,
-          rustc: built.provenance.rustc,
-          rustflags: built.provenance.cargo_encoded_rustflags,
-          // Validated here so that a build without complete provenance fails before measurement.
-          ...(native
-            ? {
-                native: runSchema.shape.native.parse({
-                  cc: built.provenance.cc,
-                  cxx: built.provenance.cxx,
-                  build: built.provenance.native_build,
-                }),
-              }
-            : {}),
-          memory: peaks,
+          ...provenance,
           jobs,
         };
         await writeFile(join(out, "build.json"), JSON.stringify(build));

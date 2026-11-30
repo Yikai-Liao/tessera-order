@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { availableParallelism, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { catalog, criterionId, SORT } from "../catalog.ts";
 import { pairedRun } from "../continuous/fixtures/paired.ts";
-import { loadPlan, planFeatures } from "../plan.ts";
-import { simdFeatures } from "../workspace.ts";
+import { loadPlan, parsePlan, planFeatures } from "../plan.ts";
+import { simdFeatures, workingTreeDirty } from "../workspace.ts";
 import { revisionThreads, summarizeLocal } from "./model.ts";
 import { renderLocalReport } from "./report.ts";
-import { comparisonCpus, selectedCases, serialBaselineManifest } from "./runner.ts";
+import { compareLocal, comparisonCpus, selectedCases, serialBaselineManifest } from "./runner.ts";
 import { measureSamples, serialLanes } from "./samples.ts";
 
 test("retained budgets survive catalog changes without accepting incomplete samples", async (t) => {
@@ -222,6 +223,18 @@ test("revision scheduling reserves the largest selected worker count", async () 
     assert.throws(() => revisionThreads({ ...local, implementations }), /only tessera/);
 });
 
+test("revision scheduling admits only the Tessera implementation for its language", async () => {
+  const rust = await loadPlan("continuous");
+  const go = { ...rust, implementations: ["go-tessera"] };
+  assert.equal(revisionThreads(go, "go"), 4);
+  assert.throws(() => revisionThreads(rust, "go"), /only go-tessera/);
+  assert.throws(() => revisionThreads(go, "rust"), /only tessera/);
+  assert.throws(
+    () => revisionThreads({ ...go, implementations: ["go-tessera", "go-slices"] }, "go"),
+    /only go-tessera/,
+  );
+});
+
 test("revision comparison enables historical SIMD without changing current builds", () => {
   assert.deepEqual(simdFeatures('[features]\nportable-simd = ["dep:fearless_simd"]\n'), [
     "portable-simd",
@@ -250,4 +263,113 @@ test("serial lanes take one CPU per physical core", async () => {
     throw new Error("no topology");
   };
   assert.deepEqual(await serialLanes("4,5,6,7", unreadable), ["4"]);
+});
+
+test("Go preparation returns absent-module baseline before building", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "tessera-no-go-baseline-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await writeFile(
+    join(directory, "git"),
+    '#!/bin/sh\ncase "$1" in rev-parse) echo "$4";; ls-tree) exit 0;; *) exit 2;; esac\n',
+    { mode: 0o755 },
+  );
+  const out = join(directory, "out");
+  const processResult = spawnSync(
+    process.execPath,
+    ["tools/index.ts", "continuous", "prepare", "base", "--language", "go", "--out", out],
+    {
+      env: { ...process.env, PATH: directory + ":" + process.env.PATH },
+    },
+  );
+  assert.equal(processResult.status, 0, processResult.stderr.toString());
+  assert.deepEqual(JSON.parse(processResult.stdout.toString()).result, {
+    kind: "no-baseline",
+    baseline: "base^{commit}",
+    head: "HEAD^{commit}",
+  });
+  await assert.rejects(readFile(join(out, "prepared.json")), { code: "ENOENT" });
+});
+
+test("Go preparation checks the checkout before creating its log", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "tessera-go-dirty-config-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const git = (...args: string[]) => {
+    const result = spawnSync("git", ["-C", root, ...args], { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  await mkdir(join(root, "go/tessera"), { recursive: true });
+  await writeFile(join(root, "go/tessera/go.mod"), "module example.org/fixture\n");
+  git("init", "-q");
+  git("add", ".");
+  git(
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.org",
+    "-c",
+    "commit.gpgsign=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "commit",
+    "-qm",
+    "fixture",
+  );
+  assert.equal(await workingTreeDirty(root), false);
+  const prepare = (out: string) =>
+    spawnSync(
+      process.execPath,
+      [
+        resolve("tools/index.ts"),
+        "continuous",
+        "prepare",
+        "HEAD",
+        "--language",
+        "go",
+        "--out",
+        out,
+      ],
+      {
+        cwd: root,
+        encoding: "utf8",
+        env: { ...process.env, TESSERA_BENCH_WORK: join(root, "go/tessera/go.mod") },
+      },
+    );
+  await t.test("untracked coordinator configuration prevents output", async (t) => {
+    await mkdir(join(root, ".cargo"));
+    const config = join(root, ".cargo/config.toml");
+    await writeFile(config, '[build]\nrustflags = ["-C", "opt-level=0"]\n');
+    t.after(() => rm(config, { force: true }));
+    const out = join(root, "dirty/out");
+    await assert.rejects(
+      compareLocal({
+        root,
+        out,
+        baseline: "HEAD",
+        language: "go",
+        prepareOnly: true,
+        plan: parsePlan({
+          schema: 3,
+          implementations: ["go-tessera"],
+          include: [{ types: ["u64"], distributions: ["random"], lengths: [48] }],
+        }),
+      }),
+      /Go preparation requires a clean committed checkout/,
+    );
+    await assert.rejects(readFile(join(out, "prepared.json")), { code: "ENOENT" });
+    const dirty = prepare(out);
+    assert.equal(dirty.status, 1, dirty.stderr);
+    assert.match(dirty.stderr, /Go preparation requires a clean committed checkout/);
+    await assert.rejects(readFile(`${out}.log`), { code: "ENOENT" });
+  });
+  await t.test("a new log inside a clean checkout allows preparation to start", async () => {
+    assert.equal(await workingTreeDirty(root), false);
+    const out = join(root, "clean/out");
+    const clean = prepare(out);
+    assert.equal(clean.status, 1, clean.stderr);
+    assert.match(clean.stderr, /(?:EEXIST|ENOTDIR).*go\.mod/);
+    assert.ok(await readFile(join(out, "plan.json"), "utf8"));
+    await readFile(`${out}.log`);
+  });
 });

@@ -73,8 +73,8 @@ jobs:
 
           while IFS= read -r -d '' artifact; do
             name="${artifact##*/}"
-            if ! jq -e --arg name "$name" '.assets | any(.name == $name)' <<< "$release" >/dev/null; then
-              gh release upload "$RELEASE_TAG" "$artifact"
+            if ! jq -e --arg name "$name" '.assets | any(.name == $name and .state == "uploaded")' <<< "$release" >/dev/null; then
+              gh release upload "$RELEASE_TAG" "$artifact" --clobber
             fi
           done < <(find dist -maxdepth 1 -type f -print0)
 

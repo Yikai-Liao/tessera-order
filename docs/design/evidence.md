@@ -323,3 +323,84 @@ Candidate diagnostics counted 2.18 MB additional off-home/overflow and boundary 
 Three-block whole-call core-PMU measurements at eight workers found public/default/gather retired instructions of 625/642/657M, demand L2 accesses 25.5/32.5/27.5M, demand L2 misses 2.78/2.51/4.23M, branch misses 0.41/0.47/0.49M, and cycles 422/479/483M. The source-order branching penalty of striped completion has disappeared, but memory accesses and execution cycles remain higher. Gated root cycle samples on the default placed about 83% in the record scatter loop and 11% in block allocation, while whole-call samples placed about 35% each in scatter and chain completion. Atomics are one cost rather than the dominant sampled root function. The 1M random/tie-heavy 16B row controls regressed even in the 2 KiB and whole-band gather variants; heavy skew and the biased input fell back, and ordered input bypassed the public adaptive route. The process screens have no independent placement controls.
 
 A subsequent flat-chain-arena and alternative leaf-finisher prototype regressed further in a three-block screen (30.18 ms at eight workers with the default, versus 14.90 ms public); its full-band gather control took 16.18 ms. The final revised prototype, frozen after the agent's further iterations, was independently confirmed in seven more blocks. Public/default/2 KiB/gather times were 55.89/62.65/61.57/59.72 ms serial and 14.53/15.31/15.60/14.34 ms at eight workers. Paired eight-worker time ratios were 1.119/1.147/0.959 (3/0/4 wins out of seven); serial ratios were 1.136/1.096/1.073 (zero wins each). For the gather control, eight-worker corrected UMC fell from 473 to 413 MB and extra off-home/overflow/boundary movement was 2.22 MB, but prototype auxiliary accounting was 17.77 MB. One-million-record keyed random/tie-heavy row times at eight workers were 2.46/2.36 ms versus 1.84/1.76 ms public. All six focused release tests and every measured full sort passed exact reference checks. Reopen home allocation when a construction retains the inherent source order while showing both lower root scatter cost and cheaper cache-local completion. Eliminating the count matrix and most destination conflicts has not by itself established a general stable-sort improvement.
+
+#### Exact-destination scatter from relocatable original blocks
+
+A Copy-only prototype at `bbbfaf6` tried removing the intermediate bucket
+chains altogether. An exact per-shard histogram gives every shard a stable,
+disjoint final interval for each root bucket. Each shard consumes its original
+logical source blocks in input order, even after relocation, and buffers a
+single aligned output block per bucket. A full block goes directly to its final
+physical position; the existing owner ledger evacuates any unread original
+block that overlaps that destination. Partial shard/bucket edges wait until
+the sources have all retired. Unlike aligned-block permutation, there is no
+subsequent permutation or bucket-chain transfer.
+
+On the Ryzen 7 8845H, three shuffled blocks of three timed repetitions compared
+the ordinary eight-bit root with the direct-destination variant on 10M
+full-width random `u64`. The fixed-root control used the real block partition
+with no bucket callback. The fixed full sorter used that same root, calling
+the public serial sorter for each completed bucket. The direct full sorter
+used the identical child sorter after the root joined. Every root-only
+partition matched an independent stable high-byte ordering, and every full
+sort matched the complete stable reference.
+
+| Variant | Serial ms | Eight-worker ms | Eight-worker UMC MB/sort |
+|---|---:|---:|---:|
+| Public full sort | 52.94 | 13.57 | 434 |
+| Fixed root only | 20.36 | 11.56 | 390 |
+| Direct destination, root only | 32.34 | 10.30 | 358 |
+| Fixed full sort | 53.90 | 14.97 | 437 |
+| Direct destination, full sort | 69.03 | 15.30 | 516 |
+
+The direct root's paired time ratio was 1.613 serially and 0.943 at eight
+workers (zero and three wins out of three); the complete sort relative to
+public was 1.304/1.117 (no wins). Explicit 128- and 512-record blocks did not
+recover a complete-sort gain. Separate allocator/ledger diagnostics on one
+seed counted 78.04/70.23 MB of evacuation for the fixed root and 72.37/63.47 MB
+for the direct root, serially/at eight workers. Peak extra heap for the direct
+root was 5.23/10.22 MB versus 3.69/10.57 MB for the fixed root. Direct placement
+removes the bucket-chain transfer but still moves most of an input's worth of
+unread sources; the exact histogram also reads the whole input.
+
+A follow-up borrowed each original block under its owner guard and rotated
+full writer buffers into a pending list, publishing destinations only after
+retiring that source. This avoids copying each original block to a private
+read buffer. In three further shuffled blocks, the borrowed-source root took
+26.39/11.15 ms versus the fixed root's 20.68/11.44 ms, with paired ratios
+1.296/0.998. The complete borrowed-source sort took 62.88/16.82 ms versus
+53.38/13.70 ms public, with no wins. Widening the borrowed-source root to nine
+bits took 67.77/20.38 ms. The eight-bit borrowed-source root still evacuated
+72.37/63.63 MB and needed 6.70/14.66 MB of peak extra heap in the separate
+instrumented run.
+
+To test the loss of cache-local child finishing directly, another three-block
+comparison kept the existing fixed eight-bit partition and child sorter,
+changing only when the child sorter ran. The deferred variant sorted the
+contiguous buckets after root completion, like the direct-destination variant.
+
+| Full sort | Serial ms | Eight-worker ms | Eight-worker UMC MB/sort |
+|---|---:|---:|---:|
+| Public | 54.62 | 13.79 | 443 |
+| Fixed root, finish on placement | 53.79 | 14.72 | 426 |
+| Fixed root, finish after join | 57.09 | 16.31 | 564 |
+| Direct destination, finish after join | 63.83 | 15.01 | 492 |
+
+Deferring the identical finisher cost a paired 1.055/1.111 times the
+on-placement control, losing all three blocks at each worker count. The
+direct-destination path reduces that deferred path's eight-worker point
+estimate, but not the public sort's. The additional eight-worker UMC traffic
+of deferred finishing is consistent with losing the cache-local overlap of
+placement and child sorting. Root-only and full-sort controller counts have
+different dirty-line lifetimes and overlapping work, so their differences are
+not isolated child costs.
+
+These are process-level screens without independent code-placement controls.
+UMC counts are system-wide, corrected for each block's idle rate; serial
+traffic is particularly noisy. The prototypes passed small stable keyed-row
+checks with random, tied and skewed keys and non-block-aligned lengths; they
+do not establish the general owned-record and unwind contract. Reopen direct
+destination scatter only with a construction that eliminates substantial
+unread-source evacuation **and** keeps child finishing local to final writes
+(or avoids an intermediate root entirely). Savings from removing the root
+chain transfer alone cannot be credited as a full-sort improvement.

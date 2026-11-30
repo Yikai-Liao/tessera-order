@@ -26,7 +26,7 @@ def reference_argsort(a, axis=-1, descending=False):
 
         def key(i):
             value = lane[i].item()
-            nan = isinstance(value, float) and value != value
+            nan = isinstance(value, (float, np.floating)) and value != value
             return (nan, 0 if nan else -value if descending else value)
 
         outputs[position] = sorted(range(len(lane)), key=key)
@@ -96,7 +96,7 @@ def check_key_operations(a, key, axis, descending=False, threads=1):
                 value = values[i]
                 if isinstance(value, np.generic):
                     value = value.item()
-                nan = isinstance(value, float) and value != value
+                nan = isinstance(value, (float, np.floating)) and value != value
                 return (nan, 0 if nan else -value if descending else value)
 
             order = sorted(range(length), key=order_key)
@@ -115,7 +115,7 @@ def check_key_operations(a, key, axis, descending=False, threads=1):
                     value = actual_keys[i]
                     if isinstance(value, np.generic):
                         value = value.item()
-                    nan = isinstance(value, float) and value != value
+                    nan = isinstance(value, (float, np.floating)) and value != value
                     return (nan, 0 if nan else -value if descending else value)
 
                 positions = sorted(range(length), key=actual_key)
@@ -1027,6 +1027,19 @@ def test_extended_precision_callback_edits_preserved(kind, name):
 )
 def test_high_dimensional_arrays():
     numeric = np.array([3, 1, 2]).reshape((1,) * 63 + (3,))
+    for dtype, key in (("i4", int), ([("score", "i4")], lambda r: int(r["score"]))):
+        a = np.array([3, 1, 2], dtype=dtype).reshape((1,) * 63 + (3,))
+        calls = []
+        def counted(value):
+            calls.append(key(value))
+            return key(value)
+        for name in ("sort", "argsort", "partition", "argpartition"):
+            calls.clear()
+            result = getattr(ts, name)(a, *([1] if "partition" in name else []), axis=None, key=counted)
+            assert calls == [3, 1, 2]
+            assert (result.tolist() if name.startswith("arg") else [key(x) for x in result]) == (
+                [1, 2, 0] if name.startswith("arg") else [1, 2, 3]
+            )
     objects = numeric.astype(object)
     for a, key in ((numeric, None), (objects, int)):
         assert ts.sort(a, axis=63, key=key).ravel().tolist() == [1, 2, 3]
@@ -1040,27 +1053,40 @@ def test_key_resize_cannot_advance_stale_iterators():
     import subprocess
 
     code = """
+import sys
 import numpy as np
 import tessera_order as ts
-for name in ('sort', 'sort_inplace', 'argsort', 'partition', 'partition_inplace', 'argpartition'):
-    for axis in (-1, None):
-        if axis is None and name.endswith('inplace'):
-            continue
-        a = np.arange(12, dtype='i8')
-        calls = []
-        def key(x):
-            value = int(x)
-            calls.append(value)
-            if len(calls) == 1:
-                a.resize(2_000_000, refcheck=False)
-            return value
-        try:
-            getattr(ts, name)(a, *([1] if 'partition' in name else []), axis=axis, key=key)
-        except ValueError as error:
-            assert 'array modified during sort' in str(error), (name, error)
-        else:
-            raise AssertionError((name, axis, 'resize was not detected'))
-        assert len(calls) == 1, (name, calls)
+name, raw_axis = sys.argv[1:]
+axis = None if raw_axis == 'None' else int(raw_axis)
+a = np.arange(12, dtype='i8')
+calls = []
+metadata = (a.shape, a.strides, a.dtype)
+address = a.__array_interface__['data'][0]
+def key(x):
+    value = int(x)
+    calls.append(value)
+    if len(calls) == 1:
+        a.resize(2_000_000, refcheck=False)
+        a.resize(12, refcheck=False)
+        a[:] = np.arange(12)
+        assert a.__array_interface__['data'][0] != address
+        assert (a.shape, a.strides, a.dtype) == metadata
+    return value
+try:
+    getattr(ts, name)(a, *([1] if 'partition' in name else []), axis=axis, key=key)
+except ValueError as error:
+    assert 'array modified during sort' in str(error), (name, error)
+else:
+    raise AssertionError((name, axis, 'resize was not detected'))
+assert len(calls) == 1, (name, calls)
 """
-    result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=30)
-    assert result.returncode == 0, result.stdout + result.stderr
+    # Separate allocators prevent earlier resizes from recycling the old block.
+    for name in NAMES:
+        for axis in (-1, None):
+            if axis is None and name.endswith("inplace"):
+                continue
+            result = subprocess.run(
+                [sys.executable, "-c", code, name, str(axis)],
+                capture_output=True, text=True, timeout=30,
+            )
+            assert result.returncode == 0, result.stdout + result.stderr

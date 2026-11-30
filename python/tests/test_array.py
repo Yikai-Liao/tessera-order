@@ -69,7 +69,7 @@ def test_empty_and_argument_errors():
         fn = getattr(ts, name)
         with pytest.raises(ValueError):
             fn(empty, 0)
-        result = fn(empty, [])
+        result = fn(empty, [], threads=sys.maxsize)
         if name.endswith("inplace"):
             assert result is None
         else:

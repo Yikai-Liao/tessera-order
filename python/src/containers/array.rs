@@ -60,6 +60,7 @@ pub(super) fn execute(
                 &storage(&probe, ty)?,
                 Request {
                     output: Output::Indices,
+                    threads: crate::pool::Threads::Serial,
                     ..request
                 },
             )?;

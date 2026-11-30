@@ -123,27 +123,6 @@ fn lanes<'py>(
     Ok(Box::new(indices.map(move |index| moved.get_item(index?))))
 }
 
-fn keyed_lanes<'py>(
-    a: &Bound<'py, PyAny>,
-    np: &Bound<'py, PyAny>,
-    axis: Option<usize>,
-) -> PyResult<Box<dyn Iterator<Item = PyResult<Bound<'py, PyAny>>> + 'py>> {
-    if axis.is_none() {
-        let ndim = a.cast::<PyUntypedArray>()?.ndim();
-        if ndim <= 32 {
-            return Ok(Box::new(std::iter::once(a.getattr("flat"))));
-        }
-        let shape = a.cast::<PyUntypedArray>()?.shape().to_vec();
-        let indices = np
-            .getattr("ndindex")?
-            .call1((PyTuple::new(a.py(), &shape[..])?,))?
-            .try_iter()?;
-        let source = a.clone();
-        return Ok(Box::new(indices.map(move |index| source.get_item(index?))));
-    }
-    lanes(a, np, axis)
-}
-
 /// Copy POD as opaque records when `NumPy` authorizes that view. Reference-bearing
 /// and custom dtypes retain `NumPy`'s own lifecycle-aware representation.
 fn snapshot<'py>(
@@ -240,13 +219,30 @@ pub(super) fn execute(
         };
         let mut scalars = keys::ScalarTypes::new(py)?;
         let mut numeric = Vec::new();
-        let mut source_lanes = keyed_lanes(&source, np, axis)?;
+        // Flattened callbacks must read live records, including non-contiguous
+        // structured views. NumPy owns C-order indexing at every dimensionality.
+        let mut source_lanes = if axis.is_none() {
+            Box::new(std::iter::once(Ok(source.clone())))
+                as Box<dyn Iterator<Item = PyResult<Bound<'_, PyAny>>>>
+        } else {
+            lanes(&source, np, axis)?
+        };
         loop {
             metadata_unchanged()?;
             let Some(lane) = source_lanes.next() else {
                 break;
             };
-            let mut values = lane?.try_iter()?;
+            let lane = lane?;
+            let mut values: Box<dyn Iterator<Item = PyResult<Bound<'_, PyAny>>>> = if axis.is_none()
+            {
+                let indices = np
+                    .getattr("ndindex")?
+                    .call1((PyTuple::new(py, &shape)?,))?
+                    .try_iter()?;
+                Box::new(indices.map(move |index| lane.get_item(index?)))
+            } else {
+                Box::new(lane.try_iter()?)
+            };
             let mut keys = NumericKeys::Empty;
             loop {
                 // A callback can reallocate even when it restores shape and values.

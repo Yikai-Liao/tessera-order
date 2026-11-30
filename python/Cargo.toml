@@ -31,3 +31,7 @@ unreachable_pub = "warn"
 undocumented_unsafe_blocks = "warn"
 missing_safety_doc = "warn"
 doc_markdown = "warn"
+
+# Keep binding dependencies and checks independent of the engine workspace.
+[workspace]
+resolver = "3"

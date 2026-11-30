@@ -12,7 +12,7 @@
 | Native adapters or implementation-session tooling | Implementation comparison checks |
 | Shared benchmark Rust inputs, adapter kernels, plan selection/expansion, sampling or build configuration | Implementation comparison checks and PR revision measurement |
 | Revision execution or shard validation | PR revision measurement |
-| Reports, status or publication tooling | Repository tooling checks only |
+| Reports, status, local experiment commands or publication tooling | Repository tooling checks only |
 | Python public-call benchmark fixtures | Repository tooling checks only; run the installed-package experiment locally |
 | Markdown, site inputs, shared figure templates or the figure engine (`rust/tessera-trace/`) | Docs |
 | C++ library inputs | C++ validation, when its manifest exists |

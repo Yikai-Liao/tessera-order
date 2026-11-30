@@ -54,7 +54,7 @@ const ROUTES: [RegExp, Lane[]][] = [
   // The site serializes these colours into its implementation picker at build time.
   [/^bench\/report\/implementation-tone\.ts$/, ["docs"]],
   [
-    /\.test\.ts$|^bench\/(code-(change|source)\.ts$|continuous\/(?!paired\.ts$)|report\/|local\/(report|counters|layout)\.ts$)|^\.github\/scripts\/|^tools\/(code|status|repository)\.ts$|^(biome|tsconfig)\.json$/,
+    /\.test\.ts$|^bench\/(code-(change|source)\.ts$|continuous\/(?!paired\.ts$)|report\/|local\/(report|counters|layout)\.ts$)|^\.github\/scripts\/|^tools\/(code|status|repository|experiments)\.ts$|^(biome|tsconfig)\.json$/,
     [],
   ],
   [

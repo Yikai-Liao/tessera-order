@@ -142,6 +142,16 @@ Host: AMD Ryzen 7 8845H, CPUs `0,2,4,6,8,10,12,14` (one SMT sibling per core), `
 
 Fivefold scaling holds for random `u32` only (4M/8M/16M: 4.09×/6.23×/5.56×; 8B rows: 4.76×/4.56×/4.09×). Adaptive single-thread roots did not scale (`zipf2` 0.96–1.00×, `sorted` 0.42–0.89×, `reverse` 0.87–0.94×; `row_u32/sorted` varied 0.42–1.41× across binaries, cause unresolved). At `7ab58c9` (10M random), relocation moved 0.76–0.79× input bytes (~40% re-relocation), lock contention was negligible, scatter reached ~39 GB/s logical traffic (STREAM: 35 GB/s cached, 56 GB/s NT), and cycles split 39% tile sorter (28% L1 store misses on 12-bit second passes), 23% scatter, 26% copies, 10% bucket finishing.
 
+<a id="full-width-root-movement"></a>
+
+**Memory-controller check at `bbbfaf6` (Ryzen 7 8845H, random 10M `u64`, one hardware thread per core).** Five local blocks gated all four UMCs' read/write CAS counts around the public sort, excluding input restoration and verification. Median whole-call times at 1/2/4/8 cores were 51.3/28.0/17.7/12.4 ms. At eight cores the controllers sustained 41.6 GB/s including background traffic, versus 54.4 GB/s for an ordinary streaming copy and 61.7 GB/s for non-temporal streaming writes with streaming reads. Subtracting each block's idle rate recovered 4.35 GB read and 4.29 GB written for a calibration with 4.295 GB expected each way; the eight-core sort incurred about 436 MB of read and write traffic per 80 MB input. These are system-wide counter estimates sensitive to background traffic. In a separately instrumented binary, eight-core root scatter took 3.94 ms at 47.7 GB/s and ledger completion including child sorting took 8.25 ms at 38.6 GB/s. These phase averages show higher bandwidth demand in scatter and more elapsed time in completion; shorter intervals can still saturate. Sorting on four cores with the other four streaming large arrays took 130.9 ms versus 19.4 ms idle and 19.6 ms with the same loop on L1-resident arrays. This establishes sensitivity to shared-memory contention on this workload. A twelve-block comparison of explicit next-source prefetch against an instruction-width-preserving NOP patch gave median prefetch/no-hint time ratios of 1.011 serially and 0.999 at eight workers; identical-copy A/A medians were 0.959 and 1.020. The hint did not establish a gain.
+
+A five-block prototype screen on the same host compared complete sorts with reference outputs, using UMC bytes corrected by each block's idle rate. For 10M full-width random `u64`, aligning shard/bucket edges and placing full blocks through disjoint permutation chains took 16.73 ms at eight workers (562 MB estimated UMC traffic) versus 12.22 ms for the current engine (425 MB). Single-read bucket distribution with an 80 MB reusable arena, private overflow tails and final-band sorting in the original slice took 11.43 ms (estimated 402 MB vs 425 MB per sort), but serial took 63.07 ms vs 51.28 ms. A histogram-directed streaming scatter that left the result in a reusable second buffer took 10.94 ms at eight workers (391 MB) and 64.25 ms serially. The arena allocation was outside timing. These screens lack independent code-placement controls and do not establish a general benefit from changing the full sort's workspace contract. For 10M direct `u64` with a common high 48-bit prefix and random low 16 bits, a prototype that confirmed the prefix while counting all 65,536 suffixes and regenerated the keys took 10.44 vs 27.98 ms serially and 5.25 vs 11.25 ms at eight workers. One histogram occupied 512 KiB per shard. This is evidence for evaluating a budgeted wider counted window on direct keys; the screen covered one distribution and no arbitrary record payloads.
+
+The same five-block study also tested 1M random 128B records with repeated maximum keys. Sorting compact key/index descriptors, then gathering payloads into an output allocation and copying back, took 102.0/44.0 ms (serial/eight workers) versus 56.1/51.5 ms for the public sort. Returning the output allocation took 94.2/35.2 ms. These linear-space paths reduced parallel elapsed time on wide records but increased serial cost; they leave the full sort's in-place workspace problem open.
+
+**Cache-local scatter and root-only control on full-width keys.** On the same 10M random input, scattering inside 32,768-record tiles and then gathering their fragments into final bands for sorting took 12.70 vs 12.66 ms at eight workers and 63.58 vs 50.65 ms serially. This prototype used a reusable 80 MB arena. It also lost on 90%-one-key and sorted inputs without the engine's adaptive routes. In a separate seven-block diagnostic binary, replacing only the parallel root child callback with a no-op kept the real eight-bit scatter and source ledger; the resulting slice matched a reference stable sort by the high byte on every call. The root-only control took 12.91 ms versus 16.88 ms for complete sorting in that binary. Child sorting normally overlaps movement, so subtracting these times does not isolate child CPU time. Root distribution and contiguous placement alone consumed most of the elapsed time on this input.
+
 Historical bounded staging vs materialization (block permutation + sequential 7.4 ms compaction chain) at equal root plans (8 workers, 10M random, median ms): `u32` 7.7 vs 11.1 (1.33×, only direction passing both copies), `{u32,u32}` 14.0 vs 16.8 (1.15–1.19×), `u64` 18.3 vs 17.0 (0.97–0.98×), `{u64,u32}` 35.5 vs 31.7 (0.86–0.91×). All four lay inside the [former staging window](https://github.com/Yikai-Liao/tessera-order/blob/76a985fd47275ef60b024d7b0b20c237a1069efb/docs/design/engine.md#bounded-staging); uniform roots above it remain unmeasured.
 
 **Parallel argsort (directional 3-block screen at `c7e0aa5`, Ryzen 7 8845H, CPUs `0,2,4,6,8,10,12,14`, `powersave`, boost/SMT on, Rust 1.100.0, alignment flags, including O(n) index output allocation; no placement controls):** whole-call speedup vs paired serial `argsort` (serial A/A 0.86–1.14 at 1M random, 0.98–1.02 at 10M random, 0.76–1.24 at 1M `skew99`/`sorted`) at 4/8 workers on random 1M/10M inputs: `u64` 3.54×/5.11× (1M) and 2.91×/3.80× (10M), `{u64,u32}` 3.40×/4.15× (1M) and 2.76×/3.31× (10M), `record128` 3.54×/5.30× (1M) — 10×–37× faster than `rayon par_sort_by` on indices and within 1.02–1.50× of `par_sort` at 8 workers, with O(P√n) workspace beyond the returned index vector (10M random `u64`: 9.0 MB at `t4`, 13.7 MB at `t8`, vs `par_sort` 8.7 MB / 13.1 MB). `d16` scaled 2.0×–2.5× at 1M and 1.28×–1.40× at 10M; `sorted` scaled 1.45×–2.39× with 0 B extra workspace; `skew99` scaled 1.94×–1.97× at 10M, while 1M `u64/skew99` at `t4` ran 1.37× slower than serial `argsort` (block range 1.37–1.74×; serial hits `SourceOrder`, while `par_argsort` runs a serial `scan_varying_bits` pass over the 990k-element zero-prefix tie bucket).
@@ -241,4 +251,156 @@ Distinguishing structural from routing changes guides evidence choice, but fixed
 
 - **Direct source ledger (C, [PR #120](https://github.com/Yikai-Liao/tessera-order/pull/120), accepted):** protects the full destination prefix before resolving its relocatable source, eliminating the first C prototype's per-bucket block temporary and mandatory streaming copy ([PR #118](https://github.com/Yikai-Liao/tessera-order/pull/118), rejected as submitted on process-level 4-thread alerts up to +22.6% on `row_u64/skew99/1M` and +13.4% on `u64/skew99/1M`, without isolating source effects). Retires parallel cycle snapshots and sequential compaction recovery within O(P√n), with the scoped `skew99/1M` exception listed under [open losses](#landed-with-open-losses). Above-window revision timing and placement-controlled skew attribution remain open.
 - **Independent packing (A, [PR #117](https://github.com/Yikai-Liao/tessera-order/pull/117), rejected):** permutes blocks then snapshots unread source suffixes per segment before packing (`O(P²Rb) = O(P^{3/2}√(Rn))`, exceeding the public bound). Removed owner locks and free discovery, but kept permutation recovery and triggered process-level 4-thread alerts on wide `sparse_digits/1M` (+26.9%) and `u64/far_swaps/1M` (+15.9%), rejecting the prototype as submitted without ruling out other packing forms. Dependent frontier waiting would reintroduce coordination and deadlock hazards under suspending callbacks.
-- **Scattered completion (B, modeled rejection):** per-node arenas risk linear frontier growth; a P-lane gather–append–compact arena retires staging locks but turns direct placement into three full-record transfers plus a post-join sequential materialization ([`scatteredCompletion.test.ts`](../.vitepress/theme/sim/scatteredCompletion.test.ts)). Direct-final scattered variants remain untested.
+- **Scattered completion (B, modeled rejection):** per-node arenas risk linear frontier growth; a P-lane gather–append–compact arena retires staging locks but turns direct placement into three full-record transfers plus a post-join sequential materialization ([`scatteredCompletion.test.ts`](../.vitepress/theme/sim/scatteredCompletion.test.ts)). See the [full-width root measurements](#full-width-root-movement) for the costs of block permutation, tile-local scatter followed by gathering, and a reusable linear arena.
+
+#### First child pass during parent-band placement (tested on Copy records)
+
+A prototype at `bbbfaf6` gathered one bucket's live source prefixes in stable shard and chain order into worker scratch, retiring each source through its verified owner. After counting the child digit, it protected the whole destination and scattered from scratch directly into the final band. The first contiguous version of that band was already partitioned by the child digit. The matched control placed the parent first, then ran the identical child pass and finisher.
+
+On 10M full-width random `u64` (Ryzen 7 8845H), a 14-bit child digit lost substantially against the public sort. A four-bit digit, preserved candidate bits and reusable tile workspace recovered near parity. In seven shuffled process blocks, the final fused/public paired latency ratio was 0.976 serial (4/7 wins) and 1.030 at eight workers (3/7 wins); against the matched child-pass control it was 0.989/0.952. There were no independent placement controls. Eight-worker idle-corrected UMC traffic was 442 MB per fused sort versus 445 MB for the public sort. All records entered the fused path with a relaxed 65,535-record cap, while none entered with the ordinary serial 8,192-word tile cap. At one million records, the final prototype also lost on random words and stable keyed rows. The fixed root bypassed adaptive skew and ordered routes.
+
+The movement counters explain the limit: gathering a bucket early frees its own sources, but its final band still intersects other buckets' live sources. Root evacuations fell only from 69.4 to 68.8 MB (eight workers) and rose from 78.1 to 78.4 MB (serial) on an 80 MB input, compared with ordinary placement at the same root. The fused path still gathers and scatters every admitted record. Peak extra heap grew from 3.79 to 4.33 MB serially and from 11.21 to 13.76 MB in parallel. Reopen this direction with a mechanism that materially reduces cross-bucket destination conflicts or removes a full transfer without paying for another pass.
+
+The prototype verified stable outputs for Copy words and keyed rows. General owned records need a recovery guard for scratch-held records after their sources retire, with stable shard order, frozen classification, no locks spanning user code and allocation-free restoration. A production construction also needs a proof of live scratch bounds for suspended callbacks and progress when protecting whole bands. See the [root movement measurements](#full-width-root-movement) and the other completion studies above for the alternatives already screened.
+
+#### Striped scatter into estimated destination bands (Copy prototype, rejected as measured)
+
+Gemini 4 Neon proposed and implemented a two-phase alternative to the source ledger. It divides estimated destination bands into disjoint rounds of stripes, reads one stripe per band, counts and groups the round in scratch, and writes each bucket into its own stripe with bounded overflow storage. Counts indexed by source band, destination bucket and round restore global input order during completion. Estimated and actual band boundaries are monotone, so overlapping destination bands induce an acyclic dependency order; backup of cross-worker stripe fragments permits independent completion ranges. A child scatter and ordinary tile-sized finishers restore the final band. When overflow or a large child exceeds the prototype's budget, it restores stable source order and invokes the existing engine. The prototype supports Copy records and consistent extractors; it does not establish the production workspace or unwind contract.
+
+At `bbbfaf6` on Ryzen 7 8845H, three preliminary blocks screened six-bit and seven-bit roots, 4/8 KiB stripes and cached versus non-temporal stores. The best eight-worker point estimate used seven bits, 8 KiB stripes and non-temporal writes. Seven additional randomized process blocks of five complete 10M full-width random `u64` sorts each compared that geometry with equal-width bands, sampled bands and the real public sort in the same binary. Each repetition matched an independent stable reference. All records entered the candidate path, without fallback.
+
+| 10M random `u64` | Serial ms | Eight-worker ms | Eight-worker UMC MB/sort |
+|---|---:|---:|---:|
+| Public sort | 56.59 | 13.50 | 436 |
+| Equal-width bands | 64.64 | 18.35 | 429 |
+| Sampled bands | 66.26 | 20.15 | 475 |
+
+Paired candidate/public median latency ratios were 1.134/1.368 (equal-width) and 1.166/1.511 (sampled) serially/at eight workers, with zero wins in all seven blocks for each pairing. Idle-corrected serial UMC estimates were 546/368/365 MB respectively, but system-wide background and cache residency limit attribution. In separate phase-gated eight-worker runs, the first scatter alone took 8.39 ms and 206 MB (equal-width) or 9.36 ms and 233 MB (sampled). The lower preliminary UMC point estimate did not generalize to the seven-block result.
+
+The geometry delivered the intended savings in destination conflicts: equal-width bands spilled about 1.00 MB and backed up 0.07 MB of cross-worker sources; sampled bands spilled 2.82 MB and backed up 1.45 MB. However, each round counts and reads its source stripes again to group records in scratch, transposes its count matrix, and writes the groups back. Completion reads fragmented source order and scatters it again. Gated cycle samples on the equal-width path placed 30% in the round scatter and 33% in band completion, with another 4% in non-temporal copies; reduction in conflict copying alone did not reduce elapsed time. Allocator measurements (one fixed seed) gave peak extra heap of 3.69/11.37 MB (public), 4.21/12.60 MB (equal-width) and 8.99/20.18 MB (sampled), serial/parallel.
+
+Three-block one-million-record controls for sampled bands also lost on random and tie-heavy 16B rows and on sorted words (the prototype bypasses order preparation), while 90%-one-key inputs fell back. A biased word distribution (80% of keys confined to the low 60 bits, remaining keys full-width) ran 6.57 to 2.13 ms at eight workers but 4.42 to 5.74 ms serially; that narrow result does not establish a general gain. All process timings lack independent code-placement controls. Reopen striped placement with a cheaper complete round and stable completion construction, demonstrating measured traffic and whole-call savings under sampled geometry as well as the equal-width control. A production version would also need bounded spill/metadata lifetimes across input sizes, reentrant callback progress and owned-record recovery.
+
+#### Recovering the savings of striped placement (follow-up)
+
+A one-read round replaces the original histogram-directed compact scratch layout with fixed-capacity bucket slots and stable overflow lists. It derives each source stripe's counts from cursor differences. An initial slack-and-retry version restored the two-pass path before any source overwrite on exhaustion; the sampled geometry retried all 77 rounds in its 10M test. The subsequent overflow lists keep the single classification pass under uneven capacities. A further variant redirects each bucket's write pointer from scratch to its home stripe after that stripe has been completely read, eliminating the pending copy for later records. Both retain stable per-source counts and the original completion/fallback rules.
+
+At `bbbfaf6`, seven randomized process blocks of five sorts per case on the same 10M uniform `u64` workload gave the following medians. The first-phase-only comparison used separate gated runs, and each complete output matched an independent reference.
+
+| Variant | Serial ms | Eight-worker ms | Eight-worker UMC MB/sort | Eight-worker paired time ratio / wins |
+|---|---:|---:|---:|---:|
+| Public | 57.99 | 15.19 | 435 | — |
+| Original equal-width stripes | 66.59 | 18.59 | 477 | 1.276 / 0 of 7 |
+| Equal-width one-read | 69.43 | 13.37 | 374 | 1.005 / 3 of 7 |
+| Sampled one-read | 72.71 | 15.03 | 404 | 1.066 / 3 of 7 |
+| Equal-width incremental direct writes | 67.86 | 14.97 | 391 | 1.060 / 2 of 7 |
+
+The equal-width one-read candidate reduced eight-worker gated first-phase time from 7.74 to 5.71 ms, with no whole-call parallel gain established by paired ratios. Its serial paired ratio was 1.248; the sampled one-read ratio was 1.254. Smaller stripes and larger slack did not establish a better combination in three-block screens. The sampled one-read and incremental variants also regressed random and tie-heavy 16B rows at one million records.
+
+Separate five-block core-PMU measurements on the same geometry identify the cost of preserving source order. Eight-worker retired instructions per sort were 625M (public), 740M (original striped) and 766M (one-read); demand L2 data requests were 25.0M, 37.9M and 38.1M, while demand L2 misses were 2.41M, 1.77M and 1.58M. Lower off-chip volume therefore coexisted with more instructions and more on-chip accesses. Striped ordering converts each bucket from physical round order into source-band order, visiting roughly 1.26M count-matrix cells across the 77 rounds and 128 source and destination bands. Eight-worker branch misses were 0.36M public, 2.27M original striped and 2.40M one-read. Consuming the same physical stripes in round order with the same child scatter (direct-value control, still constructing the matrix) reduced branch misses to 0.33M and instructions to 693M; this control cannot preserve distinguishable equal-key records.
+
+Three-block completion controls did not recover a general improvement. Coalescing stable fragments in a 4 KiB buffer before child scatter added local copies and lost against the ordinary one-read equal-width path (13.70 vs 12.58 ms at eight workers, with the public sort at 12.95 ms). Gathering the full band in stable order and sorting afterward took 19.89 ms vs 17.65 ms for the original fused equal-width path in its own study. Coarser 4–6-bit roots with one whole-band gather followed by cooperative parallel sorting reduced first-phase time to about 4–5 ms but took at least 25.93 ms overall, vs 13.03 ms public. Gathering in physical order, argsorting the band, and repairing equal-key indices by source-band/round rank preserved duplicate stability but ran 23.42 ms at eight workers on 10M random words (13.46 ms public); random/tie-heavy 1M rows took 3.24/16.77 ms (1.76/1.84 ms public). All were Copy-only process-level screens.
+
+Removing the source-order count matrix entirely is valid for direct primitive values with indistinguishable equal keys. A separate seven-block screen tried this control with double-read and one-read scatter, on equal-width and sampled bands. The equal-width one-read path took 11.31 vs 13.38 ms at eight workers (paired ratio 0.819, six of seven wins; 346 vs 441 MB UMC), but 58.25 vs 54.00 ms serially (1.102). With sampled bands it took 13.27 ms (paired 0.964, four wins) and 60.52 ms serially (1.121). The double-read direct path stayed near serial parity on equal-width bands (0.985); it did not establish a general gain. A separate three-block core-PMU screen of the equal-width one-read matrix-free path measured 686M instructions, 35.8M demand L2 data requests, 1.09M demand misses and 0.44M branch misses at eight workers (public 625M/25.1M/2.40M/0.39M). The allocator-instrumented follow-up measured 2.98/11.29 MB extra heap on that path versus 3.69/11.41 MB public; sampled one-read matrix-free needed 7.77/18.92 MB. Direct-value correctness controls covered ties, skew and ordered input as well as the uniform workload. This isolates a possible gain when provenance is unnecessary, while the data-dependent sampled admission and keyed-record stability costs remain open. Reopen a general striped mechanism only with a cheaper stable construction that replaces the per-fragment work; lower payload evacuation or lower DRAM traffic alone is insufficient.
+
+Further independent three-block screens of larger stripes (16/32/64 KiB requested, subject to the per-worker geometry cap) did not provide an inexpensive way to reduce the fragment count. With eight workers, equal-width one-read times were 17.01/23.81/22.28/21.10 ms at 8/16/32/64 KiB versus 15.81 ms public; UMC estimates rose from 371 MB to 612–764 MB with the larger requests. Serial 32 KiB improved that candidate to 60.81 from 71.52 ms (62.30 ms public), while sampled 32 KiB took 64.86 ms. The screen covered independent worker rounds; a cooperative shared round has different cache and scheduling costs.
+
+#### Home-band block chains (second independent candidate)
+
+Gemini 4 Neon reconsidered the striped construction and implemented monotone source-band chains. Estimated home bands are also source streams; each owns one chain per destination bucket across proportional read rounds, so concatenating chains in source-band order preserves stability without the source/bucket/round count matrix. Writers claim already-read home blocks through read and allocation cursors, use bounded overflow storage when no home block is available, and fall back to an off-home ledger when necessary. Next-digit histograms can be accumulated during root scatter; completion walks the chains into child scatter scratch or gathers the whole band for normal sorting. The working prototype uses Copy records, including distinguishable equal-key rows. It does not establish the public asymptotic scratch or callback recovery contract.
+
+Initial three-block 10M full-width random `u64` screens showed conflict movement falling to a few MB but no complete-sort speedup. After cache-line separation, block-size and read-frontier changes, seven shuffled blocks of five sorts compared one fixed implementation with the same public entry. The default used 1 KiB blocks and 32/64 home bands serially/at eight workers; the other variants used 2 KiB blocks or full-band gather with 1 KiB blocks. Every call matched an independent stable reference, and all entered the candidate.
+
+| 10M random `u64` | Serial ms | Eight-worker ms | Eight-worker UMC MB/sort | Eight-worker paired time ratio / wins |
+|---|---:|---:|---:|---:|
+| Public | 58.93 | 14.97 | 448 | — |
+| Home chains, fused child scatter | 63.94 | 16.27 | 420 | 1.068 / 1 of 7 |
+| Home chains, 2 KiB blocks | 63.27 | 16.51 | 437 | 1.098 / 1 of 7 |
+| Home chains, full-band gather | 61.21 | 15.92 | 413 | 1.021 / 2 of 7 |
+
+Candidate diagnostics counted 2.18 MB additional off-home/overflow and boundary movement at eight workers for the default and gather paths (1.27 MB with 2 KiB blocks; the metric is not the original ledger's evacuation counter). The prototype reported about 17 MB auxiliary workspace for the default/gather paths and 20 MB with 2 KiB blocks, above the earlier public allocator measurement. In separate gated three-block runs including plan and sliver setup, the default root took 9.31 ms and 160 MB UMC; full-band gather's root took 9.11 ms and 169 MB. The earlier public root scatter phase alone used 3.94 ms in a separate binary, so those timings motivate a matched phase comparison rather than exact source attribution.
+
+Three-block whole-call core-PMU measurements at eight workers found public/default/gather retired instructions of 625/642/657M, demand L2 accesses 25.5/32.5/27.5M, demand L2 misses 2.78/2.51/4.23M, branch misses 0.41/0.47/0.49M, and cycles 422/479/483M. The source-order branching penalty of striped completion has disappeared, but memory accesses and execution cycles remain higher. Gated root cycle samples on the default placed about 83% in the record scatter loop and 11% in block allocation, while whole-call samples placed about 35% each in scatter and chain completion. Atomics are one cost rather than the dominant sampled root function. The 1M random/tie-heavy 16B row controls regressed even in the 2 KiB and whole-band gather variants; heavy skew and the biased input fell back, and ordered input bypassed the public adaptive route. The process screens have no independent placement controls.
+
+A subsequent flat-chain-arena and alternative leaf-finisher prototype regressed further in a three-block screen (30.18 ms at eight workers with the default, versus 14.90 ms public); its full-band gather control took 16.18 ms. The final revised prototype, frozen after the agent's further iterations, was independently confirmed in seven more blocks. Public/default/2 KiB/gather times were 55.89/62.65/61.57/59.72 ms serial and 14.53/15.31/15.60/14.34 ms at eight workers. Paired eight-worker time ratios were 1.119/1.147/0.959 (3/0/4 wins out of seven); serial ratios were 1.136/1.096/1.073 (zero wins each). For the gather control, eight-worker corrected UMC fell from 473 to 413 MB and extra off-home/overflow/boundary movement was 2.22 MB, but prototype auxiliary accounting was 17.77 MB. One-million-record keyed random/tie-heavy row times at eight workers were 2.46/2.36 ms versus 1.84/1.76 ms public. All six focused release tests and every measured full sort passed exact reference checks. Reopen home allocation when a construction retains the inherent source order while showing both lower root scatter cost and cheaper cache-local completion. Eliminating the count matrix and most destination conflicts has not by itself established a general stable-sort improvement.
+
+#### Exact-destination scatter from relocatable original blocks
+
+A Copy-only prototype at `bbbfaf6` tried removing the intermediate bucket
+chains altogether. An exact per-shard histogram gives every shard a stable,
+disjoint final interval for each root bucket. Each shard consumes its original
+logical source blocks in input order, even after relocation, and buffers a
+single aligned output block per bucket. A full block goes directly to its final
+physical position; the existing owner ledger evacuates any unread original
+block that overlaps that destination. Partial shard/bucket edges wait until
+the sources have all retired. Unlike aligned-block permutation, there is no
+subsequent permutation or bucket-chain transfer.
+
+On the Ryzen 7 8845H, three shuffled blocks of three timed repetitions compared
+the ordinary eight-bit root with the direct-destination variant on 10M
+full-width random `u64`. The fixed-root control used the real block partition
+with no bucket callback. The fixed full sorter used that same root, calling
+the public serial sorter for each completed bucket. The direct full sorter
+used the identical child sorter after the root joined. Every root-only
+partition matched an independent stable high-byte ordering, and every full
+sort matched the complete stable reference.
+
+| Variant | Serial ms | Eight-worker ms | Eight-worker UMC MB/sort |
+|---|---:|---:|---:|
+| Public full sort | 52.94 | 13.57 | 434 |
+| Fixed root only | 20.36 | 11.56 | 390 |
+| Direct destination, root only | 32.34 | 10.30 | 358 |
+| Fixed full sort | 53.90 | 14.97 | 437 |
+| Direct destination, full sort | 69.03 | 15.30 | 516 |
+
+The direct root's paired time ratio was 1.613 serially and 0.943 at eight
+workers (zero and three wins out of three); the complete sort relative to
+public was 1.304/1.117 (no wins). Explicit 128- and 512-record blocks did not
+recover a complete-sort gain. Separate allocator/ledger diagnostics on one
+seed counted 78.04/70.23 MB of evacuation for the fixed root and 72.37/63.47 MB
+for the direct root, serially/at eight workers. Peak extra heap for the direct
+root was 5.23/10.22 MB versus 3.69/10.57 MB for the fixed root. Direct placement
+removes the bucket-chain transfer but still moves most of an input's worth of
+unread sources; the exact histogram also reads the whole input.
+
+A follow-up borrowed each original block under its owner guard and rotated
+full writer buffers into a pending list, publishing destinations only after
+retiring that source. This avoids copying each original block to a private
+read buffer. In three further shuffled blocks, the borrowed-source root took
+26.39/11.15 ms versus the fixed root's 20.68/11.44 ms, with paired ratios
+1.296/0.998. The complete borrowed-source sort took 62.88/16.82 ms versus
+53.38/13.70 ms public, with no wins. Widening the borrowed-source root to nine
+bits took 67.77/20.38 ms. The eight-bit borrowed-source root still evacuated
+72.37/63.63 MB and needed 6.70/14.66 MB of peak extra heap in the separate
+instrumented run.
+
+To test the loss of cache-local child finishing directly, another three-block
+comparison kept the existing fixed eight-bit partition and child sorter,
+changing only when the child sorter ran. The deferred variant sorted the
+contiguous buckets after root completion, like the direct-destination variant.
+
+| Full sort | Serial ms | Eight-worker ms | Eight-worker UMC MB/sort |
+|---|---:|---:|---:|
+| Public | 54.62 | 13.79 | 443 |
+| Fixed root, finish on placement | 53.79 | 14.72 | 426 |
+| Fixed root, finish after join | 57.09 | 16.31 | 564 |
+| Direct destination, finish after join | 63.83 | 15.01 | 492 |
+
+Deferring the identical finisher cost a paired 1.055/1.111 times the
+on-placement control, losing all three blocks at each worker count. The
+direct-destination path reduces that deferred path's eight-worker point
+estimate, but not the public sort's. The additional eight-worker UMC traffic
+of deferred finishing is consistent with losing the cache-local overlap of
+placement and child sorting. Root-only and full-sort controller counts have
+different dirty-line lifetimes and overlapping work, so their differences are
+not isolated child costs.
+
+These are process-level screens without independent code-placement controls.
+UMC counts are system-wide, corrected for each block's idle rate; serial
+traffic is particularly noisy. The prototypes passed small stable keyed-row
+checks with random, tied and skewed keys and non-block-aligned lengths; they
+do not establish the general owned-record and unwind contract. Reopen direct
+destination scatter only with a construction that eliminates substantial
+unread-source evacuation **and** keeps child finishing local to final writes
+(or avoids an intermediate root entirely). Savings from removing the root
+chain transfer alone cannot be credited as a full-sort improvement.

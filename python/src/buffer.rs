@@ -48,6 +48,13 @@ fn execute_typed<T: Element + NumericElem>(
         .kth
         .map(|kth| normalize_kth(kth, buffer.item_count()))
         .transpose()?;
+    if ranks.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(if request.output == Output::Indices {
+            (0..buffer.item_count()).collect()
+        } else {
+            Vec::new()
+        });
+    }
     let mut pointer = buffer
         .as_slice_ptr()
         .ok_or_else(|| PyTypeError::new_err("expected contiguous storage"))?;

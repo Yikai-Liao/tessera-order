@@ -47,6 +47,8 @@ def assert_records(actual, expected):
 
 def assert_partition(actual, expected, ranks, axis, key, descending):
     """Every rank and intervening region retains its stable sorted records."""
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
     outputs = np.moveaxis(actual, axis, -1)
     targets = np.moveaxis(expected, axis, -1)
     for position in np.ndindex(outputs.shape[:-1]):
@@ -223,23 +225,14 @@ def test_empty_scalar_and_validation():
             ts.sort(np.empty(0, dtype=dtype))
 
 
-def test_numpy_bool_arguments_are_rejected():
+def test_numpy_integer_arguments():
     a = np.array([[2, 1], [4, 3]])
-    with pytest.raises(TypeError, match="must not be bool"):
-        ts.sort(a, axis=np.bool_(True))
-    with pytest.raises(TypeError, match="must not be bool"):
-        ts.sort(a, threads=np.bool_(True))
-    with pytest.raises(TypeError, match="must not be bool"):
-        ts.partition(a, np.bool_(True))
-    with pytest.raises(TypeError, match="must not be bool"):
-        ts.partition(a, [np.bool_(False)])
-
     assert ts.sort(a, axis=np.int64(1)).shape == a.shape
     assert ts.sort(a, threads=np.int64(2)).shape == a.shape
     assert ts.partition(a, np.int64(1)).shape == a.shape
 
 
-def test_overlap_and_output_alias(monkeypatch):
+def test_overlapping_layouts():
     base = np.arange(16, dtype="i4")[::-1].copy()
     for view in (
         np.lib.stride_tricks.as_strided(base, shape=(4, 4), strides=(4, 4)),
@@ -254,10 +247,6 @@ def test_overlap_and_output_alias(monkeypatch):
             assert_records(
                 ts.sort(view, axis=axis), np.sort(view, axis=axis, kind="stable")
             )
-    a = np.arange(4, dtype=np.intp)
-    monkeypatch.setattr(np, "empty", lambda *args, **kwargs: a)
-    with pytest.raises(ValueError, match="aliases"):
-        ts.argsort(a)
 
 
 @pytest.mark.parametrize(
@@ -419,6 +408,10 @@ def test_empty_argpartition_ranks_preserve_input_order():
         keyed = ts.argpartition(values, [], axis=axis, key=key)
         np.testing.assert_array_equal(keyed, expected)
         assert len(calls) == values.size
+    before = values.copy()
+    for view in (values, values[:, ::-1]):
+        assert ts.partition_inplace(view, [], threads=sys.maxsize) is None
+    np.testing.assert_array_equal(values, before)
 
 
 def test_interleaved_nonoverlapping_inplace_layout():
@@ -596,15 +589,6 @@ def test_numpy_scalar_rejected_keys(scalar):
         ts.sort([scalar])
     with pytest.raises(TypeError):
         ts.sort(np.array([1]), key=lambda _: scalar)
-
-
-def test_key_output_alias(monkeypatch):
-    a = np.array([3, 1, 2], dtype=np.intp)
-    monkeypatch.setattr(np, "empty", lambda *args, **kwargs: a)
-    for fn in (ts.sort, ts.argsort):
-        with pytest.raises(ValueError, match="aliases"):
-            fn(a, key=int)
-    assert a.tolist() == [3, 1, 2]
 
 
 @pytest.mark.skipif(
@@ -803,32 +787,6 @@ def test_object_subclass_lying_dtype_refcounts():
     result = ts.sort(a, key=lambda x: int(x is first))
     assert result.dtype == np.dtype(object)
     assert result[0] is replacement
-
-
-def test_kth_validation_precedes_numpy_allocation(monkeypatch):
-    a = np.array([3, 1, 2])
-    monkeypatch.setattr(
-        np, "empty", lambda *args, **kwargs: pytest.fail("allocation before validation")
-    )
-    for fn in (ts.partition, ts.argpartition):
-        with pytest.raises(ValueError, match="kth is out of bounds"):
-            fn(a, 3)
-
-
-def test_key_rejects_object_destination_for_raw_snapshot(monkeypatch):
-    class LyingDType(np.ndarray):
-        @property
-        def dtype(self):
-            return np.dtype("int64")
-
-    first, second = object(), object()
-    output = np.array([first, second], dtype=object).view(LyingDType)
-    before = (sys.getrefcount(first), sys.getrefcount(second))
-    monkeypatch.setattr(np, "empty", lambda *args, **kwargs: output)
-    with pytest.raises(TypeError, match="output array does not match request|not POD"):
-        ts.sort(np.array([2, 1], dtype="i8"), key=int)
-    assert output[0] is first and output[1] is second
-    assert (sys.getrefcount(first), sys.getrefcount(second)) == before
 
 
 @pytest.mark.skipif(

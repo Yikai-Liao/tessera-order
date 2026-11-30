@@ -68,7 +68,12 @@ def test_empty_and_argument_errors():
     assert (
         ts.sort(unicode_empty, key=lambda _: pytest.fail("key called")) == unicode_empty
     )
+    with pytest.raises(TypeError, match="unsupported numeric dtype"):
+        ts.sort(unicode_empty)
     a = array.array("i", [2, 1])
+    assert ts.partition_inplace(a, [], threads=sys.maxsize) is None
+    assert a.tolist() == [2, 1]
+    assert ts.argpartition(a, [], threads=sys.maxsize) == [0, 1]
     for axis in (-1, 0, None):
         assert ts.sort(a, axis).tolist() == [1, 2]
     for axis in (-2, 1, 2**200, -(2**200)):
@@ -166,7 +171,9 @@ def test_key_operations(typecode, values, key, descending):
         assert calls == list(a)
         return result
 
-    assert run(ts.sort, a) == expected
+    result = run(ts.sort, a)
+    assert result.typecode == a.typecode
+    assert result == expected
     assert run(ts.argsort, a) == order
     assert_array_partition(
         run(ts.partition, a, ranks), expected, ranks, key, descending

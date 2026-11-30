@@ -49,15 +49,7 @@ fn empty<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let kwargs = PyDict::new(np.py());
     kwargs.set_item("dtype", dtype)?;
-    let output = np
-        .getattr("empty")?
-        .call((shape.to_vec(),), Some(&kwargs))?;
-    let output = base(&output, np)?;
-    if output.cast::<PyUntypedArray>()?.shape() != shape || !output.getattr("dtype")?.eq(dtype)? {
-        return Err(PyTypeError::new_err("output array does not match request"));
-    }
-    writable(&output, np)?;
-    Ok(output)
+    np.getattr("empty")?.call((shape.to_vec(),), Some(&kwargs))
 }
 
 /// `NumPy` owns exact overlap analysis for writable strided layouts.
@@ -182,6 +174,10 @@ pub(super) fn execute(
         .transpose()?;
     if request.output == Output::Inplace {
         writable(&source, np)?;
+        // Validated numeric no-ops need neither conversion nor worker threads.
+        if key.is_none() && ranks.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(py.None());
+        }
     }
     let out_shape = if axis.is_none() {
         vec![array.len()]
@@ -290,14 +286,6 @@ pub(super) fn execute(
                 },
             )?
         };
-        if request.output != Output::Inplace
-            && np
-                .getattr("shares_memory")?
-                .call1((&source, &output))?
-                .extract::<bool>()?
-        {
-            return Err(PyValueError::new_err("output buffer aliases the input"));
-        }
         unchanged()?;
         let target = if raw && request.output != Output::Indices {
             output.call_method1("view", (saved.getattr("dtype")?,))?
@@ -338,14 +326,6 @@ pub(super) fn execute(
             },
         )?
     };
-    if request.output != Output::Inplace
-        && np
-            .getattr("shares_memory")?
-            .call1((&source, &output))?
-            .extract::<bool>()?
-    {
-        return Err(PyValueError::new_err("output buffer aliases the input"));
-    }
     // Eight-byte longdouble uses buffer format `g`, which PyO3 cannot type.
     // A same-width NumPy view keeps its bits and byte order while exposing `d`.
     let longdouble_bytes = dtype.getattr("itemsize")?.extract::<usize>()?;

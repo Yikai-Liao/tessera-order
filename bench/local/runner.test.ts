@@ -2,17 +2,17 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { catalog, criterionId, SORT } from "../catalog.ts";
 import { pairedRun } from "../continuous/fixtures/paired.ts";
-import { loadPlan, planFeatures } from "../plan.ts";
-import { simdFeatures } from "../workspace.ts";
+import { loadPlan, parsePlan, planFeatures } from "../plan.ts";
+import { simdFeatures, workingTreeDirty } from "../workspace.ts";
 import { revisionThreads, summarizeLocal } from "./model.ts";
 import { renderLocalReport } from "./report.ts";
-import { comparisonCpus, selectedCases, serialBaselineManifest } from "./runner.ts";
+import { compareLocal, comparisonCpus, selectedCases, serialBaselineManifest } from "./runner.ts";
 import { measureSamples, serialLanes } from "./samples.ts";
 
 test("retained budgets survive catalog changes without accepting incomplete samples", async (t) => {
@@ -290,4 +290,53 @@ test("Go preparation returns absent-module baseline before building", {
     head: "HEAD^{commit}",
   });
   await assert.rejects(readFile(join(out, "prepared.json")), { code: "ENOENT" });
+});
+
+test("Go preparation rejects untracked coordinator configuration", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "tessera-go-dirty-config-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const git = (...args: string[]) => {
+    const result = spawnSync("git", ["-C", root, ...args], { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  await mkdir(join(root, "go/tessera"), { recursive: true });
+  await writeFile(join(root, "go/tessera/go.mod"), "module example.org/fixture\n");
+  git("init", "-q");
+  git("add", ".");
+  git(
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.org",
+    "-c",
+    "commit.gpgsign=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "commit",
+    "-qm",
+    "fixture",
+  );
+  assert.equal(await workingTreeDirty(root), false);
+  await mkdir(join(root, ".cargo"));
+  const config = join(root, ".cargo/config.toml");
+  await writeFile(config, '[build]\nrustflags = ["-C", "opt-level=0"]\n');
+  const out = join(root, "out");
+  await assert.rejects(
+    compareLocal({
+      root,
+      out,
+      baseline: "HEAD",
+      language: "go",
+      prepareOnly: true,
+      plan: parsePlan({
+        schema: 3,
+        implementations: ["go-tessera"],
+        include: [{ types: ["u64"], distributions: ["random"], lengths: [48] }],
+      }),
+    }),
+    /Go preparation requires a clean committed checkout/,
+  );
+  await assert.rejects(readFile(join(out, "prepared.json")), { code: "ENOENT" });
+  await rm(config);
+  assert.equal(await workingTreeDirty(root), false);
 });

@@ -510,14 +510,7 @@ export async function compareLocal(options: LocalOptions) {
     }))
   )
     return { kind: "no-baseline", baseline, head };
-  const dirty = go
-    ? Boolean(
-        await command("git", ["status", "--porcelain", "--untracked-files=no"], {
-          cwd: root,
-          capture: true,
-        }),
-      )
-    : await workingTreeDirty(root);
+  const dirty = await workingTreeDirty(root);
   if (go && dirty) throw new Error("Go preparation requires a clean committed checkout");
   const threads = revisionThreads(options.plan, language);
   // Probe before compiling; do not silently publish an uncontrolled ASLR run.

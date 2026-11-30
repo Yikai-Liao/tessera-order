@@ -97,6 +97,7 @@ def measure(loops):
         result = operation()
         elapsed += perf_counter() - start
         validate(result)
+        del result
     return elapsed
 
 # Identical names let pyperf compare providers and the repeated Tessera control.

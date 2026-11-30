@@ -3,11 +3,13 @@
 """Complete Python calls; pyperf owns workers, calibration, metadata and results."""
 
 import random
+from time import perf_counter
 
 import pyperf
 import tessera_order as ts
 
-CASES = ("list-sort", "list-inplace", "numpy-sort", "numpy-argsort", "numpy-strided", "numpy-key")
+CASES = ("list-sort", "list-key", "list-inplace", "numpy-sort", "numpy-inplace",
+         "numpy-argsort", "numpy-strided", "numpy-key")
 
 
 def worker_args(cmd, args):
@@ -24,26 +26,31 @@ if args.length < 1:
 
 # A fresh RNG and immutable source make every provider/worker see identical data.
 rng = random.Random(1)
-values = [rng.randrange(256) for _ in range(args.length)]
+values = [rng.randrange(256) for _ in range(args.length * (2 if args.case == "numpy-strided" else 1))]
 reference = args.provider == "reference"
 runner.metadata.update(tessera_version=ts.__version__, core_version=ts.__core_version__,
                        tessera_extension=ts._core.__file__, case=args.case, length=args.length)
 
 if args.case.startswith("list"):
     source = values
-    expected = sorted(source)
+    snapshot = source.copy()
+    key = (lambda value: value % 8) if args.case == "list-key" else None
+    expected = sorted(source, key=key)
     if args.case == "list-inplace":
         # Both providers include identical input restoration in this complete call.
         def operation():
             result = source.copy()
             if reference:
-                result.sort()
+                returned = result.sort()
             else:
-                ts.sort_inplace(result)
-            return result
+                returned = ts.sort_inplace(result)
+            return returned, result
+        expected = (None, expected)
     else:
-        operation = (lambda: sorted(source)) if reference else (lambda: ts.sort(source))
-    assert operation() == expected
+        operation = (lambda: sorted(source, key=key)) if reference else (lambda: ts.sort(source, key=key))
+    def validate(result):
+        assert result == expected
+        assert source == snapshot
 else:
     import numpy as np
 
@@ -57,16 +64,40 @@ else:
         records["key"], records["index"] = source, np.arange(source.size)
         source = records
         key = lambda record: int(record["key"])
+    assert source.size == args.length
     indices = np.argsort(source["key"] if key else source, kind="stable")
     expected = indices if args.case == "numpy-argsort" else source[indices]
-    if args.case == "numpy-argsort":
+    if args.case == "numpy-inplace":
+        def operation():
+            result = source.copy()
+            if reference:
+                returned = result.sort(kind="stable")
+            else:
+                returned = ts.sort_inplace(result)
+            return returned, result
+    elif args.case == "numpy-argsort":
         operation = (lambda: np.argsort(source, kind="stable")) if reference else (lambda: ts.argsort(source))
     elif key:
         operation = (lambda: np.take(source, np.argsort(source["key"], kind="stable"))) if reference else (lambda: ts.sort(source, key=key))
     else:
         operation = (lambda: np.sort(source, kind="stable")) if reference else (lambda: ts.sort(source))
-    assert operation().tobytes() == expected.tobytes()
     source.flags.writeable = False
+    def validate(result):
+        if args.case == "numpy-inplace":
+            returned, result = result
+            assert returned is None
+        assert result.tobytes() == expected.tobytes()
+
+
+def measure(loops):
+    # pyperf owns calibration and statistics; only complete calls enter the timer.
+    elapsed = 0.0
+    for _ in range(loops):
+        start = perf_counter()
+        result = operation()
+        elapsed += perf_counter() - start
+        validate(result)
+    return elapsed
 
 # Identical names let pyperf compare providers and the repeated Tessera control.
-runner.bench_func(f"{args.case}/{args.length}", operation)
+runner.bench_time_func(f"{args.case}/{args.length}", measure)

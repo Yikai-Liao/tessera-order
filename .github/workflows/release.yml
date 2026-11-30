@@ -94,6 +94,13 @@ jobs:
             release="$(gh release view "$RELEASE_TAG" --json isDraft,assets)"
           fi
 
+          while IFS= read -r name; do
+            if [[ "$name" == */* || ! -f "dist/$name" ]]; then
+              echo "GitHub release contains uploaded asset '$name' absent from this build; reuse the original tested artifacts or publish a new version" >&2
+              exit 1
+            fi
+          done < <(jq -r '.assets[] | select(.state == "uploaded") | .name' <<< "$release")
+
           while IFS= read -r -d '' artifact; do
             name="${artifact##*/}"
             if jq -e --arg name "$name" '.assets | any(.name == $name and .state == "uploaded")' <<< "$release" >/dev/null; then

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { availableParallelism, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { catalog, criterionId, SORT } from "../catalog.ts";
 import { pairedRun } from "../continuous/fixtures/paired.ts";
@@ -292,7 +292,7 @@ test("Go preparation returns absent-module baseline before building", {
   await assert.rejects(readFile(join(out, "prepared.json")), { code: "ENOENT" });
 });
 
-test("Go preparation rejects untracked coordinator configuration", async (t) => {
+test("Go preparation checks the checkout before creating its log", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "tessera-go-dirty-config-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const git = (...args: string[]) => {
@@ -317,26 +317,59 @@ test("Go preparation rejects untracked coordinator configuration", async (t) => 
     "fixture",
   );
   assert.equal(await workingTreeDirty(root), false);
-  await mkdir(join(root, ".cargo"));
-  const config = join(root, ".cargo/config.toml");
-  await writeFile(config, '[build]\nrustflags = ["-C", "opt-level=0"]\n');
-  const out = join(root, "out");
-  await assert.rejects(
-    compareLocal({
-      root,
-      out,
-      baseline: "HEAD",
-      language: "go",
-      prepareOnly: true,
-      plan: parsePlan({
-        schema: 3,
-        implementations: ["go-tessera"],
-        include: [{ types: ["u64"], distributions: ["random"], lengths: [48] }],
+  const prepare = (out: string) =>
+    spawnSync(
+      process.execPath,
+      [
+        resolve("tools/index.ts"),
+        "continuous",
+        "prepare",
+        "HEAD",
+        "--language",
+        "go",
+        "--out",
+        out,
+      ],
+      {
+        cwd: root,
+        encoding: "utf8",
+        env: { ...process.env, TESSERA_BENCH_WORK: join(root, "go/tessera/go.mod") },
+      },
+    );
+  await t.test("untracked coordinator configuration prevents output", async (t) => {
+    await mkdir(join(root, ".cargo"));
+    const config = join(root, ".cargo/config.toml");
+    await writeFile(config, '[build]\nrustflags = ["-C", "opt-level=0"]\n');
+    t.after(() => rm(config, { force: true }));
+    const out = join(root, "dirty/out");
+    await assert.rejects(
+      compareLocal({
+        root,
+        out,
+        baseline: "HEAD",
+        language: "go",
+        prepareOnly: true,
+        plan: parsePlan({
+          schema: 3,
+          implementations: ["go-tessera"],
+          include: [{ types: ["u64"], distributions: ["random"], lengths: [48] }],
+        }),
       }),
-    }),
-    /Go preparation requires a clean committed checkout/,
-  );
-  await assert.rejects(readFile(join(out, "prepared.json")), { code: "ENOENT" });
-  await rm(config);
-  assert.equal(await workingTreeDirty(root), false);
+      /Go preparation requires a clean committed checkout/,
+    );
+    await assert.rejects(readFile(join(out, "prepared.json")), { code: "ENOENT" });
+    const dirty = prepare(out);
+    assert.equal(dirty.status, 1, dirty.stderr);
+    assert.match(dirty.stderr, /Go preparation requires a clean committed checkout/);
+    await assert.rejects(readFile(`${out}.log`), { code: "ENOENT" });
+  });
+  await t.test("a new log inside a clean checkout allows preparation to start", async () => {
+    assert.equal(await workingTreeDirty(root), false);
+    const out = join(root, "clean/out");
+    const clean = prepare(out);
+    assert.equal(clean.status, 1, clean.stderr);
+    assert.match(clean.stderr, /(?:EEXIST|ENOTDIR).*go\.mod/);
+    assert.ok(await readFile(join(out, "plan.json"), "utf8"));
+    await readFile(`${out}.log`);
+  });
 });

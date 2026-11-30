@@ -56,7 +56,7 @@ const ROUTES: [RegExp, Lane[]][] = [
   ],
   [/^\.github\/scripts\/install_native_tools\.sh$/, ["comparison"]],
   [/^bench\/plot\//, ["docs"]],
-  [/^bench\/tracking\/(result|history)\.ts$/, ["benchmark", "benchmark_go", "docs"]],
+  [/^bench\/(go-build|tracking\/(result|history))\.ts$/, ["benchmark", "benchmark_go", "docs"]],
   // The site serializes these colours into its implementation picker at build time.
   [/^bench\/report\/implementation-tone\.ts$/, ["docs"]],
   [

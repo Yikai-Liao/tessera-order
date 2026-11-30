@@ -56,17 +56,17 @@ export function continuousCommands(program: Command) {
         const out = resultDirectory(root, options.out);
         if (options.language !== "go" && options.language !== "rust")
           throw new Error("Unsupported benchmark language");
-        const revision = baseline ?? "HEAD";
         const language = options.language;
-        await runTask(out, Boolean(program.opts().verbose), () =>
-          compareLocal({
-            root,
-            baseline: revision,
-            plan: language === "go" ? { ...plan, implementations: ["go-tessera"] } : plan,
-            out,
-            language,
-            prepareOnly: true,
-          }),
+        const comparison = {
+          root,
+          baseline: baseline ?? "HEAD",
+          plan: language === "go" ? { ...plan, implementations: ["go-tessera"] } : plan,
+          out,
+          language,
+          prepareOnly: true,
+        } as const;
+        await compareLocal(comparison, (operation) =>
+          runTask(out, Boolean(program.opts().verbose), operation),
         );
       },
     );

@@ -7,8 +7,8 @@ import {
   operationComparison,
   parseCaseId,
 } from "../catalog.ts";
+import type { GoBuild } from "../go-build.ts";
 import type { Plan } from "../plan.ts";
-import type { GoBuild } from "../tracking/result.ts";
 
 export { caseId } from "../catalog.ts";
 

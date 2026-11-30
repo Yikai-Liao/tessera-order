@@ -3,7 +3,7 @@
 import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { command } from "../tools/process.ts";
-import { type GoBuild, readGoBuild } from "./tracking/result.ts";
+import { type GoBuild, readGoBuild } from "./go-build.ts";
 import { copySnapshot, type Workspace } from "./workspace.ts";
 
 export async function buildGoWorker(root: string, workspace: Workspace) {

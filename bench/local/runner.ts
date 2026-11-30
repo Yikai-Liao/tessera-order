@@ -492,8 +492,11 @@ export async function comparePrepared(options: {
 }
 
 /** Compare an immutable working-tree snapshot with a commit, retaining only results. */
-export async function compareLocal(options: LocalOptions) {
-  const { root, out, language = "rust" } = options;
+export async function compareLocal(
+  options: LocalOptions,
+  withOutput = <T>(operation: () => Promise<T>) => operation(),
+) {
+  const { root, language = "rust" } = options;
   const go = language === "go";
   if (
     options.prepareOnly &&
@@ -509,9 +512,20 @@ export async function compareLocal(options: LocalOptions) {
       capture: true,
     }))
   )
-    return { kind: "no-baseline", baseline, head };
+    return withOutput(async () => ({ kind: "no-baseline", baseline, head }));
   const dirty = await workingTreeDirty(root);
   if (go && dirty) throw new Error("Go preparation requires a clean committed checkout");
+  return withOutput(() => compareRevisions(options, baseline, head, dirty));
+}
+
+async function compareRevisions(
+  options: LocalOptions,
+  baseline: string,
+  head: string,
+  dirty: boolean,
+) {
+  const { root, out, language = "rust" } = options;
+  const go = language === "go";
   const threads = revisionThreads(options.plan, language);
   // Probe before compiling; do not silently publish an uncontrolled ASLR run.
   if (!go && platform() === "linux") await command("setarch", ["-R", "true"]);

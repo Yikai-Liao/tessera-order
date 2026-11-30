@@ -160,7 +160,7 @@ test("routing keeps library, comparison and revision checks with their owners", 
       { benchmark: true, benchmark_go: true },
     ],
     [
-      ["bench/tracking/result.ts", "bench/tracking/history.ts"],
+      ["bench/go-build.ts", "bench/tracking/result.ts", "bench/tracking/history.ts"],
       { benchmark: true, benchmark_go: true, docs: true },
     ],
     [["bench/report/implementation-tone.ts"], { docs: true }],

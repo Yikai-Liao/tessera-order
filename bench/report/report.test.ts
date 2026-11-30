@@ -213,6 +213,7 @@ test("short reports retain their declared budget and reject missing or extra blo
   const dataset = createFixture(3);
   await writeFixture(directory, dataset);
   const loaded = await loadRun([directory]);
+  assert.equal(loaded.manifest.go_build, undefined);
   assert.equal(loaded.manifest.blocks, 3);
   await writeReport([directory]);
   assert.match(
@@ -583,7 +584,7 @@ test("mixed runs report Go timings and retain required Rust memory", async (t) =
   c.columns.push(column);
   c.routes[column] = "Sort";
   assert.throws(() => validateRun(dataset), /Go column provenance/);
-  dataset.manifest.go_build = {
+  const goBuild = {
     binary_sha256: "a".repeat(64),
     build_info: {
       GoVersion: "go1.27.4",
@@ -591,6 +592,7 @@ test("mixed runs report Go timings and retain required Rust memory", async (t) =
       Deps: [{ Path: "github.com/klauspost/radsort", Version: "v1.1.0" }],
     },
   };
+  dataset.manifest.go_build = goBuild;
   await writeFixture(dir, dataset);
   await writeReport([dir]);
   const report = await readFile(join(dir, "report", "index.md"), "utf8");
@@ -603,4 +605,18 @@ test("mixed runs report Go timings and retain required Rust memory", async (t) =
   assert.throws(() => validateRun(dataset), /missing memory sample/);
   dataset.memory.push(rustMemory, { ...rustMemory, column });
   assert.throws(() => validateRun(dataset), /invalid or duplicate memory sample/);
+  dataset.memory.pop();
+  for (const [name, settings] of [
+    ["missing GOEXPERIMENT", []],
+    ["scalar GOEXPERIMENT", [{ Key: "GOEXPERIMENT", Value: "" }]],
+  ] as const) {
+    await t.test(name, async () => {
+      dataset.manifest.go_build = {
+        ...goBuild,
+        build_info: { ...goBuild.build_info, Settings: [...settings] },
+      };
+      await writeFixture(dir, dataset);
+      await assert.rejects(loadRun([dir]), /Expected a Go SIMD benchmark build/);
+    });
+  }
 });

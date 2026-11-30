@@ -8,9 +8,9 @@ import {
   referenceColumn,
   revisionSampling,
 } from "../catalog.ts";
+import { type GoBuild, readGoBuild } from "../go-build.ts";
 import { type Plan, parsePlan, planExecutions, planOperations } from "../plan.ts";
 import { summarizeRatios } from "../statistics.ts";
-import { type GoBuild, readGoBuild } from "../tracking/result.ts";
 import type { BuildProvenance } from "../workspace.ts";
 
 /** Revision builds replace only the Tessera library, so a revision comparison measures only

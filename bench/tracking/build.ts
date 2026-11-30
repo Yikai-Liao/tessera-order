@@ -14,6 +14,7 @@ import {
   SORT,
 } from "../catalog.ts";
 import { buildGoWorker, goBuildInfo } from "../go.ts";
+import type { GoBuild } from "../go-build.ts";
 import { loadPlan, type Plan, plansByOperation } from "../plan.ts";
 import { withComparisonWorkspace } from "../release.ts";
 import {
@@ -25,7 +26,7 @@ import {
 import { reportFailure } from "./failure.ts";
 import { columnSlug, trackingColumn, trackingImplementation } from "./implementations.ts";
 import { remoteJobs } from "./jobs.ts";
-import { type GoBuild, runSchema, type TrackingRun } from "./result.ts";
+import { runSchema, type TrackingRun } from "./result.ts";
 
 /** Local image name shared by the build and measurement stages; the registry tag is the measurer's. */
 export const localImage = (column: Column) => `tessera-tracking:${columnSlug(column)}`;

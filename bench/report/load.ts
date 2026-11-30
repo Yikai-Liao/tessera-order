@@ -12,6 +12,7 @@ import {
   referenceColumn,
   validateOperation,
 } from "../catalog.ts";
+import { readGoBuild } from "../go-build.ts";
 import { parsePlan, planOperations } from "../plan.ts";
 import { pairedBudget } from "../statistics.ts";
 import {
@@ -114,11 +115,7 @@ function parseManifest(value: unknown): Manifest {
   if (value.go_build !== undefined) {
     assertObject(value.go_build);
     assertString(value.go_build.binary_sha256);
-    const info = value.go_build.build_info;
-    assertObject(info);
-    assertString(info.GoVersion);
-    if (!Array.isArray(info.Settings) || !Array.isArray(info.Deps))
-      throw new Error("missing Go build settings or module versions");
+    readGoBuild(value.go_build.build_info);
   }
   const ids = new Set<string>();
   for (const c of value.cases) {

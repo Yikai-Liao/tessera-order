@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-import { access } from "node:fs/promises";
+import { access, mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { type Command, InvalidArgumentError, Option } from "commander";
 import { stringify as stringifyToml } from "smol-toml";
@@ -15,6 +15,7 @@ import { writeReport } from "../bench/report/index.ts";
 import { pairedBudget } from "../bench/statistics.ts";
 import { workingTreeDirty } from "../bench/workspace.ts";
 import { parseLogicalCpu } from "./options.ts";
+import { command } from "./process.ts";
 import { repositoryRoot, resultDirectory, runTask } from "./tasks.ts";
 
 interface MeasurementOptions extends SelectionOptions {
@@ -203,6 +204,60 @@ export function experimentCommands(program: Command) {
             layoutControl: options.layoutControl,
           }),
         );
+      },
+    );
+
+  compare
+    .command("python")
+    .description("Compare installed Python public calls using pyperf")
+    .option(
+      "--python <executable>",
+      "Python with tessera-order, pyperf and optional numpy",
+      "python",
+    )
+    .option("--case <name>", "case from bench/python/cases.py", "numpy-sort")
+    .option("--length <records>", "input length", parsePositiveInteger, 65536)
+    .option("--cpu <list>", "pin pyperf workers to a CPU list", parseLogicalCpu)
+    .option("--fast", "pyperf quick screen")
+    .option("--out <directory>", "new result directory")
+    .action(
+      async (options: {
+        python: string;
+        case: string;
+        length: number;
+        cpu?: string;
+        fast?: boolean;
+        out?: string;
+      }) => {
+        const root = await repositoryRoot();
+        const out = resultDirectory(root, options.out);
+        await runTask(out, Boolean(program.opts().verbose), async () => {
+          await mkdir(out);
+          const files = ["tessera", "reference", "control"].map((provider) =>
+            join(out, `${provider}.json`),
+          );
+          for (const [index, provider] of ["tessera", "reference", "control"].entries()) {
+            await command(
+              options.python,
+              [
+                join(root, "bench/python/cases.py"),
+                "--provider",
+                provider,
+                "--case",
+                options.case,
+                "--length",
+                String(options.length),
+                "-o",
+                files[index],
+                ...(options.cpu ? ["--affinity", options.cpu] : []),
+                ...(options.fast ? ["--fast"] : []),
+              ],
+              { cwd: root },
+            );
+          }
+          await command(options.python, ["-m", "pyperf", "compare_to", ...files, "--table"]);
+          return { protocol: "pyperf", results: files };
+        });
       },
     );
 

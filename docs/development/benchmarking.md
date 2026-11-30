@@ -26,6 +26,16 @@ Run `bun run tools` from the repository root after `bun install --frozen-lockfil
 
 CLI benchmark builds, including hosted ones, align loops and non-fallthrough blocks to 64 bytes (`-C llvm-args=-align-loops=64`, `-C llvm-args=-align-all-nofallthru-blocks=6`) for both revisions, Rust competitors and memory workers. The builder prepends these to the flags a Cargo probe resolves from the environment and configuration, so explicit values override them, and records the effective flags in provenance. Direct Cargo commands keep their own configuration.
 
+### Python public calls
+
+`bun run tools compare python --python PATH --case numpy-sort --length 65536 --out DIR` measures the installed binding against a Python/NumPy reference and repeats Tessera as an A/A control. Install the binding and `pyperf` in the selected interpreter; NumPy cases also require NumPy. This command reuses repository process cancellation, logs and result directories, while [pyperf](https://pyperf.readthedocs.io/) owns worker processes, warmups, calibration, affinity, machine metadata, JSON results and comparison. The typed Rust harness cannot measure Python conversion and writeback, so Python results use pyperf's protocol and do not enter the Rust verdict or figures.
+
+Choose `list-sort`, `list-key`, `list-inplace`, `numpy-sort`, `numpy-inplace`, `numpy-argsort`, `numpy-strided` or `numpy-key`; `--length` is the number of records sorted, including strided views. Fixtures use the same seeded input across providers and validate each output and input preservation outside its timed interval. Every timed call includes allocation and conversion; both in-place cases include the same copy to restore input for both providers. NumPy references use stable ordering; `list-key` uses equivalent callbacks and `numpy-key` compares structured-field sorting with callable-key ordering. `--cpu LIST` sets worker affinity and `--fast` gives an exploratory screen. Use release-built bindings, inspect the A/A control and repeat in reverse provider order before attributing a difference; these short comparisons are not engine performance acceptance.
+
+For a reverse-order repeat, use a fresh directory and run `PATH bench/python/cases.py --case numpy-sort --length 65536 --provider NAME -o DIR/NAME.json` for `control`, `reference`, then `tessera`; pass the same `--affinity LIST` when pinning workers.
+
+Results are `tessera.json`, `reference.json` and `control.json`; the adjacent task log retains pyperf's table and instability warnings. Run `PATH -m pyperf compare_to DIR/tessera.json DIR/reference.json DIR/control.json --table` to compare retained results again. Keep the installed wheel alongside results when build identity matters; the result metadata records the package/core versions and extension location, not a source-revision guarantee.
+
 ### Optional local AOT CLI
 
 For frequent CLI calls, a local [Bun AOT](https://bun.com/docs/compiler/aot) executable reduces startup and module loading; it does not change the Rust kernels. It needs a Bun with `bun compile` (validated with `1.4.4-canary.1+447ff870b`; stable `1.4.4` lacks it), builds for the host platform and is validated on Linux x86-64 only:
@@ -371,7 +381,7 @@ Native sorts compare keys in C or C++; each FFI call sorts a complete buffer, th
 
 ## Timing and statistics
 
-For every sample the runner restores independent buffers outside the timed region, clocks only the batch of sort calls, then verifies every output outside the clock. Stable variants must match the standard stable reference exactly; unstable records must be ordered, contain each original index once and preserve every payload.
+For every sample the native runner restores independent buffers outside the timed region, clocks only the batch of sort calls, then verifies every output outside the clock. Stable variants must match the standard stable reference exactly; unstable records must be ordered, contain each original index once and preserve every payload. The [Python experiment](#python-public-calls) times individual complete calls and validates them outside each interval; pyperf owns calibration and repetition.
 
 Calibration sizes a batch from one verified warm-up sort, a minimum sample duration (default 5 ms) and a prepared-buffer cap (256 MiB), with at least one buffer. Input and stable reference are generated once per case and shared; only one variant's buffers are resident at a time, so working sets differ with speed. Scratch allocation is inside the timed call.
 

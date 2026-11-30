@@ -1069,7 +1069,7 @@ def test_flat_key_failure_has_no_per_position_index_workspace():
     assert peak < 8 * a.nbytes + 128_000
 
 
-def test_key_resize_cannot_advance_stale_iterators():
+def test_key_resize_stops_before_advancing_iterators():
     import subprocess
 
     code = """
@@ -1080,27 +1080,29 @@ name, raw_axis = sys.argv[1:]
 axis = None if raw_axis == 'None' else int(raw_axis)
 a = np.arange(12, dtype='i8')
 calls = []
-metadata = (a.shape, a.strides, a.dtype)
+values = a.copy()
 address = a.__array_interface__['data'][0]
+moved = False
 def key(x):
+    global moved
     value = int(x)
     calls.append(value)
     if len(calls) == 1:
         a.resize(2_000_000, refcheck=False)
+        a[:12] = values
         a.resize(12, refcheck=False)
-        a[:] = np.arange(12)
-        assert a.__array_interface__['data'][0] != address
-        assert (a.shape, a.strides, a.dtype) == metadata
+        a.shape = values.shape
+        moved = a.__array_interface__['data'][0] != address
     return value
 try:
     getattr(ts, name)(a, *([1] if 'partition' in name else []), axis=axis, key=key)
 except ValueError as error:
+    assert moved, (name, axis, 'unchanged storage was rejected')
     assert 'array modified during sort' in str(error), (name, error)
 else:
-    raise AssertionError((name, axis, 'resize was not detected'))
-assert len(calls) == 1, (name, calls)
+    assert not moved, (name, axis, 'relocated storage was not detected')
+assert len(calls) == (1 if moved else 12), (name, calls)
 """
-    # Separate allocators prevent earlier resizes from recycling the old block.
     for name in NAMES:
         for axis in (-1, None):
             if axis is None and name.endswith("inplace"):

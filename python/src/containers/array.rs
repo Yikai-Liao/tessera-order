@@ -49,14 +49,17 @@ pub(super) fn execute(
     let ranks = validate_1d(request, len)?;
     if len == 0 {
         if key.is_none() {
+            let itemsize: usize = ty
+                .getattr("itemsize")?
+                .call_method1("__get__", (a, ty))?
+                .extract()?;
+            let typecode = ty.getattr("typecode")?.call_method1("__get__", (a, ty))?;
+            let probe = ty.call1((typecode,))?;
+            probe.call_method1("frombytes", (PyBytes::new(py, &vec![0; itemsize]),))?;
             buffer::execute_lane(
-                &storage(a, ty)?,
+                &storage(&probe, ty)?,
                 Request {
-                    output: if request.output == Output::Inplace {
-                        Output::Inplace
-                    } else {
-                        Output::Indices
-                    },
+                    output: Output::Indices,
                     threads: crate::pool::Threads::Serial,
                     ..request
                 },

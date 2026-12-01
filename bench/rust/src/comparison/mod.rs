@@ -40,66 +40,60 @@ struct Options {
     sampling: run::Sampling,
     go_worker: Option<PathBuf>,
     go_build: Option<Value>,
-    go_routes: BTreeMap<(String, &'static str, Execution), Value>,
+    go_routes: BTreeMap<(String, &'static str, Execution), go::Capability>,
 }
 impl Options {
-    /// Parses the executable arguments into one comparison command.
-    fn parse(memory: bool) -> Result<Self> {
+    /// Parses the executable arguments into one comparison command, or `None` for `--help`.
+    fn parse(memory: bool) -> Result<Option<Self>> {
         let mut args = std::env::args().skip(1);
         let command = if memory {
             "memory".into()
         } else {
-            args.next().unwrap_or_else(|| "help".into())
+            match args.next() {
+                Some(arg) if arg != "help" && arg != "--help" && arg != "-h" => arg,
+                _ => return Ok(None),
+            }
         };
-        let mut options = Self {
-            command,
-            plan_name: "smoke".into(),
-            group: None,
-            plan: crate::plan::Plan::parse(include_str!("../../../plans/smoke.toml"))?,
-            plan_path: None,
-            output_dir: "bench/results/local".into(),
-            go_worker: None,
-            go_build: None,
-            go_routes: BTreeMap::new(),
-            sampling: run::Sampling {
-                min_sample_ns: 5_000_000,
-                prepared_cap_bytes: 256 << 20,
-                blocks: catalog().paired_blocks.extended.count,
-            },
+        let mut plan_name = "smoke".to_owned();
+        let mut group = None;
+        let mut plan_path: Option<PathBuf> = None;
+        let mut output_dir = PathBuf::from("bench/results/local");
+        let mut go_worker = None;
+        let mut sampling = run::Sampling {
+            min_sample_ns: 5_000_000,
+            prepared_cap_bytes: 256 << 20,
+            blocks: catalog().paired_blocks.extended.count,
         };
         while let Some(key) = args.next() {
             if key == "--help" || key == "-h" {
-                options.command = "help".into();
-                return Ok(options);
+                return Ok(None);
             }
             let value = args
                 .next()
                 .ok_or_else(|| format!("missing value for {key}"))?;
             match key.as_str() {
-                "--group" => options.group = Some(value),
-                "--plan" if matches!(value.as_str(), "smoke" | "release") => {
-                    options.plan_name = value
-                }
-                "--plan" => options.plan_path = Some(value.into()),
-                "--go-worker" => options.go_worker = Some(fs::canonicalize(value)?),
-                "--out" => options.output_dir = value.into(),
+                "--group" => group = Some(value),
+                "--plan" if matches!(value.as_str(), "smoke" | "release") => plan_name = value,
+                "--plan" => plan_path = Some(value.into()),
+                "--go-worker" => go_worker = Some(fs::canonicalize(value)?),
+                "--out" => output_dir = value.into(),
                 "--blocks" => {
                     let count = value.parse::<usize>()?;
                     let budgets = &catalog().paired_blocks;
                     if count != budgets.short.count && count != budgets.extended.count {
                         return Err(format!("unsupported paired-block budget: {count}").into());
                     }
-                    options.sampling.blocks = count;
+                    sampling.blocks = count;
                 }
                 "--sample-ms" => {
-                    options.sampling.min_sample_ns = value
+                    sampling.min_sample_ns = value
                         .parse::<u64>()?
                         .checked_mul(1_000_000)
                         .filter(|&n| n > 0)
                         .ok_or("sample duration must be positive")?
                 }
                 "--memory-mib" => {
-                    options.sampling.prepared_cap_bytes = value
+                    sampling.prepared_cap_bytes = value
                         .parse::<usize>()?
                         .checked_mul(1 << 20)
                         .filter(|&n| n > 0)
@@ -108,19 +102,18 @@ impl Options {
                 _ => return Err(format!("unknown option {key}").into()),
             }
         }
-        let text = if let Some(path) = &options.plan_path {
-            options.plan_name = "custom".into();
+        let text = if let Some(path) = &plan_path {
+            plan_name = "custom".into();
             fs::read_to_string(path)?
         } else {
-            match options.plan_name.as_str() {
+            match plan_name.as_str() {
                 "smoke" => include_str!("../../../plans/smoke.toml").into(),
                 "release" => include_str!("../../../plans/release.toml").into(),
                 _ => return Err("expected smoke or release plan".into()),
             }
         };
-        options.plan = crate::plan::Plan::parse(&text)?;
-        let operations: BTreeSet<_> = options
-            .plan
+        let plan = crate::plan::Plan::parse(&text)?;
+        let operations: BTreeSet<_> = plan
             .cases()?
             .into_iter()
             .map(|(case, _)| case.operation)
@@ -128,35 +121,41 @@ impl Options {
         if operations.len() != 1 {
             return Err("an implementation comparison measures one operation per session; split the plan by operation".into());
         }
-        let reference =
-            crate::plan::operation_reference(operations.first().expect("one operation"));
-        if options.command == "run"
-            && ["tessera", reference].iter().any(|id| {
-                !options
-                    .plan
-                    .implementations
-                    .iter()
-                    .any(|selected| selected == id)
-            })
+        let operation = operations.into_iter().next().expect("one operation");
+        let reference = crate::plan::operation_reference(&operation);
+        if command == "run"
+            && ["tessera", reference]
+                .iter()
+                .any(|id| !plan.implementations.iter().any(|selected| selected == id))
         {
             return Err(format!(
                 "paired implementation runs require tessera and {reference} controls"
             )
             .into());
         }
-        if !options.operation().is_sort() && !cfg!(feature = "operations") {
+        if !operation.is_sort() && !cfg!(feature = "operations") {
             return Err("non-sort operations require the operations benchmark feature; the library APIs are always available".into());
         }
-        let available: Vec<_> = options.available_variants().collect();
-        for id in &options.plan.implementations {
-            if BUILD == "default"
-                && options.plan_path.is_some()
-                && !available.iter().any(|entry| entry.name == id)
-            {
-                return Err(format!("implementation {id} is unavailable; enable its compare-native/rayon feature or use tools compare revisions for revision adapters").into());
+        let available = Variant::available(go_worker.is_some());
+        if plan_path.is_some() {
+            for id in &plan.implementations {
+                if !available.iter().any(|entry| entry.name == id) {
+                    return Err(format!("implementation {id} is unavailable; enable its compare-native/rayon feature or use tools compare revisions for revision adapters").into());
+                }
             }
         }
-        Ok(options)
+        Ok(Some(Self {
+            command,
+            plan_name,
+            group,
+            plan,
+            plan_path,
+            output_dir,
+            sampling,
+            go_worker,
+            go_build: None,
+            go_routes: BTreeMap::new(),
+        }))
     }
 
     /// The session's single operation, checked by [`Self::parse`].
@@ -180,10 +179,10 @@ impl Options {
     }
 
     /// Planned columns in catalog and execution order, before capability checks.
-    fn planned_columns(
+    fn planned_columns<'a>(
         &self,
-        executions: &[Execution],
-    ) -> impl Iterator<Item = (Variant, Execution)> {
+        executions: &'a [Execution],
+    ) -> impl Iterator<Item = (Variant, Execution)> + use<'a> {
         self.variants()
             .into_iter()
             .flat_map(|v| executions.iter().map(move |&e| (v, e)))
@@ -200,39 +199,43 @@ impl Options {
             .collect()
     }
 
-    fn discover_go(&mut self) -> Result<()> {
-        if !self
-            .variants()
+    /// Columns whose extra heap allocation `memory.jsonl` records for `case`.
+    fn memory_columns(case: &InputCase, supported: &[(Variant, Execution)]) -> Vec<String> {
+        supported
             .iter()
-            .any(|variant| variant.adapter == "go")
-        {
+            .filter(|&&(v, _)| {
+                v.adapter != "go"
+                    && (!case.operation.is_sort()
+                        || case.input_bytes() <= OPPONENT_MEMORY_INPUT_BYTES
+                        || v.name == "tessera")
+            })
+            .map(|&(v, e)| run::column_id(v, e))
+            .collect()
+    }
+
+    fn discover_go(&mut self) -> Result<()> {
+        if !self.variants().iter().any(|v| v.adapter == "go") {
             return Ok(());
         }
-        use sha2::{Digest, Sha256};
         let binary = self
             .go_worker
             .as_ref()
             .ok_or("missing Go comparison worker")?;
         let mut worker = go::Worker::start(binary, Execution::Serial, None)?;
-        self.go_build = Some(json!({
-            "binary_sha256": format!("{:x}", Sha256::digest(fs::read(binary)?)),
-            "build_info": worker.request(&json!({"action":"info"}))?,
-        }));
-        let mut routes = BTreeMap::new();
+        self.go_build = Some(worker.build_info(binary)?);
+        if self.command == "memory" {
+            return Ok(());
+        }
         for (case, executions) in self.cases(None)? {
             for (variant, execution) in self
                 .planned_columns(&executions)
                 .filter(|(v, _)| v.adapter == "go")
             {
-                let route = worker.case("list", variant.name, &case, execution, None)?;
-                match (route["route"].as_str(), route["decline"].as_str()) {
-                    (Some(value), None) | (None, Some(value)) if !value.is_empty() => {}
-                    _ => return Err("invalid Go capability response".into()),
-                }
-                routes.insert((case.id(), variant.name, execution), route);
+                let route = worker.capability(variant.name, &case, execution)?;
+                self.go_routes
+                    .insert((case.id(), variant.name, execution), route);
             }
         }
-        self.go_routes = routes;
         Ok(())
     }
 
@@ -244,11 +247,13 @@ impl Options {
         execution: Execution,
     ) -> (Option<String>, &str) {
         if variant.adapter == "go" {
-            let capability = &self.go_routes[&(case.id(), variant.name, execution)];
-            return (
-                capability["route"].as_str().map(str::to_owned),
-                capability["decline"].as_str().unwrap_or(""),
-            );
+            if self.command == "memory" {
+                return (None, "Go memory unavailable");
+            }
+            return match &self.go_routes[&(case.id(), variant.name, execution)] {
+                Ok(route) => (Some(route.clone()), ""),
+                Err(reason) => (None, reason),
+            };
         }
         (
             variant.route(probe, execution),
@@ -256,15 +261,10 @@ impl Options {
         )
     }
 
-    fn available_variants(&self) -> impl Iterator<Item = Variant> {
-        variant::list_variants()
-            .into_iter()
-            .chain(variant::go_variants().filter(|_| self.go_worker.is_some()))
-    }
-
     /// Retains the selected implementations available in this build configuration.
     fn variants(&self) -> Vec<variant::Variant> {
-        self.available_variants()
+        Variant::available(self.go_worker.is_some())
+            .into_iter()
             .filter(|entry| self.plan.implementations.iter().any(|id| id == entry.name))
             .collect()
     }
@@ -338,14 +338,16 @@ fn create_manifest(options: &Options, cases: &[(InputCase, Vec<Execution>)]) -> 
             .iter()
             .map(|(case, executions)| {
                 let input = record::CaseInput::new(&case.probe());
+                let mut supported = Vec::new();
                 let mut columns = Vec::new();
                 let mut omitted = Vec::new();
-                let mut routes = std::collections::BTreeMap::new();
+                let mut routes = BTreeMap::new();
                 for (v, e) in options.planned_columns(executions) {
                     let id = run::column_id(v, e);
                     let (route, reason) = options.route(case, &input, v, e);
                     if let Some(route) = route {
                         measured.insert((v.name, e));
+                        supported.push((v, e));
                         columns.push(id.clone());
                         routes.insert(id, route);
                     } else {
@@ -354,6 +356,7 @@ fn create_manifest(options: &Options, cases: &[(InputCase, Vec<Execution>)]) -> 
                 }
                 let mut entry = json!(case);
                 entry["columns"] = json!(columns);
+                entry["memory_columns"] = json!(Options::memory_columns(case, &supported));
                 entry["omitted"] = json!(omitted);
                 entry["routes"] = json!(routes);
                 #[cfg(tessera_bench_revisions)]
@@ -370,24 +373,24 @@ fn create_manifest(options: &Options, cases: &[(InputCase, Vec<Execution>)]) -> 
     provenance["min_sample_ns"] = json!(options.sampling.min_sample_ns);
     provenance["prepared_cap_bytes"] = json!(options.sampling.prepared_cap_bytes);
     provenance["blocks"] = json!(options.sampling.blocks);
+    let (measured, operation) = (&measured, &operation);
     provenance["columns"] = json!(
         options
             .variants()
-            .iter()
+            .into_iter()
             .flat_map(|v| {
                 measured
                     .iter()
-                    .filter(|(name, _)| *name == v.name)
-                    .map(|&(_, e)| {
+                    .filter(move |(name, _)| *name == v.name)
+                    .map(move |&(_, e)| {
                         json!({
-                            "id": run::column_id(*v, e),
+                            "id": run::column_id(v, e),
                             "implementation": v.name,
                             "execution": e,
-                            "stable": v.route_stable(&operation),
+                            "stable": v.route_stable(operation),
                             "adapter": v.adapter,
                         })
                     })
-                    .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>()
     );
@@ -404,29 +407,16 @@ fn prepare_output(options: &Options) -> Result<()> {
         &options.output_dir.join("host.json"),
         &host::read_fingerprint(),
     )?;
-    let all = options.cases(None)?;
-    let mut provenance = create_manifest(options, &all);
-    if options.command == "memory" {
-        provenance.as_object_mut().unwrap().remove("min_sample_ns");
-        provenance
-            .as_object_mut()
-            .unwrap()
-            .remove("prepared_cap_bytes");
-        verify_or_write_json(
-            &options
-                .output_dir
-                .join(format!("memory-manifest-{BUILD}.json")),
-            &provenance,
-        )?;
+    let mut provenance = create_manifest(options, &options.cases(None)?);
+    let file = if options.command == "memory" {
+        let map = provenance.as_object_mut().unwrap();
+        map.remove("min_sample_ns");
+        map.remove("prepared_cap_bytes");
+        format!("memory-manifest-{BUILD}.json")
     } else {
-        let file = if BUILD == "default" {
-            "manifest.json".to_owned()
-        } else {
-            format!("manifest-{BUILD}.json")
-        };
-        verify_or_write_json(&options.output_dir.join(file), &provenance)?;
-    }
-    Ok(())
+        "manifest.json".to_owned()
+    };
+    verify_or_write_json(&options.output_dir.join(file), &provenance)
 }
 /// Reads complete journal lines, leaving an interrupted final write out.
 fn read_block_records(path: &Path) -> Result<Vec<Value>> {
@@ -464,22 +454,7 @@ fn verify_memory_build(directory: &Path) -> Result<()> {
     let memory: Value = serde_json::from_slice(&fs::read(path)?)?;
     let timing: Value =
         serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/provenance.json")))?;
-    for field in [
-        "schema",
-        "source_sha256",
-        "rustc",
-        "target",
-        "profile",
-        "opt_level",
-        "debug",
-        "features",
-        "cargo_encoded_rustflags",
-        "cc",
-        "cxx",
-        "native_build",
-        "native_sources",
-        "revisions",
-    ] {
+    for field in "schema source_sha256 rustc target profile opt_level debug features cargo_encoded_rustflags cc cxx native_build native_sources revisions".split_whitespace() {
         if memory[field] != timing[field] {
             return Err(
                 format!("memory executable differs from timing executable: {field}").into(),
@@ -547,11 +522,8 @@ fn validate_cases(
                 let result = worker.case("verify", v.name, case, e, Some(&input))?;
                 go::check_input_digest(case, v.name, &digest, &result)?;
             } else if let Some(mut k) = v.prepare(&input, e, 32_768) {
-                k.restore(1);
-                k.run_batch();
-                k.check()
+                k.measure_batch(1)
                     .map_err(|error| format!("{} {}: {error}", case.id(), run::column_id(v, e)))?;
-                host::check_threads(k.worker_threads())?;
             }
         }
     }
@@ -610,9 +582,7 @@ fn measure_cases(
             continue;
         }
         eprintln!("Measuring {group} ({BUILD})");
-        let mut start = host::observe_group(&group, "start");
-        start["build"] = json!(BUILD);
-        append_record(&mut f, &start)?;
+        append_record(&mut f, &host::observe_group(&group, "start"))?;
         for (case, executions) in cases.iter().filter(|(case, _)| case.group() == group) {
             let bytes = *scratch
                 .get(&case.id())
@@ -622,14 +592,11 @@ fn measure_cases(
                 &options.supported_columns(case, executions),
                 bytes,
                 &options.sampling,
-                BUILD,
                 options.go_worker.as_deref().map(|worker| (worker, lock)),
                 |sample| append_record(&mut f, &sample),
             )?;
         }
-        let mut end = host::observe_group(&group, "end");
-        end["build"] = json!(BUILD);
-        append_record(&mut f, &end)?;
+        append_record(&mut f, &host::observe_group(&group, "end"))?;
     }
     Ok(())
 }
@@ -642,8 +609,7 @@ fn measure_cases(
 pub fn main(memory: bool) -> Result<()> {
     #[cfg(feature = "compare-native")]
     native::check_layouts();
-    let mut options = Options::parse(memory)?;
-    if options.command == "help" || options.command == "--help" || options.command == "-h" {
+    let Some(mut options) = Options::parse(memory)? else {
         let command = if memory {
             "memory"
         } else {
@@ -653,8 +619,10 @@ pub fn main(memory: bool) -> Result<()> {
             "{command} [--plan smoke|release|FILE] [--group OPERATION/TYPE/DISTRIBUTION[/PARAMETERS]] [--out DIR] [--sample-ms N] [--memory-mib N] [--blocks 3|9]"
         );
         return Ok(());
+    };
+    if options.command != "list" {
+        options.discover_go()?;
     }
-    options.discover_go()?;
     let cases = options.cases(options.group.as_deref())?;
     if options.command == "run" {
         // The manifest includes every case, even for a restricted group. Keep
@@ -674,7 +642,7 @@ pub fn main(memory: bool) -> Result<()> {
             let probe_operation = operation.probe();
             let executions: BTreeSet<_> =
                 cases.iter().flat_map(|(_, e)| e.iter().copied()).collect();
-            for v in options.available_variants() {
+            for v in Variant::available(options.go_worker.is_some()) {
                 for &execution in &executions {
                     let mut routes: Vec<(String, Vec<&str>)> = Vec::new();
                     for ty in &catalog().types {
@@ -687,9 +655,8 @@ pub fn main(memory: bool) -> Result<()> {
                         let route = if v.adapter == "go" {
                             go_capabilities.as_mut().ok_or("missing Go worker")?(
                                 v.name, &case, execution,
-                            )?["route"]
-                                .as_str()
-                                .map(str::to_owned)
+                            )?
+                            .ok()
                         } else {
                             v.route(&record::CaseInput::new(&case), execution)
                         };
@@ -701,17 +668,16 @@ pub fn main(memory: bool) -> Result<()> {
                             None => routes.push((route, vec![&ty.id])),
                         }
                     }
+                    let stability = if v.route_stable(&operation) {
+                        "stable"
+                    } else {
+                        "unstable"
+                    };
                     for (route, types) in routes {
                         println!(
-                            "{}\t{}\t{}\t{}",
+                            "{}\t{stability}\t{}\t{route}",
                             run::column_id(v, execution),
-                            if v.route_stable(&operation) {
-                                "stable"
-                            } else {
-                                "unstable"
-                            },
-                            types.join(","),
-                            route
+                            types.join(",")
                         );
                     }
                 }
@@ -753,25 +719,28 @@ fn measure_memory(options: &Options, cases: &[(InputCase, Vec<Execution>)]) -> R
             case.id()
         );
         let input = record::CaseInput::new(case);
-        for (v, e) in options.supported_columns(case, executions) {
-            if v.adapter == "go" {
-                continue;
-            }
-            if case.operation.is_sort()
-                && case.input_bytes() > OPPONENT_MEMORY_INPUT_BYTES
-                && v.name != "tessera"
-            {
-                continue;
-            }
+        let supported = options.supported_columns(case, executions);
+        let memory_columns = Options::memory_columns(case, &supported);
+        for (v, e) in supported {
             let column = run::column_id(v, e);
-            if rows
-                .iter()
-                .any(|r| r["case_id"] == case.id() && r["column"] == column && r["build"] == BUILD)
+            if !memory_columns.contains(&column)
+                || rows.iter().any(|r| {
+                    r["case_id"] == case.id() && r["column"] == column && r["build"] == BUILD
+                })
             {
                 continue;
             }
-            if let Some(mut k) = v.prepare(&input, e, find_scratch_bytes(case, &rows).unwrap_or(0))
-            {
+            let scratch = if v.name == "glidesort-sqrt" {
+                find_scratch_bytes(case, &rows).ok_or_else(|| {
+                    format!(
+                        "missing Tessera scratch measurement for glidesort-sqrt: {}",
+                        case.id()
+                    )
+                })?
+            } else {
+                0
+            };
+            if let Some(mut k) = v.prepare(&input, e, scratch) {
                 k.restore(1);
                 super::allocation::begin();
                 k.run_batch();

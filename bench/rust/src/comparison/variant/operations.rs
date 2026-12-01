@@ -59,27 +59,6 @@ pub(in crate::comparison) fn indices<T: BenchmarkRecord>(
     variant: Variant,
     input: Rc<PreparedRecords<T>>,
     description: &'static str,
-    call: impl FnMut(&[T]) -> Vec<usize> + 'static,
-) -> Box<dyn Kernel> {
-    indices_with_workers(variant, input, description, 0, call)
-}
-
-/// Prepares a parallel argsort kernel whose caller-owned pool runs `worker_threads` workers.
-#[cfg(feature = "parallel-operations")]
-pub(super) fn parallel_indices<T: BenchmarkRecord>(
-    variant: Variant,
-    input: Rc<PreparedRecords<T>>,
-    description: &'static str,
-    worker_threads: usize,
-    call: impl FnMut(&[T]) -> Vec<usize> + 'static,
-) -> Box<dyn Kernel> {
-    indices_with_workers(variant, input, description, worker_threads, call)
-}
-
-fn indices_with_workers<T: BenchmarkRecord>(
-    variant: Variant,
-    input: Rc<PreparedRecords<T>>,
-    description: &'static str,
     worker_threads: usize,
     call: impl FnMut(&[T]) -> Vec<usize> + 'static,
 ) -> Box<dyn Kernel> {
@@ -283,12 +262,13 @@ pub(super) fn prepare<T: TesseraAdapter>(
         Operation::Sort {} => None,
         Operation::PartitionBuckets { bucket_count } => categories(v, input, bucket_count),
         Operation::Argsort {} => Some(match v.name {
-            "tessera" => indices(v, input, "public stable argsort", T::argsort),
+            "tessera" => indices(v, input, "public stable argsort", 0, T::argsort),
             #[cfg(feature = "compare-rust")]
             "tessera-full" => indices(
                 v,
                 input,
                 "Tessera stable sort of (key, index) rows and index extraction",
+                0,
                 T::sort_index_rows,
             ),
             #[cfg(feature = "compare-rust")]
@@ -296,6 +276,7 @@ pub(super) fn prepare<T: TesseraAdapter>(
                 v,
                 input,
                 "index construction and stable index sorting",
+                0,
                 move |source| {
                     let mut indices: Vec<_> = (0..source.len()).collect();
                     let order = |a: &usize, b: &usize| source[*a].order(&source[*b]);
@@ -372,7 +353,7 @@ mod tests {
         let CaseInput::Row64(records) = input else {
             unreachable!();
         };
-        let mut reordered = indices(variant, records, "reversed test adapter", |source| {
+        let mut reordered = indices(variant, records, "reversed test adapter", 0, |source| {
             (0..source.len()).rev().collect()
         });
         reordered.restore(1);
@@ -521,6 +502,7 @@ mod tests {
             variant("tessera"),
             input,
             "invalid test adapter",
+            0,
             |source| vec![0; source.len()],
         );
         wrong.restore(1);

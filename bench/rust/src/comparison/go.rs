@@ -151,6 +151,28 @@ impl Worker {
         Ok((result, digest))
     }
 
+    pub(super) fn build_info(&mut self, binary: &Path) -> Result<Value> {
+        use sha2::{Digest, Sha256};
+        Ok(json!({
+            "binary_sha256": format!("{:x}", Sha256::digest(std::fs::read(binary)?)),
+            "build_info": self.request(&json!({"action": "info"}))?,
+        }))
+    }
+
+    pub(super) fn capability(
+        &mut self,
+        name: &str,
+        case: &InputCase,
+        execution: Execution,
+    ) -> Result<Capability> {
+        let reply = self.case("list", name, case, execution, None)?;
+        match (reply["route"].as_str(), reply["decline"].as_str()) {
+            (Some(route), None) if !route.is_empty() => Ok(Ok(route.to_owned())),
+            (None, Some(reason)) if !reason.is_empty() => Ok(Err(reason.to_owned())),
+            _ => Err("invalid Go capability response".into()),
+        }
+    }
+
     pub(super) fn batch(&mut self, count: usize) -> Result<Duration> {
         let result = self.request(&json!({"action":"batch", "batch":count}))?;
         let elapsed = result["elapsed_ns"].as_u64().filter(|&ns| ns > 0);
@@ -174,18 +196,16 @@ impl Drop for Worker {
     }
 }
 
-/// Go adapters from the shared catalog; capabilities are queried from the worker.
-pub fn variants() -> impl Iterator<Item = super::Variant> {
-    super::variant::go_variants()
-}
+/// Validated Go route (`Ok(route)`) or decline reason (`Err(reason)`).
+pub type Capability = std::result::Result<String, String>;
 
-/// Queries capabilities without inputs or timing, reusing one worker until dropped.
+/// Queries validated capabilities without inputs or timing, reusing one worker until dropped.
 pub fn capabilities(
     binary: &Path,
-) -> Result<impl FnMut(&str, &InputCase, Execution) -> Result<Value>> {
+) -> Result<impl FnMut(&str, &InputCase, Execution) -> Result<Capability>> {
     let mut worker = Worker::start(binary, Execution::Serial, None)?;
     Ok(move |name: &str, case: &InputCase, execution: Execution| {
-        worker.case("list", name, case, execution, None)
+        worker.capability(name, case, execution)
     })
 }
 
@@ -394,6 +414,17 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    fn fixture_worker(reply: &str) -> Worker {
+        let mut child = Command::new("sh");
+        child.args([
+            "-c",
+            r#"read -r _; if [ -n "$1" ]; then printf '%s\n' "$1"; fi"#,
+            "sh",
+            reply,
+        ]);
+        Worker::spawn(&mut child, None).unwrap()
+    }
+
     #[test]
     fn accepts_only_verified_batch_shape() {
         for (reply, message) in [
@@ -409,20 +440,38 @@ mod tests {
             (r#"{"error":"incorrect output"}"#, Some("incorrect output")),
             ("", Some("Go worker exited")),
         ] {
-            let mut child = Command::new("sh");
-            child.args([
-                "-c",
-                r#"read -r request; if [ -n "$1" ]; then printf '%s\n' "$1"; fi"#,
-                "fixture",
-                reply,
-            ]);
-            let mut worker = Worker::spawn(&mut child, None).unwrap();
-            let result = worker.batch(2);
+            let result = fixture_worker(reply).batch(2);
             if let Some(message) = message {
                 assert!(result.unwrap_err().to_string().contains(message));
             } else {
                 assert_eq!(result.unwrap(), Duration::from_nanos(11));
             }
+        }
+    }
+
+    #[test]
+    fn accepts_only_valid_capability_shape() {
+        let case = InputCase {
+            ty: "u64".into(),
+            distribution: "random".into(),
+            len: 32,
+            operation: crate::plan::Operation::Sort {},
+        };
+        let id = case.worker_id("go", Execution::Serial);
+        for (body, expected) in [
+            (r#""route":"Sort""#, Some(Ok("Sort".to_owned()))),
+            (r#""decline":"no""#, Some(Err("no".to_owned()))),
+            (r#""route":"""#, None),
+            (r#""route":"Sort","decline":"no""#, None),
+            (r#""other":1"#, None),
+        ] {
+            let reply = format!(r#"{{"id":"{id}",{body}}}"#);
+            assert_eq!(
+                fixture_worker(&reply)
+                    .capability("go-tessera", &case, Execution::Serial)
+                    .ok(),
+                expected
+            );
         }
     }
 }

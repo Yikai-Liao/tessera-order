@@ -2,7 +2,7 @@
 
 //! Batch timing and paired block scheduling.
 
-use super::{InputCase, go, record, variant::Kernel, variant::Variant};
+use super::{InputCase, record, variant::Kernel, variant::Variant};
 use crate::plan::{Column, Execution};
 use serde::Serialize;
 use std::{fs::File, path::Path};
@@ -21,7 +21,7 @@ pub(super) struct Sample {
     pub group: String,
     /// Column ID, or `tessera-aa` for the repeated serial Tessera control.
     pub column: String,
-    pub build: String,
+    pub build: &'static str,
     pub block: usize,
     pub slot: usize,
     pub batch: usize,
@@ -48,17 +48,12 @@ fn batch_count(min_sample_ns: u64, prepared_cap_bytes: usize, elapsed: u64, byte
 }
 /// Shuffles adapter slots reproducibly from the case identity and block.
 pub(super) fn shuffle_variants(n: usize, block: usize, c: &InputCase) -> Vec<usize> {
-    let mut seed = c.id().bytes().fold(block as u64 + 1, |a, b| {
+    let mut rng = crate::case::SplitMix64(c.id().bytes().fold(block as u64 + 1, |a, b| {
         a.wrapping_mul(31).wrapping_add(u64::from(b))
-    });
+    }));
     let mut order: Vec<_> = (0..n).collect();
     for i in (1..n).rev() {
-        seed = seed.wrapping_add(0x9e3779b97f4a7c15);
-        let mut z = seed;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-        z ^= z >> 31;
-        order.swap(i, z as usize % (i + 1));
+        order.swap(i, rng.next_u64() as usize % (i + 1));
     }
     order
 }
@@ -111,7 +106,6 @@ pub(super) fn measure_case(
     columns: &[(Variant, Execution)],
     scratch_bytes: usize,
     sampling: &Sampling,
-    build: &str,
     go_worker: Option<(&Path, &File)>,
     mut publish: impl FnMut(Sample) -> super::Result<()>,
 ) -> super::Result<()> {
@@ -134,12 +128,14 @@ pub(super) fn measure_case(
             .enumerate()
         {
             let (variant, execution) = active[index];
-            let mut kernel = if variant.adapter == "go" {
-                let (binary, lock) = go_worker.ok_or("missing Go worker")?;
-                go::prepare_kernel(binary, variant.name, case, execution, Some(lock), &input)?
-            } else {
-                variant.prepare(&input, execution, scratch_bytes).unwrap()
-            };
+            let mut kernel = variant.prepare_worker(
+                case,
+                &input,
+                execution,
+                scratch_bytes,
+                go_worker.map(|(binary, _)| binary),
+                go_worker.map(|(_, lock)| lock),
+            )?;
             let batch = calibrate(
                 &mut *kernel,
                 sampling.min_sample_ns,
@@ -160,7 +156,7 @@ pub(super) fn measure_case(
                 } else {
                     column_id(variant, execution)
                 },
-                build: build.into(),
+                build: super::BUILD,
                 block,
                 slot,
                 batch,

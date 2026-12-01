@@ -124,7 +124,7 @@ impl Wide {
 }
 
 /// `SplitMix64` state used to draw reproducible input keys.
-pub struct SplitMix64(u64);
+pub struct SplitMix64(pub(crate) u64);
 
 impl SplitMix64 {
     /// Advances the generator and returns its next 64 bits.
@@ -161,38 +161,9 @@ pub fn generate<K: Key>(distribution: &str, len: usize) -> Vec<K> {
         "d16" => (0..len).map(|_| K::small(rng.next_u64() % 16)).collect(),
         "d256" => (0..len).map(|_| K::small(rng.next_u64() % 256)).collect(),
         "d4096" => (0..len).map(|_| K::small(rng.next_u64() % 4096)).collect(),
-        "zipf1.1" => {
-            let mut total = 0u64;
-            let cdf: Vec<u64> = (1..=n)
-                .map(|k| {
-                    total += (1u64 << 48) / (k * tenth_root(k));
-                    total
-                })
-                .collect();
-            (0..len)
-                .map(|_| {
-                    let r = ((u128::from(rng.next_u64()) * u128::from(total)) >> 64) as u64;
-                    K::small(cdf.partition_point(|&c| c <= r) as u64)
-                })
-                .collect()
-        }
-        "zipf2" => {
-            // Zipf with s = 2 over ranks 0..len: rank k has weight
-            // floor(2^62 / (k + 1)^2). Rank 0 holds about 61% of the keys.
-            let mut total = 0;
-            let cdf: Vec<u64> = (1..=n)
-                .map(|k| {
-                    total += (1 << 62) / (k * k);
-                    total
-                })
-                .collect();
-            (0..len)
-                .map(|_| {
-                    let r = ((u128::from(rng.next_u64()) * u128::from(total)) >> 64) as u64;
-                    K::small(cdf.partition_point(|&c| c <= r) as u64)
-                })
-                .collect()
-        }
+        "zipf1.1" => draw_zipf(&mut rng, len, |k| (1u64 << 48) / (k * tenth_root(k))),
+        // Zipf with s = 2 over ranks 0..len: rank 0 holds about 61% of the keys.
+        "zipf2" => draw_zipf(&mut rng, len, |k| (1u64 << 62) / (k * k)),
         "skew99" => {
             // Ten values spread over the whole key; the smallest takes 99% of
             // the records and the other nine share the rest. The spread keeps
@@ -301,6 +272,23 @@ pub fn generate<K: Key>(distribution: &str, len: usize) -> Vec<K> {
         "equal" => vec![K::small(1); len],
         _ => unreachable!("unknown distribution {distribution}"),
     }
+}
+
+/// Samples `len` ranks from cumulative integer weights over `1..=len`.
+fn draw_zipf<K: Key>(rng: &mut SplitMix64, len: usize, weight: impl Fn(u64) -> u64) -> Vec<K> {
+    let mut total = 0u64;
+    let cdf: Vec<u64> = (1..=len as u64)
+        .map(|k| {
+            total += weight(k);
+            total
+        })
+        .collect();
+    (0..len)
+        .map(|_| {
+            let r = ((u128::from(rng.next_u64()) * u128::from(total)) >> 64) as u64;
+            K::small(cdf.partition_point(|&c| c <= r) as u64)
+        })
+        .collect()
 }
 
 /// Returns the fixed-point tenth root, rounded down in units of 1/256.

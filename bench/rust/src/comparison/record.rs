@@ -31,6 +31,8 @@ pub trait BenchmarkRecord: Clone + Send + Sync + 'static {
     fn order(&self, other: &Self) -> Ordering;
     /// Compares every observable bit of two records.
     fn same(&self, other: &Self) -> bool;
+    /// Appends canonical little-endian logical fields for digests and worker streams.
+    fn write_canonical(&self, out: &mut Vec<u8>);
     /// Returns the original position encoded in a record payload.
     fn index(&self) -> usize {
         0
@@ -42,7 +44,7 @@ pub trait BenchmarkRecord: Clone + Send + Sync + 'static {
 }
 /// Implements benchmark ordering and identity for scalar keys.
 macro_rules! key_element {
-    ($t:ty) => {
+    ($t:ty, $write:expr) => {
         impl BenchmarkRecord for $t {
             fn category(&self, bucket_count: usize) -> usize {
                 category(*self, bucket_count)
@@ -53,15 +55,20 @@ macro_rules! key_element {
             fn same(&self, o: &Self) -> bool {
                 Key::same(self, o)
             }
+            fn write_canonical(&self, out: &mut Vec<u8>) {
+                $write(*self, out);
+            }
         }
     };
 }
-key_element!(u32);
-key_element!(u64);
-key_element!(u128);
-key_element!(f64);
+key_element!(u32, |v: u32, out: &mut Vec<u8>| out.extend(v.to_le_bytes()));
+key_element!(u64, |v: u64, out: &mut Vec<u8>| out.extend(v.to_le_bytes()));
+key_element!(u128, |v: u128, out: &mut Vec<u8>| out
+    .extend(v.to_le_bytes()));
+key_element!(f64, |v: f64, out: &mut Vec<u8>| out
+    .extend(v.to_bits().to_le_bytes()));
 
-impl<K: Key + Send + Sync + 'static> BenchmarkRecord for Reverse<K>
+impl<K: Key + BenchmarkRecord> BenchmarkRecord for Reverse<K>
 where
     K::Encoded: Into<u128>,
 {
@@ -69,10 +76,13 @@ where
         category(*self, bucket_count)
     }
     fn order(&self, other: &Self) -> Ordering {
-        other.0.order(&self.0)
+        Key::order(&other.0, &self.0)
     }
     fn same(&self, other: &Self) -> bool {
-        self.0.same(&other.0)
+        Key::same(&self.0, &other.0)
+    }
+    fn write_canonical(&self, out: &mut Vec<u8>) {
+        self.0.write_canonical(out);
     }
 }
 
@@ -84,41 +94,49 @@ pub struct OwnedRecord {
     payload: String,
 }
 
-/// Implements benchmark operations for copyable keyed records.
-macro_rules! record_element {
-    ($t:ty, $index:expr, $same:expr) => {
-        impl BenchmarkRecord for $t {
-            const HAS_PAYLOAD: bool = true;
-            fn category(&self, bucket_count: usize) -> usize {
-                category(self.key, bucket_count)
-            }
-            fn order(&self, o: &Self) -> Ordering {
-                self.key.cmp(&o.key)
-            }
-            fn same(&self, o: &Self) -> bool {
-                $same(self, o)
-            }
-            fn index(&self) -> usize {
-                $index(self)
-            }
-        }
-    };
+impl<K: Key + BenchmarkRecord> BenchmarkRecord for Row<K>
+where
+    K::Encoded: Into<u128>,
+{
+    const HAS_PAYLOAD: bool = true;
+    fn category(&self, bucket_count: usize) -> usize {
+        category(self.key, bucket_count)
+    }
+    fn order(&self, other: &Self) -> Ordering {
+        Key::order(&self.key, &other.key)
+    }
+    fn same(&self, other: &Self) -> bool {
+        Key::same(&self.key, &other.key) && self.row == other.row
+    }
+    fn index(&self) -> usize {
+        self.row as usize
+    }
+    fn write_canonical(&self, out: &mut Vec<u8>) {
+        self.key.write_canonical(out);
+        out.extend(self.row.to_le_bytes());
+    }
 }
-record_element!(
-    Row<u32>,
-    |r: &Row<u32>| r.row as usize,
-    |a: &Row<u32>, b: &Row<u32>| a.key == b.key && a.row == b.row
-);
-record_element!(
-    Row<u64>,
-    |r: &Row<u64>| r.row as usize,
-    |a: &Row<u64>, b: &Row<u64>| a.key == b.key && a.row == b.row
-);
-record_element!(
-    WideRecord,
-    |r: &WideRecord| u64::from_le_bytes(r.payload[..8].try_into().unwrap()) as usize,
-    |a: &WideRecord, b: &WideRecord| a == b
-);
+
+impl BenchmarkRecord for WideRecord {
+    const HAS_PAYLOAD: bool = true;
+    fn category(&self, bucket_count: usize) -> usize {
+        category(self.key, bucket_count)
+    }
+    fn order(&self, other: &Self) -> Ordering {
+        self.key.cmp(&other.key)
+    }
+    fn same(&self, other: &Self) -> bool {
+        self == other
+    }
+    fn index(&self) -> usize {
+        u64::from_le_bytes(self.payload[..8].try_into().unwrap()) as usize
+    }
+    fn write_canonical(&self, out: &mut Vec<u8>) {
+        out.extend(self.key.to_le_bytes());
+        out.extend(self.payload);
+    }
+}
+
 impl BenchmarkRecord for OwnedRecord {
     const HAS_PAYLOAD: bool = true;
     fn category(&self, bucket_count: usize) -> usize {
@@ -135,6 +153,11 @@ impl BenchmarkRecord for OwnedRecord {
     }
     fn extra_bytes(&self) -> usize {
         self.payload.capacity()
+    }
+    fn write_canonical(&self, out: &mut Vec<u8>) {
+        out.extend(self.key.to_le_bytes());
+        out.extend((self.payload.len() as u64).to_le_bytes());
+        out.extend(self.payload.as_bytes());
     }
 }
 
@@ -248,128 +271,82 @@ pub enum CaseInput {
     WideRecord(Rc<PreparedRecords<WideRecord>>),
     OwnedRecord(Rc<PreparedRecords<OwnedRecord>>),
 }
+/// Dispatches a uniform operation across every concrete [`CaseInput`] variant.
+macro_rules! with_case_input {
+    ($input:expr, |$v:ident| $body:expr) => {
+        match $input {
+            $crate::comparison::CaseInput::U32($v) => $body,
+            $crate::comparison::CaseInput::U64($v) => $body,
+            $crate::comparison::CaseInput::U128($v) => $body,
+            $crate::comparison::CaseInput::F64($v) => $body,
+            $crate::comparison::CaseInput::ReverseU64($v) => $body,
+            $crate::comparison::CaseInput::ReverseF64($v) => $body,
+            $crate::comparison::CaseInput::Row32($v) => $body,
+            $crate::comparison::CaseInput::Row64($v) => $body,
+            $crate::comparison::CaseInput::WideRecord($v) => $body,
+            $crate::comparison::CaseInput::OwnedRecord($v) => $body,
+        }
+    };
+}
+pub(super) use with_case_input;
+
 impl CaseInput {
     /// Generates and prepares the concrete record representation of a plan case.
     pub fn new(c: &InputCase) -> Self {
+        fn prep<T: BenchmarkRecord>(c: &InputCase, v: Vec<T>) -> Rc<PreparedRecords<T>> {
+            PreparedRecords::for_case(c, v)
+        }
+        fn keyed<K: Key, T: BenchmarkRecord>(
+            c: &InputCase,
+            mut map: impl FnMut(usize, K) -> T,
+        ) -> Rc<PreparedRecords<T>> {
+            prep(
+                c,
+                generate::<K>(&c.distribution, c.len)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, k)| map(i, k))
+                    .collect(),
+            )
+        }
         match c.ty.as_str() {
-            "u32" => Self::U32(PreparedRecords::for_case(
-                c,
-                generate::<u32>(&c.distribution, c.len),
-            )),
-            "u64" => Self::U64(PreparedRecords::for_case(
-                c,
-                generate::<u64>(&c.distribution, c.len),
-            )),
-            "u128" => Self::U128(PreparedRecords::for_case(
-                c,
-                generate::<u128>(&c.distribution, c.len),
-            )),
-            "f64" => Self::F64(PreparedRecords::for_case(
-                c,
-                generate::<f64>(&c.distribution, c.len),
-            )),
+            "u32" => Self::U32(prep(c, generate::<u32>(&c.distribution, c.len))),
+            "u64" => Self::U64(prep(c, generate::<u64>(&c.distribution, c.len))),
+            "u128" => Self::U128(prep(c, generate::<u128>(&c.distribution, c.len))),
+            "f64" => Self::F64(prep(c, generate::<f64>(&c.distribution, c.len))),
             // Complementing integers and flipping float signs complements their
             // encoded keys. Reverse complements them again, preserving the base
             // generator's encoded-order geometry, including sorted inputs.
-            "reverse_u64" => Self::ReverseU64(PreparedRecords::for_case(
-                c,
-                generate::<u64>(&c.distribution, c.len)
-                    .into_iter()
-                    .map(|key| Reverse(!key))
-                    .collect(),
-            )),
-            "reverse_f64" => Self::ReverseF64(PreparedRecords::for_case(
-                c,
-                generate::<f64>(&c.distribution, c.len)
-                    .into_iter()
-                    .map(|key| Reverse(-key))
-                    .collect(),
-            )),
-            "row_u32" => Self::Row32(PreparedRecords::for_case(
-                c,
-                generate::<u32>(&c.distribution, c.len)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, key)| Row { key, row: i as u32 })
-                    .collect(),
-            )),
-            "row_u64" => Self::Row64(PreparedRecords::for_case(
-                c,
-                generate::<u64>(&c.distribution, c.len)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, key)| Row { key, row: i as u32 })
-                    .collect(),
-            )),
+            "reverse_u64" => Self::ReverseU64(keyed(c, |_, key: u64| Reverse(!key))),
+            "reverse_f64" => Self::ReverseF64(keyed(c, |_, key: f64| Reverse(-key))),
+            "row_u32" => Self::Row32(keyed(c, |i, key| Row { key, row: i as u32 })),
+            "row_u64" => Self::Row64(keyed(c, |i, key| Row { key, row: i as u32 })),
             // These are distinct inputs, not harness-specific representations.
-            "rec128_u64" => Self::WideRecord(PreparedRecords::for_case(
-                c,
-                generate::<u64>(&c.distribution, c.len)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, key)| WideRecord::new(key, index))
-                    .collect(),
-            )),
-            "record128" => Self::WideRecord(PreparedRecords::for_case(
-                c,
-                generate::<u64>(&c.distribution, c.len)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, key)| {
-                        let mut payload = [0u8; 120];
-                        for (j, p) in payload.iter_mut().enumerate() {
-                            *p = (i.wrapping_mul(31) + j) as u8;
-                        }
-                        payload[..8].copy_from_slice(&(i as u64).to_le_bytes());
-                        WideRecord { key, payload }
-                    })
-                    .collect(),
-            )),
-            "owned" => Self::OwnedRecord(PreparedRecords::for_case(
-                c,
-                generate::<u64>(&c.distribution, c.len)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, key)| OwnedRecord {
-                        key,
-                        payload: format!("{i:016x}"),
-                    })
-                    .collect(),
-            )),
+            "rec128_u64" => Self::WideRecord(keyed(c, |index, key| WideRecord::new(key, index))),
+            "record128" => Self::WideRecord(keyed(c, |i, key| {
+                let mut payload = [0u8; 120];
+                for (j, p) in payload.iter_mut().enumerate() {
+                    *p = (i.wrapping_mul(31) + j) as u8;
+                }
+                payload[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                WideRecord { key, payload }
+            })),
+            "owned" => Self::OwnedRecord(keyed(c, |i, key| OwnedRecord {
+                key,
+                payload: format!("{i:016x}"),
+            })),
             _ => unreachable!("plan contains an unknown type"),
         }
     }
 
     /// Result contract shared by every typed representation.
     pub(super) fn operation(&self) -> &Operation {
-        match self {
-            Self::U32(v) => v.operation(),
-            Self::U64(v) => v.operation(),
-            Self::U128(v) => v.operation(),
-            Self::F64(v) => v.operation(),
-            Self::ReverseU64(v) => v.operation(),
-            Self::ReverseF64(v) => v.operation(),
-            Self::Row32(v) => v.operation(),
-            Self::Row64(v) => v.operation(),
-            Self::WideRecord(v) => v.operation(),
-            Self::OwnedRecord(v) => v.operation(),
-        }
+        with_case_input!(self, |v| v.operation())
     }
 
     /// Eagerly initializes the stable reference outside warm-up and timing loops.
     pub fn prepare_reference(&self) {
-        match self {
-            Self::U32(v) => _ = v.reference(),
-            Self::U64(v) => _ = v.reference(),
-            Self::U128(v) => _ = v.reference(),
-            Self::F64(v) => _ = v.reference(),
-            Self::ReverseU64(v) => _ = v.reference(),
-            Self::ReverseF64(v) => _ = v.reference(),
-            Self::Row32(v) => _ = v.reference(),
-            Self::Row64(v) => _ = v.reference(),
-            Self::WideRecord(v) => _ = v.reference(),
-            Self::OwnedRecord(v) => _ = v.reference(),
-        }
+        with_case_input!(self, |v| _ = v.reference());
     }
 
     /// Writes canonical little-endian records to `path` and returns their FNV-64a digest.
@@ -437,6 +414,14 @@ mod tests {
 
     #[test]
     fn reverse_inputs_preserve_encoded_geometry() {
+        fn check_encoded<K: Key>(actual: &[Reverse<K>], distribution: &str, ty: &str)
+        where
+            K::Encoded: std::fmt::Debug,
+        {
+            for (reverse, base) in actual.iter().zip(generate::<K>(distribution, actual.len())) {
+                assert_eq!(reverse.encode(), base.encode(), "{ty}/{distribution}");
+            }
+        }
         // Both representations must exercise the same disorder and variation,
         // not turn the sorted scan control into a descending fast path.
         for distribution in [
@@ -455,24 +440,8 @@ mod tests {
                     operation: Operation::Sort {},
                 };
                 match CaseInput::new(&case) {
-                    CaseInput::ReverseU64(input) => {
-                        for (reverse, base) in input
-                            .original()
-                            .iter()
-                            .zip(generate::<u64>(distribution, case.len))
-                        {
-                            assert_eq!(reverse.encode(), base.encode(), "{ty}/{distribution}");
-                        }
-                    }
-                    CaseInput::ReverseF64(input) => {
-                        for (reverse, base) in input
-                            .original()
-                            .iter()
-                            .zip(generate::<f64>(distribution, case.len))
-                        {
-                            assert_eq!(reverse.encode(), base.encode(), "{ty}/{distribution}");
-                        }
-                    }
+                    CaseInput::ReverseU64(v) => check_encoded(v.original(), distribution, ty),
+                    CaseInput::ReverseF64(v) => check_encoded(v.original(), distribution, ty),
                     _ => unreachable!(),
                 }
             }
@@ -543,12 +512,11 @@ pub(super) fn write_input(
     fn write_records<T: BenchmarkRecord>(
         records: &PreparedRecords<T>,
         writer: &mut impl std::io::Write,
-        bytes: impl Fn(&T, &mut Vec<u8>),
     ) -> std::io::Result<()> {
         const CHUNK_BYTES: usize = 64 * 1024;
         let mut chunk = Vec::with_capacity(CHUNK_BYTES + 256);
         for value in records.original() {
-            bytes(value, &mut chunk);
+            value.write_canonical(&mut chunk);
             if chunk.len() >= CHUNK_BYTES {
                 writer.write_all(&chunk)?;
                 chunk.clear();
@@ -559,33 +527,7 @@ pub(super) fn write_input(
         }
         Ok(())
     }
-    match input {
-        CaseInput::U32(v) => write_records(v, writer, |v, b| b.extend(v.to_le_bytes())),
-        CaseInput::U64(v) => write_records(v, writer, |v, b| b.extend(v.to_le_bytes())),
-        CaseInput::U128(v) => write_records(v, writer, |v, b| b.extend(v.to_le_bytes())),
-        CaseInput::F64(v) => write_records(v, writer, |v, b| b.extend(v.to_bits().to_le_bytes())),
-        CaseInput::ReverseU64(v) => write_records(v, writer, |v, b| b.extend(v.0.to_le_bytes())),
-        CaseInput::ReverseF64(v) => {
-            write_records(v, writer, |v, b| b.extend(v.0.to_bits().to_le_bytes()))
-        }
-        CaseInput::Row32(v) => write_records(v, writer, |v, b| {
-            b.extend(v.key.to_le_bytes());
-            b.extend(v.row.to_le_bytes());
-        }),
-        CaseInput::Row64(v) => write_records(v, writer, |v, b| {
-            b.extend(v.key.to_le_bytes());
-            b.extend(v.row.to_le_bytes());
-        }),
-        CaseInput::WideRecord(v) => write_records(v, writer, |v, b| {
-            b.extend(v.key.to_le_bytes());
-            b.extend(v.payload);
-        }),
-        CaseInput::OwnedRecord(v) => write_records(v, writer, |v, b| {
-            b.extend(v.key.to_le_bytes());
-            b.extend((v.payload.len() as u64).to_le_bytes());
-            b.extend(v.payload.as_bytes());
-        }),
-    }
+    with_case_input!(input, |v| write_records(v, writer))
 }
 
 /// Writes the canonical record stream and returns its FNV-64a digest in one pass.
@@ -659,36 +601,32 @@ mod identity_tests {
         let actual = json!({"schema": 2, "seed": 1, "lengths": lengths, "types": types});
         if let Some(path) = std::env::var_os("TESSERA_WRITE_INPUT_VECTORS") {
             // Keep one distribution's digests per line so generator changes are reviewable.
-            use std::io::Write;
-            let mut file = std::fs::File::create(path).unwrap();
-            writeln!(
-                file,
-                "{{\"schema\":2,\"seed\":1,\"lengths\":{},\"types\":{{",
-                actual["lengths"]
+            let body = types
+                .iter()
+                .map(|(ty, spec)| {
+                    let rows = spec["distributions"]
+                        .as_object()
+                        .unwrap()
+                        .iter()
+                        .map(|(d, digests)| format!("    {}:{digests}", json!(d)))
+                        .collect::<Vec<_>>()
+                        .join(",\n");
+                    format!(
+                        "  {}:{{\"record_bytes\":{},\"distributions\":{{\n{rows}\n  }}}}",
+                        json!(ty),
+                        spec["record_bytes"]
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",\n");
+            std::fs::write(
+                path,
+                format!(
+                    "{{\"schema\":2,\"seed\":1,\"lengths\":{},\"types\":{{\n{body}\n}}}}\n",
+                    actual["lengths"]
+                ),
             )
             .unwrap();
-            let types = actual["types"].as_object().unwrap();
-            for (index, (ty, spec)) in types.iter().enumerate() {
-                writeln!(
-                    file,
-                    "  {}:{{\"record_bytes\":{},\"distributions\":{{",
-                    json!(ty),
-                    spec["record_bytes"]
-                )
-                .unwrap();
-                let distributions = spec["distributions"].as_object().unwrap();
-                for (index, (distribution, digests)) in distributions.iter().enumerate() {
-                    let comma = if index + 1 == distributions.len() {
-                        ""
-                    } else {
-                        ","
-                    };
-                    writeln!(file, "    {}:{digests}{comma}", json!(distribution)).unwrap();
-                }
-                let comma = if index + 1 == types.len() { "" } else { "," };
-                writeln!(file, "  }}}}{comma}").unwrap();
-            }
-            writeln!(file, "}}}}").unwrap();
         }
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../conformance/vectors/benchmark-inputs.json");

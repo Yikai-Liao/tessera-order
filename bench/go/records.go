@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -23,6 +24,19 @@ func fnv64aWrite(h uint64, data []byte) uint64 {
 		h *= fnvPrime64
 	}
 	return h
+}
+
+type word = tessera.Uint128
+
+func floatOrder(raw uint64) uint64 {
+	return raw ^ (uint64(int64(raw)>>63) | 1<<63)
+}
+
+func wordOrder(a, b word) int {
+	if a.Hi != b.Hi {
+		return cmp.Compare(a.Hi, b.Hi)
+	}
+	return cmp.Compare(a.Lo, b.Lo)
 }
 
 type row32 struct{ key, index uint32 }
@@ -159,43 +173,36 @@ func prepare(c inputCase, req request, input *recordInput) (prepared, string) {
 		return direct(c, req, input, materialize(c, input, 8, f64), orderFloat,
 			func(b []byte, v float64) []byte { return append64(b, math.Float64bits(v)) })
 	case "reverse_u64":
-		values := materialize(c, input, 8, func(raw []byte) tessera.ReverseKey[uint64] { return tessera.Reverse(u64(raw)) })
-		return direct(c, req, input, values,
+		return direct(c, req, input, materialize(c, input, 8, func(raw []byte) tessera.ReverseKey[uint64] { return tessera.Reverse(u64(raw)) }),
 			func(v tessera.ReverseKey[uint64]) word { return order64(^v.Value) },
 			func(b []byte, v tessera.ReverseKey[uint64]) []byte { return append64(b, v.Value) })
 	case "reverse_f64":
-		values := materialize(c, input, 8, func(raw []byte) tessera.ReverseKey[float64] { return tessera.Reverse(f64(raw)) })
-		return direct(c, req, input, values,
+		return direct(c, req, input, materialize(c, input, 8, func(raw []byte) tessera.ReverseKey[float64] { return tessera.Reverse(f64(raw)) }),
 			func(v tessera.ReverseKey[float64]) word { return order64(^orderFloat(v.Value).Lo) },
 			func(b []byte, v tessera.ReverseKey[float64]) []byte { return append64(b, math.Float64bits(v.Value)) })
 	case "row_u32":
-		values := materialize(c, input, 8, decodeRow32)
-		return assemble(c, req, input, records[row32, uint32]{values: values, key: func(v *row32) uint32 { return v.key },
-			order: func(v row32) word { return order64(uint64(v.key)) }, append: func(b []byte, v row32) []byte {
+		return keyedRecord(c, req, input, materialize(c, input, 8, decodeRow32),
+			func(v *row32) uint32 { return v.key }, false, func(b []byte, v row32) []byte {
 				return binary.LittleEndian.AppendUint32(binary.LittleEndian.AppendUint32(b, v.key), v.index)
-			}})
+			})
 	case "row_u64":
-		values := materialize(c, input, 12, func(raw []byte) row64 { return row64{key: u64(raw), index: u32(raw[8:])} })
-		return assemble(c, req, input, records[row64, uint64]{values: values, key: func(v *row64) uint64 { return v.key },
-			order: func(v row64) word { return order64(v.key) }, append: func(b []byte, v row64) []byte {
+		return keyedRecord(c, req, input, materialize(c, input, 12, func(raw []byte) row64 { return row64{key: u64(raw), index: u32(raw[8:])} }),
+			func(v *row64) uint64 { return v.key }, false, func(b []byte, v row64) []byte {
 				return binary.LittleEndian.AppendUint32(append64(b, v.key), v.index)
-			}})
+			})
 	case "record128", "rec128_u64":
-		values := materialize(c, input, 128, func(raw []byte) wide {
+		return keyedRecord(c, req, input, materialize(c, input, 128, func(raw []byte) wide {
 			value := wide{key: u64(raw)}
 			copy(value.payload[:], raw[8:])
 			return value
+		}), func(v *wide) uint64 { return v.key }, false, func(b []byte, v wide) []byte {
+			return append(append64(b, v.key), v.payload[:]...)
 		})
-		return assemble(c, req, input, records[wide, uint64]{values: values, key: func(v *wide) uint64 { return v.key },
-			order: func(v wide) word { return order64(v.key) }, append: func(b []byte, v wide) []byte {
-				return append(append64(b, v.key), v.payload[:]...)
-			}})
 	case "owned":
-		values := materializeOwned(c, input)
-		return assemble(c, req, input, records[owned, uint64]{values: values, key: func(v *owned) uint64 { return v.key },
-			order: func(v owned) word { return order64(v.key) }, owned: true, append: func(b []byte, v owned) []byte {
+		return keyedRecord(c, req, input, materializeOwned(c, input),
+			func(v *owned) uint64 { return v.key }, true, func(b []byte, v owned) []byte {
 				return append(append64(append64(b, v.key), uint64(len(v.payload))), v.payload...)
-			}})
+			})
 	default:
 		return prepared{}, "unsupported record type"
 	}
@@ -215,6 +222,13 @@ func direct[T comparable](c inputCase, req request, input *recordInput, values [
 	return assemble(c, req, input, records[T, T]{values: values, order: order, append: appendRecord,
 		direct: directCalls[T]{tessera.Sort[T], tessera.ParSort[T], tessera.Argsort[T], tessera.ParArgsort[T],
 			func(v []T, i int) { tessera.SelectNth(v, i) }},
+	})
+}
+
+func keyedRecord[T comparable, K uint32 | uint64](c inputCase, req request, input *recordInput, values []T, key func(*T) K, owned bool, enc func([]byte, T) []byte) (prepared, string) {
+	return assemble(c, req, input, records[T, K]{
+		values: values, key: key, owned: owned, append: enc,
+		order: func(v T) word { return word{Lo: uint64(key(&v))} },
 	})
 }
 

@@ -15,16 +15,12 @@ void *__real_aligned_alloc(size_t, size_t);
 int __real_posix_memalign(void **, size_t, size_t);
 
 static size_t bytes(void *p) { return p ? malloc_usable_size(p) : 0; }
-void *__wrap_malloc(size_t n) {
-  void *p = __real_malloc(n);
+static void *track(void *p) {
   bench_allocation_change(bytes(p));
   return p;
 }
-void *__wrap_calloc(size_t n, size_t width) {
-  void *p = __real_calloc(n, width);
-  bench_allocation_change(bytes(p));
-  return p;
-}
+void *__wrap_malloc(size_t n) { return track(__real_malloc(n)); }
+void *__wrap_calloc(size_t n, size_t width) { return track(__real_calloc(n, width)); }
 void __wrap_free(void *p) {
   bench_allocation_change(-static_cast<ptrdiff_t>(bytes(p)));
   __real_free(p);
@@ -38,9 +34,7 @@ void *__wrap_realloc(void *p, size_t n) {
   return q;
 }
 void *__wrap_aligned_alloc(size_t alignment, size_t n) {
-  void *p = __real_aligned_alloc(alignment, n);
-  bench_allocation_change(bytes(p));
-  return p;
+  return track(__real_aligned_alloc(alignment, n));
 }
 int __wrap_posix_memalign(void **p, size_t alignment, size_t n) {
   int result = __real_posix_memalign(p, alignment, n);

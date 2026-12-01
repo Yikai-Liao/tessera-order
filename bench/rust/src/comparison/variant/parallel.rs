@@ -20,7 +20,7 @@ fn prepare<T: TesseraAdapter>(
     let pool = BenchmarkPool::new(threads);
     #[cfg(feature = "parallel-operations")]
     if matches!(input.operation(), Operation::Argsort {}) {
-        return operations::parallel_indices(
+        return operations::indices(
             variant,
             input,
             description,
@@ -75,33 +75,17 @@ fn route<T: TesseraAdapter>(implementation: &str, operation: &Operation) -> &'st
 impl CaseInput {
     /// Names a parallel column's call without starting its pool.
     pub(in crate::comparison) fn parallel_route(&self, implementation: &str) -> &'static str {
-        match self {
-            Self::U32(v) => route::<u32>(implementation, v.operation()),
-            Self::U64(v) => route::<u64>(implementation, v.operation()),
-            Self::U128(v) => route::<u128>(implementation, v.operation()),
-            Self::F64(v) => route::<f64>(implementation, v.operation()),
-            Self::ReverseU64(v) => route::<std::cmp::Reverse<u64>>(implementation, v.operation()),
-            Self::ReverseF64(v) => route::<std::cmp::Reverse<f64>>(implementation, v.operation()),
-            Self::Row32(v) => route::<crate::case::Row<u32>>(implementation, v.operation()),
-            Self::Row64(v) => route::<crate::case::Row<u64>>(implementation, v.operation()),
-            Self::WideRecord(v) => route::<super::WideRecord>(implementation, v.operation()),
-            Self::OwnedRecord(v) => route::<super::OwnedRecord>(implementation, v.operation()),
+        fn route_for<T: TesseraAdapter>(
+            v: &PreparedRecords<T>,
+            implementation: &str,
+        ) -> &'static str {
+            route::<T>(implementation, v.operation())
         }
+        super::super::record::with_case_input!(self, |v| route_for(v, implementation))
     }
 
     /// Prepares an implementation's parallel operation in a `threads`-worker pool.
     pub(super) fn prepare_parallel(&self, variant: Variant, threads: usize) -> Box<dyn Kernel> {
-        match self {
-            Self::U32(v) => prepare(Rc::clone(v), variant, threads),
-            Self::U64(v) => prepare(Rc::clone(v), variant, threads),
-            Self::U128(v) => prepare(Rc::clone(v), variant, threads),
-            Self::F64(v) => prepare(Rc::clone(v), variant, threads),
-            Self::ReverseU64(v) => prepare(Rc::clone(v), variant, threads),
-            Self::ReverseF64(v) => prepare(Rc::clone(v), variant, threads),
-            Self::Row32(v) => prepare(Rc::clone(v), variant, threads),
-            Self::Row64(v) => prepare(Rc::clone(v), variant, threads),
-            Self::WideRecord(v) => prepare(Rc::clone(v), variant, threads),
-            Self::OwnedRecord(v) => prepare(Rc::clone(v), variant, threads),
-        }
+        super::super::record::with_case_input!(self, |v| prepare(Rc::clone(v), variant, threads))
     }
 }

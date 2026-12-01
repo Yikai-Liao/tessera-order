@@ -38,6 +38,8 @@ const bootstrapScripts = new Set(bootstrapNames.map((name) => `.github/scripts/$
 const nodeBuiltins = new Set(builtinModules.map((name) => name.replace(/^node:/, "")));
 const cLeadingComments =
   /^(?:\uFEFF)?(?:#!\/[^\n]*\n)?(?:\s*(?:\/\/[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/))*/;
+const cssLeadingComments = /^(?:\uFEFF)?(?:\s*\/\*[\s\S]*?\*\/)*/;
+const htmlLeadingComments = /^(?:\uFEFF)?(?:\s*<!--[\s\S]*?-->)*/;
 const shellLeadingComments = /^(?:\uFEFF)?(?:\s*#[^\n]*(?:\n|$))*/;
 const clauseckerFiles = new Set([`${engineRoot}/block.rs`, "go/tessera/internal/engine/block.go"]);
 export const CLAUSECKER_NOTICE = [
@@ -409,11 +411,19 @@ function normalizedComments(source: string): string {
   return chunks.join(" ").replace(/\s+/g, " ").trim();
 }
 
+function leadingCommentPattern(path: string): RegExp {
+  if (path.endsWith(".sh") || /(?:^|\/)Dockerfile$/.test(path)) return shellLeadingComments;
+  if (path.endsWith(".vue")) return htmlLeadingComments;
+  if (path.endsWith(".css")) return cssLeadingComments;
+  return cLeadingComments;
+}
+
 /** Check leading SPDX headers and upstream Clausecker BSD-2-Clause notices. */
 export function checkLicenseHeader(path: string, source: string): string[] {
   const out: string[] = [];
-  const leading = path.endsWith(".sh") ? shellLeadingComments : cLeadingComments;
-  if (!leading.exec(source)![0].includes("SPDX-License-Identifier: BSD-2-Clause"))
+  if (
+    !leadingCommentPattern(path).exec(source)![0].includes("SPDX-License-Identifier: BSD-2-Clause")
+  )
     out.push(`${path}:1:1 [license-header] Missing leading SPDX-License-Identifier: BSD-2-Clause.`);
   if (clauseckerFiles.has(path) && !normalizedComments(source).includes(CLAUSECKER_NOTICE))
     out.push(`${path}:1:1 [license-header] Retain Clausecker's complete BSD-2-Clause notice.`);
@@ -441,9 +451,9 @@ const gitList = (...args: string[]) =>
 
 export async function checkRepository(): Promise<string[]> {
   const tracked = new Set(gitList("--cached"));
-  const codeRe = /^(rust|go|bench|tools|\.github)\/.*\.(rs|go|ts|c|cpp|h|sh)$/;
+  const sourceRe = /\.(rs|go|ts|js|mjs|c|cpp|h|sh|vue|css)$|(?:^|\/)Dockerfile$/;
   const paths = [...new Set(gitList("--cached", "--others", "--exclude-standard"))].filter((p) =>
-    codeRe.test(p),
+    sourceRe.test(p),
   );
   const tsFiles = new Map<string, string>();
   const diagnostics: string[] = [];

@@ -241,6 +241,30 @@ test("license headers, Clausecker notices and canonical symlinks are enforced", 
     ),
     [],
   );
+  assert.equal(checkLicenseHeader("bench/tracking/Dockerfile", "FROM scratch\n").length, 1);
+  assert.deepEqual(
+    checkLicenseHeader(
+      "bench/tracking/Dockerfile",
+      "# SPDX-License-Identifier: BSD-2-Clause\nFROM scratch\n",
+    ),
+    [],
+  );
+  assert.equal(checkLicenseHeader("docs/.vitepress/theme/X.vue", spdx).length, 1);
+  assert.deepEqual(
+    checkLicenseHeader(
+      "docs/.vitepress/theme/X.vue",
+      "<!-- SPDX-License-Identifier: BSD-2-Clause -->\n<template />\n",
+    ),
+    [],
+  );
+  assert.equal(checkLicenseHeader("docs/.vitepress/theme/x.css", spdx).length, 1);
+  assert.deepEqual(
+    checkLicenseHeader(
+      "docs/.vitepress/theme/x.css",
+      "/* SPDX-License-Identifier: BSD-2-Clause */\nbody {}\n",
+    ),
+    [],
+  );
   for (const block of [`${engine}/block.rs`, "go/tessera/internal/engine/block.go"]) {
     assert.equal(
       checkLicenseHeader(block, `${spdx}const s = ${JSON.stringify(CLAUSECKER_NOTICE)};`).length,

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { CLAUSECKER_NOTICE, checkLicenseHeader } from "./check-architecture.ts";
 import { checkDco } from "./check-dco.ts";
@@ -448,22 +448,48 @@ test("Clausecker full notice and tracked shell SPDX headers are enforced", async
       assert.equal(checkLicenseHeader(path, `${spdx}// ${incomplete}\n`).length, 1, path);
   }
 
-  const root = await mkdtemp(join(tmpdir(), "tessera-shell-spdx-"));
+  const root = await mkdtemp(join(tmpdir(), "tessera-source-spdx-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const checker = resolve(".github/scripts/check-architecture.ts");
   execFileSync("git", ["init", "-q"], { cwd: root });
-  await mkdir(join(root, "bench"), { recursive: true });
-  const scriptPath = join(root, "bench/helper.sh");
-  await writeFile(scriptPath, "#!/usr/bin/env bash\nset -euo pipefail\n");
-  execFileSync("git", ["add", "bench/helper.sh"], { cwd: root });
+  const cases: [string, string, string][] = [
+    [
+      "bench/helper.sh",
+      "#!/usr/bin/env bash\nset -euo pipefail\n",
+      "#!/usr/bin/env bash\n# SPDX-License-Identifier: BSD-2-Clause\nset -euo pipefail\n",
+    ],
+    [
+      "fuzz/fuzz_targets/extra.rs",
+      "fn main() {}\n",
+      "// SPDX-License-Identifier: BSD-2-Clause\nfn main() {}\n",
+    ],
+    [
+      "docs/.vitepress/helper.ts",
+      "export const x = 1;\n",
+      "// SPDX-License-Identifier: BSD-2-Clause\nexport const x = 1;\n",
+    ],
+    [
+      "docs/.vitepress/theme/components/Extra.vue",
+      "<template><div /></template>\n",
+      "<!-- SPDX-License-Identifier: BSD-2-Clause -->\n<template><div /></template>\n",
+    ],
+    [
+      "docs/.vitepress/theme/extra.css",
+      ".x { color: inherit; }\n",
+      "/* SPDX-License-Identifier: BSD-2-Clause */\n.x { color: inherit; }\n",
+    ],
+  ];
+  for (const [rel, invalidSrc] of cases) {
+    await mkdir(join(root, dirname(rel)), { recursive: true });
+    await writeFile(join(root, rel), invalidSrc);
+    execFileSync("git", ["add", rel], { cwd: root });
+  }
   const missing = spawnSync(process.execPath, [checker], { cwd: root, encoding: "utf8" });
   assert.equal(missing.status, 1, missing.stderr);
-  assert.match(missing.stderr, /bench\/helper\.sh:1:1 \[license-header\]/);
+  for (const [rel] of cases)
+    assert.ok(missing.stderr.includes(`${rel}:1:1 [license-header]`), missing.stderr);
 
-  await writeFile(
-    scriptPath,
-    "#!/usr/bin/env bash\n# SPDX-License-Identifier: BSD-2-Clause\nset -euo pipefail\n",
-  );
+  for (const [rel, , validSrc] of cases) await writeFile(join(root, rel), validSrc);
   const valid = spawnSync(process.execPath, [checker], { cwd: root, encoding: "utf8" });
   assert.equal(valid.status, 0, valid.stderr);
 });
@@ -495,8 +521,11 @@ test("push-benchmark-data retries on latest remote history and fails on fetch er
     [
       "#!/usr/bin/env bash",
       "set -euo pipefail",
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: POSIX shell parameter expansion
       'if [ "${1:-}" = ls-remote ] && [ "${FAIL_LS_REMOTE:-}" = 1 ]; then exit 128; fi',
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: POSIX shell parameter expansion
       'if [ "${1:-}" = fetch ] && [ -f "$ROOT/fail-fetch" ]; then exit 128; fi',
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: POSIX shell parameter expansion
       'if [ "${1:-}" = push ] && [ -f "$ROOT/race-once" ]; then',
       '  peer_val=$(cat "$ROOT/race-once")',
       '  rm -f "$ROOT/race-once"',
@@ -504,6 +533,7 @@ test("push-benchmark-data retries on latest remote history and fails on fetch er
       '  (cd "$PEER" && "$REAL_GIT" config user.name p && "$REAL_GIT" config user.email p@p &&',
       '    printf "%s\\n" "$peer_val" > peer.txt &&',
       '    "$REAL_GIT" add peer.txt && "$REAL_GIT" commit -qm peer && "$REAL_GIT" push -q origin benchmark-data)',
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: POSIX shell parameter expansion
       '  [ "${ARM_FETCH_FAIL:-}" != 1 ] || touch "$ROOT/fail-fetch"',
       "  exit 1",
       "fi",

@@ -2,10 +2,11 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
+import { CLAUSECKER_NOTICE, checkLicenseHeader } from "./check-architecture.ts";
 import { checkDco } from "./check-dco.ts";
 import {
   changedPaths,
@@ -427,4 +428,171 @@ test("DCO enforces each commit independently of a later sign-off or bot exceptio
   } finally {
     process.chdir(before);
   }
+});
+
+test("Clausecker full notice and tracked shell SPDX headers are enforced", async (t) => {
+  const spdx = "// SPDX-License-Identifier: BSD-2-Clause\n";
+  const copyrightOnly = "Copyright (c) 2025, 2026 Robert Clausecker <clausecker@zib.de>";
+  const withoutDisclaimer = CLAUSECKER_NOTICE.split("THIS SOFTWARE IS PROVIDED")[0];
+  const withoutCondition2 = CLAUSECKER_NOTICE.replace(
+    /2\. Redistributions[\s\S]*?distribution\./,
+    "",
+  );
+  for (const path of [
+    "rust/tessera-order/src/engine/block.rs",
+    "go/tessera/internal/engine/block.go",
+  ]) {
+    assert.deepEqual(checkLicenseHeader(path, await readFile(path, "utf8")), []);
+    assert.deepEqual(checkLicenseHeader(path, `${spdx}/* ${CLAUSECKER_NOTICE} */\n`), []);
+    for (const incomplete of [copyrightOnly, withoutDisclaimer, withoutCondition2])
+      assert.equal(checkLicenseHeader(path, `${spdx}// ${incomplete}\n`).length, 1, path);
+  }
+
+  const root = await mkdtemp(join(tmpdir(), "tessera-shell-spdx-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const checker = resolve(".github/scripts/check-architecture.ts");
+  execFileSync("git", ["init", "-q"], { cwd: root });
+  await mkdir(join(root, "bench"), { recursive: true });
+  const scriptPath = join(root, "bench/helper.sh");
+  await writeFile(scriptPath, "#!/usr/bin/env bash\nset -euo pipefail\n");
+  execFileSync("git", ["add", "bench/helper.sh"], { cwd: root });
+  const missing = spawnSync(process.execPath, [checker], { cwd: root, encoding: "utf8" });
+  assert.equal(missing.status, 1, missing.stderr);
+  assert.match(missing.stderr, /bench\/helper\.sh:1:1 \[license-header\]/);
+
+  await writeFile(
+    scriptPath,
+    "#!/usr/bin/env bash\n# SPDX-License-Identifier: BSD-2-Clause\nset -euo pipefail\n",
+  );
+  const valid = spawnSync(process.execPath, [checker], { cwd: root, encoding: "utf8" });
+  assert.equal(valid.status, 0, valid.stderr);
+});
+
+test("push-benchmark-data retries on latest remote history and fails on fetch errors", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "tessera-push-bench-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const action = await readFile(".github/actions/push-benchmark-data/action.yml", "utf8");
+  const script = action
+    .split("      run: |\n")[1]
+    .split("\n")
+    .map((line) => line.slice(8))
+    .join("\n");
+
+  const bare = join(root, "remote.git");
+  const peer = join(root, "peer");
+  const workspace = join(root, "workspace");
+  const bin = join(root, "bin");
+  await mkdir(join(workspace, "bench/tracking"), { recursive: true });
+  await mkdir(join(workspace, "bench/results/growth"), { recursive: true });
+  await mkdir(bin, { recursive: true });
+  execFileSync("git", ["init", "--bare", "-q", bare]);
+  const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+
+  await writeFile(join(bin, "gh"), "#!/bin/sh\nexit 0\n");
+  await chmod(join(bin, "gh"), 0o755);
+  await writeFile(
+    join(bin, "git"),
+    [
+      "#!/usr/bin/env bash",
+      "set -euo pipefail",
+      'if [ "${1:-}" = ls-remote ] && [ "${FAIL_LS_REMOTE:-}" = 1 ]; then exit 128; fi',
+      'if [ "${1:-}" = fetch ] && [ -f "$ROOT/fail-fetch" ]; then exit 128; fi',
+      'if [ "${1:-}" = push ] && [ -f "$ROOT/race-once" ]; then',
+      '  peer_val=$(cat "$ROOT/race-once")',
+      '  rm -f "$ROOT/race-once"',
+      '  rm -rf "$PEER" && "$REAL_GIT" clone -q -b benchmark-data "$BARE" "$PEER"',
+      '  (cd "$PEER" && "$REAL_GIT" config user.name p && "$REAL_GIT" config user.email p@p &&',
+      '    printf "%s\\n" "$peer_val" > peer.txt &&',
+      '    "$REAL_GIT" add peer.txt && "$REAL_GIT" commit -qm peer && "$REAL_GIT" push -q origin benchmark-data)',
+      '  [ "${ARM_FETCH_FAIL:-}" != 1 ] || touch "$ROOT/fail-fetch"',
+      "  exit 1",
+      "fi",
+      'exec "$REAL_GIT" "$@"',
+    ].join("\n"),
+  );
+  await chmod(join(bin, "git"), 0o755);
+
+  await writeFile(
+    join(workspace, "bench/tracking/publish.ts"),
+    [
+      'import { existsSync, readFileSync, writeFileSync } from "node:fs";',
+      "const [, , , input] = process.argv;",
+      "const value = readFileSync(input, 'utf8').trim();",
+      "const peer = existsSync('peer.txt') ? readFileSync('peer.txt', 'utf8').trim() : 'none';",
+      "writeFileSync('growth.json', JSON.stringify({ value }) + '\\n');",
+      "writeFileSync('comparison.json', JSON.stringify({ value, peer }) + '\\n');",
+    ].join("\n"),
+  );
+
+  const runAction = async (value: string, extraEnv: Record<string, string> = {}) => {
+    await writeFile(join(workspace, "bench/results/growth/growth.json"), `${value}\n`);
+    return spawnSync("bash", ["-c", script], {
+      cwd: workspace,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH}`,
+        ROOT: root,
+        BARE: bare,
+        PEER: peer,
+        REAL_GIT: realGit,
+        GH_TOKEN: "token",
+        GITHUB_REPOSITORY: "owner/repo",
+        GITHUB_WORKSPACE: workspace,
+        GITHUB_SHA: "1234567890abcdef",
+        TARGET: "growth",
+        INPUT: "../growth/growth.json",
+        SUMMARY: "memory growth",
+        ALLOW_ORPHAN: "false",
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: `url.${bare}.insteadOf`,
+        GIT_CONFIG_VALUE_0: "https://github.com/owner/repo.git",
+        ...extraEnv,
+      },
+    });
+  };
+  const showRemote = (file: string) =>
+    JSON.parse(
+      execFileSync(realGit, ["--git-dir", bare, "show", `benchmark-data:${file}`], {
+        encoding: "utf8",
+      }),
+    );
+  const commitCount = () =>
+    Number(
+      execFileSync(realGit, ["--git-dir", bare, "rev-list", "--count", "benchmark-data"], {
+        encoding: "utf8",
+      }).trim(),
+    );
+
+  // Absent branch fails unless allow-orphan is enabled; transport failure always fails.
+  assert.notEqual((await runAction("v1")).status, 0);
+  assert.notEqual((await runAction("v1", { ALLOW_ORPHAN: "true", FAIL_LS_REMOTE: "1" })).status, 0);
+  const init = await runAction("v1", { ALLOW_ORPHAN: "true" });
+  assert.equal(init.status, 0, init.stderr);
+  assert.deepEqual(showRemote("comparison.json"), { value: "v1", peer: "none" });
+  assert.equal(commitCount(), 1);
+
+  // (c) Genuinely unchanged remote record succeeds without adding a commit.
+  const unchanged = await runAction("v1");
+  assert.equal(unchanged.status, 0, unchanged.stderr);
+  assert.equal(commitCount(), 1);
+
+  // (a) Rejected push + successful fetch regenerates on latest remote history and pushes.
+  await writeFile(join(root, "race-once"), "peer-1");
+  const retried = await runAction("v2");
+  assert.equal(retried.status, 0, retried.stderr);
+  assert.deepEqual(showRemote("comparison.json"), { value: "v2", peer: "peer-1" });
+  assert.equal(commitCount(), 3);
+
+  // (b) Rejected push + failed fetch fails non-zero without reporting publication.
+  await writeFile(join(root, "race-once"), "peer-2");
+  const failedFetch = await runAction("v3", { ARM_FETCH_FAIL: "1" });
+  assert.notEqual(failedFetch.status, 0);
+  assert.deepEqual(showRemote("comparison.json"), { value: "v2", peer: "peer-1" });
+  assert.equal(
+    execFileSync(realGit, ["--git-dir", bare, "show", "benchmark-data:peer.txt"], {
+      encoding: "utf8",
+    }).trim(),
+    "peer-2",
+  );
 });

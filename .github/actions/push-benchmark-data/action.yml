@@ -5,6 +5,7 @@ inputs:
   target: { description: "'growth' or tracked implementation ID", required: true }
   input: { description: "Input path or glob relative to bench/results/history", required: true }
   summary: { description: "Commit summary subject", required: true }
+  allow-orphan: { description: "Create benchmark-data when absent on origin", default: "false" }
 runs:
   using: composite
   steps:
@@ -14,25 +15,42 @@ runs:
         TARGET: ${{ inputs.target }}
         INPUT: ${{ inputs.input }}
         SUMMARY: ${{ inputs.summary }}
+        ALLOW_ORPHAN: ${{ inputs.allow-orphan }}
       run: |
         set -euo pipefail
         gh auth setup-git
-        git init -q bench/results/history && cd bench/results/history
+        rm -rf bench/results/history
+        git init -q bench/results/history
+        cd bench/results/history
         git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
         git config user.name 'github-actions[bot]'
         git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
         for attempt in 1 2 3; do
-          if [ -n "$(git ls-remote --heads origin benchmark-data)" ]; then
-            git fetch origin benchmark-data && git checkout -fB benchmark-data FETCH_HEAD && git clean -fdq
+          status=0
+          git ls-remote --exit-code --heads origin benchmark-data >/dev/null 2>&1 || status=$?
+          if [ "$status" -eq 0 ]; then
+            git fetch --depth=1 origin benchmark-data
+            git checkout -f -B benchmark-data FETCH_HEAD
+            git clean -fdq
+          elif [ "$status" -eq 2 ] && [ "$ALLOW_ORPHAN" = true ]; then
+            git checkout --detach >/dev/null 2>&1 || true
+            git branch -D benchmark-data >/dev/null 2>&1 || true
+            git checkout --orphan benchmark-data
+            git rm -rf --quiet --ignore-unmatch .
+            git clean -fdq
           else
-            git checkout --orphan "initial-$attempt" && git rm -rfq --ignore-unmatch .
+            exit 1
           fi
           files=($INPUT)
           bun "$GITHUB_WORKSPACE/bench/tracking/publish.ts" "$TARGET" "${files[@]}"
-          [ "$TARGET" = growth ] && staged=growth.json || staged="$TARGET"
+          if [ "$TARGET" = growth ]; then staged=growth.json; else staged=$TARGET; fi
           git add -- "$staged" comparison.json
-          git diff --cached --quiet && break
+          if git diff --cached --quiet; then
+            break
+          fi
           git commit -s -m "chore(bench): record $SUMMARY ${GITHUB_SHA:0:7}"
-          git push origin HEAD:refs/heads/benchmark-data && break
+          if git push origin HEAD:refs/heads/benchmark-data; then
+            break
+          fi
           [ "$attempt" != 3 ] || exit 1
         done

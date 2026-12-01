@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  CLAUSECKER_NOTICE,
   checkGoSource,
   checkLicenseHeader,
   checkRepository,
@@ -232,10 +233,27 @@ test("license headers, Clausecker notices and canonical symlinks are enforced", 
   assert.equal(checkLicenseHeader("tools/x.ts", "export const x = 1;\n").length, 1);
   assert.equal(checkLicenseHeader("tools/x.ts", `export const x = 1;\n${spdx}`).length, 1);
   assert.deepEqual(checkLicenseHeader("tools/x.ts", `#!/usr/bin/env bun\n${spdx}`), []);
+  assert.equal(checkLicenseHeader("bench/x.sh", "#!/bin/sh\nset -eu\n").length, 1);
+  assert.deepEqual(
+    checkLicenseHeader(
+      "bench/x.sh",
+      "#!/bin/sh\n# SPDX-License-Identifier: BSD-2-Clause\nset -eu\n",
+    ),
+    [],
+  );
   for (const block of [`${engine}/block.rs`, "go/tessera/internal/engine/block.go"]) {
-    const fake = `${spdx}const s = "Copyright (c) Clausecker";`;
-    assert.equal(checkLicenseHeader(block, fake).length, 1);
-    assert.deepEqual(checkLicenseHeader(block, `${spdx}// Copyright (c) 2026 Clausecker\n`), []);
+    assert.equal(
+      checkLicenseHeader(block, `${spdx}const s = ${JSON.stringify(CLAUSECKER_NOTICE)};`).length,
+      1,
+    );
+    assert.equal(
+      checkLicenseHeader(
+        block,
+        `${spdx}// Copyright (c) 2025, 2026 Robert Clausecker <clausecker@zib.de>\n`,
+      ).length,
+      1,
+    );
+    assert.deepEqual(checkLicenseHeader(block, `${spdx}// ${CLAUSECKER_NOTICE}\n`), []);
   }
   const root = await mkdtemp(join(tmpdir(), "tessera-symlinks-"));
   t.after(() => rm(root, { recursive: true, force: true }));

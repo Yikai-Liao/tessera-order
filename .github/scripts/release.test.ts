@@ -92,7 +92,7 @@ test("Go release workflow retries the exact proxy version and reuses matching no
     };
     const log = join(directory, "calls");
     const executable = (name: string, source: string) =>
-      writeFileSync(join(directory, name), `#!/bin/sh\n${source}`, { mode: 0o755 });
+      writeFileSync(join(directory, name), "#!/bin/sh\n" + source, { mode: 0o755 });
     executable(
       "gh",
       `printf '%s\\n' "$*" >> "$CALLS"

@@ -36,11 +36,17 @@ const localLintScopes = new Set([
 const bootstrapNames = ["ci_changes", "check-dco", "verify_dependabot", "check_pr_title"];
 const bootstrapScripts = new Set(bootstrapNames.map((name) => `.github/scripts/${name}.ts`));
 const nodeBuiltins = new Set(builtinModules.map((name) => name.replace(/^node:/, "")));
-const leadingComments =
-  /^(?:\uFEFF)?(?:#![^\n]*\n)?(?:\s*(?:\/\/[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/))*/;
+const cLeadingComments =
+  /^(?:\uFEFF)?(?:#!\/[^\n]*\n)?(?:\s*(?:\/\/[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/))*/;
+const shellLeadingComments = /^(?:\uFEFF)?(?:\s*#[^\n]*(?:\n|$))*/;
 const clauseckerFiles = new Set([`${engineRoot}/block.rs`, "go/tessera/internal/engine/block.go"]);
-const clauseckerComment =
-  /\/\/[^\n]*Copyright \(c\)[^\n]*Clausecker|\/\*[\s\S]*?Copyright \(c\)[\s\S]*?Clausecker[\s\S]*?\*\//;
+export const CLAUSECKER_NOTICE = [
+  "Copyright (c) 2025, 2026 Robert Clausecker <clausecker@zib.de>",
+  "Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:",
+  "1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.",
+  "2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.",
+  'THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.',
+].join(" ");
 const canonicalSymlinks: [string, string][] = [
   ["CLAUDE.md", "AGENTS.md"],
   ["go/CLAUDE.md", "AGENTS.md"],
@@ -392,13 +398,25 @@ export function checkTypeScriptGraph(files: ReadonlyMap<string, string>): string
   return [...diagnostics];
 }
 
-/** Check leading SPDX headers and upstream Clausecker copyright notices. */
+function normalizedComments(source: string): string {
+  const chunks: string[] = [];
+  const token =
+    /\/\/([^\n]*)|\/\*([\s\S]*?)\*\/|b?r(#*)"[\s\S]*?"\3|`[^`]*`|b?"(?:\\.|[^"\\])*"|b?'(?:\\[^'\n]+|[^'\\\n])'/g;
+  for (const match of source.matchAll(token)) {
+    if (match[1] !== undefined) chunks.push(match[1]);
+    else if (match[2] !== undefined) chunks.push(match[2].replace(/^\s*\*/gm, " "));
+  }
+  return chunks.join(" ").replace(/\s+/g, " ").trim();
+}
+
+/** Check leading SPDX headers and upstream Clausecker BSD-2-Clause notices. */
 export function checkLicenseHeader(path: string, source: string): string[] {
   const out: string[] = [];
-  if (!leadingComments.exec(source)![0].includes("SPDX-License-Identifier: BSD-2-Clause"))
+  const leading = path.endsWith(".sh") ? shellLeadingComments : cLeadingComments;
+  if (!leading.exec(source)![0].includes("SPDX-License-Identifier: BSD-2-Clause"))
     out.push(`${path}:1:1 [license-header] Missing leading SPDX-License-Identifier: BSD-2-Clause.`);
-  if (clauseckerFiles.has(path) && !clauseckerComment.test(source))
-    out.push(`${path}:1:1 [license-header] Retain Clausecker's copyright notice.`);
+  if (clauseckerFiles.has(path) && !normalizedComments(source).includes(CLAUSECKER_NOTICE))
+    out.push(`${path}:1:1 [license-header] Retain Clausecker's complete BSD-2-Clause notice.`);
   return out;
 }
 
@@ -423,7 +441,7 @@ const gitList = (...args: string[]) =>
 
 export async function checkRepository(): Promise<string[]> {
   const tracked = new Set(gitList("--cached"));
-  const codeRe = /^(rust|go|bench|tools|\.github\/scripts)\/.*\.(rs|go|ts|c|cpp|h)$/;
+  const codeRe = /^(rust|go|bench|tools|\.github)\/.*\.(rs|go|ts|c|cpp|h|sh)$/;
   const paths = [...new Set(gitList("--cached", "--others", "--exclude-standard"))].filter((p) =>
     codeRe.test(p),
   );

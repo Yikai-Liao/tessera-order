@@ -54,6 +54,17 @@ function assertObject(value: unknown): asserts value is Record<string, unknown> 
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw new Error("expected a JSON object");
 }
+const OPPONENT_MEMORY_INPUT_BYTES = 128 * 1024 * 1024;
+
+function caseMemoryColumns(c: Case, columns: ReadonlyMap<string, string>): string[] {
+  if (c.memory_columns !== undefined) return c.memory_columns;
+  const bytes = catalog.types.find((entry) => entry.id === c.ty)?.bytes;
+  if (bytes === undefined) throw new Error(`unknown record type ${c.ty}`);
+  const full = c.operation.kind !== "sort" || c.len * bytes <= OPPONENT_MEMORY_INPUT_BYTES;
+  return c.columns.filter(
+    (id) => columns.get(id) !== "go" && (full || parseColumnId(id).implementation === "tessera"),
+  );
+}
 function parseManifest(raw: unknown): Manifest {
   const value = manifestSchema.parse(raw);
   pairedBudget(value.blocks);
@@ -82,19 +93,23 @@ function parseManifest(raw: unknown): Manifest {
     columns.set(column.id, column.adapter);
   }
   if (value.go_build !== undefined) readGoBuild(value.go_build.build_info);
+  const explicitMemory = value.cases[0]?.memory_columns !== undefined;
+  if (value.cases.some((c) => (c.memory_columns !== undefined) !== explicitMemory))
+    throw new Error("inconsistent case memory inventory");
   const ids = new Set<string>();
   for (const c of value.cases) {
     validateOperation(c.operation, c.len);
     if (c.operation.kind !== operation.kind)
       throw new Error("case operation differs from its plan");
+    const memoryColumns = caseMemoryColumns(c, columns);
     if (
       !c.columns.includes(TESSERA) ||
       !c.columns.includes(reference) ||
       new Set(c.columns).size !== c.columns.length ||
       c.columns.some((id) => !columns.has(id)) ||
-      !c.memory_columns.includes(TESSERA) ||
-      new Set(c.memory_columns).size !== c.memory_columns.length ||
-      c.memory_columns.some((id) => !c.columns.includes(id) || columns.get(id) === "go")
+      !memoryColumns.includes(TESSERA) ||
+      new Set(memoryColumns).size !== memoryColumns.length ||
+      memoryColumns.some((id) => !c.columns.includes(id) || columns.get(id) === "go")
     )
       throw new Error("invalid case columns");
     // Each planned execution of a case pairs every available planned implementation; presets
@@ -174,6 +189,8 @@ export function validateRun(dataset: Dataset): void {
       throw new Error(`incomplete group ${group}`);
   }
   if (!dataset.samples.length) throw new Error("no measurements");
+  const adapters = new Map(m.columns.map((column) => [column.id, column.adapter]));
+  const expectedMemory = new Map(m.cases.map((c) => [caseId(c), caseMemoryColumns(c, adapters)]));
   const memories = new Set<string>();
   for (const raw of dataset.memory) {
     const r = memorySchema.parse(raw);
@@ -182,7 +199,8 @@ export function validateRun(dataset: Dataset): void {
     if (
       r.build !== build ||
       !r.verified ||
-      !c?.memory_columns.includes(r.column) ||
+      !c ||
+      !expectedMemory.get(r.case_id)?.includes(r.column) ||
       memories.has(id)
     )
       throw new Error(`invalid or duplicate memory sample ${id}`);
@@ -203,7 +221,7 @@ export function validateRun(dataset: Dataset): void {
   }
   for (const c of m.cases) {
     if (dataset.partial && !samples.has(measurementId(build, caseId(c), TESSERA))) continue;
-    for (const column of c.memory_columns)
+    for (const column of expectedMemory.get(caseId(c))!)
       if (!memories.has(measurementId(build, caseId(c), column)))
         throw new Error(`missing memory sample ${build}/${caseId(c)}/${column}`);
   }

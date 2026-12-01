@@ -403,10 +403,10 @@ mod tests {
         // Concurrent test threads may temporarily duplicate CLOEXEC descriptors
         // across fork/execve on Linux, so poll briefly until the lock clears.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while super::super::lock_worker(&directory, "comparison").is_err() {
+        while let Err(err) = super::super::lock_worker(&directory, "comparison") {
             assert!(
                 std::time::Instant::now() < deadline,
-                "worker lock remained held after child exit"
+                "worker lock remained held after child exit: {err}"
             );
             std::thread::sleep(Duration::from_millis(10));
         }

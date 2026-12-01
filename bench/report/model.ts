@@ -51,7 +51,7 @@ export const manifestSchema = z.looseObject({
       len: positive,
       operation: operationSchema,
       columns: z.array(nonempty),
-      memory_columns: z.array(nonempty),
+      memory_columns: z.array(nonempty).optional(),
       omitted: z.array(z.looseObject({ column: nonempty, reason: nonempty })),
       routes: z.record(z.string(), nonempty),
     }),

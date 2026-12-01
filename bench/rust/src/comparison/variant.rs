@@ -441,31 +441,6 @@ fn try_prepare_common<T: TesseraAdapter>(
         _ => return None,
     })
 }
-<<<<<<< HEAD
-/// Selects a typed copyable-record adapter without callbacks inside a sort.
-macro_rules! copy_adapter {
-    ($v:expr,$input:expr,$scratch_bytes:expr,$key:expr) => {{
-        let v = $v;
-        let input = $input;
-        match v.name {
-            #[cfg(feature = "compare-rust")]
-            "radsort" => Some(prepare_radsort(v, input, $key)),
-            #[cfg(feature = "compare-rust")]
-            "voracious" => Some(v.prepare_call(input, "voracious_stable_sort", |v| {
-                v.voracious_stable_sort();
-            })),
-            #[cfg(feature = "compare-rust")]
-            "rdst" => Some(v.prepare_call(input, "rdst radix_sort_unstable", |v| {
-                v.radix_sort_unstable();
-            })),
-            #[cfg(feature = "compare-native")]
-            _ if v.adapter == "native" => $crate::comparison::native::prepare(v, input),
-            _ => try_prepare_common(v, input, $scratch_bytes),
-        }
-    }};
-}
-=======
->>>>>>> 291037f2 (refactor(bench): unify Rust, C and Go harness adapters)
 impl Variant {
     /// Lists the adapters available in this build, including Go when a worker is configured.
     pub fn available(go_worker: bool) -> Vec<Self> {

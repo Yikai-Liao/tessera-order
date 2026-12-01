@@ -22,8 +22,10 @@ Post-0.2 cleanup and capabilities (new capabilities require a concrete consumer 
 
 ### Engine optimizations
 
+Profile main-path bottlenecks across both AVX2 and AVX-512 before adding SIMD kernels; avoid dedicated fast paths that target narrow distributions or perturb small-input codegen ([SIMD evidence](docs/design/evidence.md#simd)).
+
 - **Dense interior `select_nth`:** reduce payload movement without losing existing root fast paths, stability, panic/inconsistent-key safety or the workspace bound (a pre-root 11-bit histogram + three-way `block::partition` was [rejected](docs/design/evidence.md#rejected-or-on-hold)). Done when dense interior selection improves on narrow and wide records without regressing endpoints or full-sort controls.
-- **`argsort` packing and extraction:** evaluate packing the full remaining key width within two-pass tile LSD so narrow keys avoid tie lookups, and separately evaluate whether decoupling deterministic uncached tile extraction from bijective count/refill ([X2 rationale](docs/design/evidence.md#x1-x2-reconstruct-direct-keys-from-counts)) pays off on packed index words. (Direct prefill-free preparation was [closed](docs/design/evidence.md#rejected-or-on-hold).)
+- **`argsort` packing and extraction:** evaluate packing the full remaining key width within two-pass tile LSD so narrow keys avoid tie lookups, and separately evaluate whether decoupling deterministic uncached tile extraction from bijective count/refill ([direct-key reconstruction rationale](docs/design/evidence.md#reconstruct-direct-keys-from-counts)) pays off on packed index words. (Direct prefill-free preparation was [closed](docs/design/evidence.md#rejected-or-on-hold).)
 - **Tiny scalar leaves (`len <= 32`):** close the remaining [short insertion leaf losses](docs/design/evidence.md#short-insertion-leaves) on tiny scalar inputs only with a general mechanism that preserves `random/48` radix wins and `sorted99`/`equal` fast paths.
 - **Direct SIMD / forwarding for `NonZero<T>` and restricted-validity keys:** evaluate transparent integer-view forwarding separately from SIMD support, preserving the nonzero invariant without weakening `SimdKey` safety obligations.
 - **Cached-key block-sized distribution:** revisit a movement-only block path only if timing or allocation evidence justifies removing the remaining no-op finisher / per-bucket ends.
@@ -31,13 +33,11 @@ Post-0.2 cleanup and capabilities (new capabilities require a concrete consumer 
 
 ### Simplification candidates
 
-Candidates replace specialized mechanisms with more general operations; they are not promises to remove every listed path. The [structure analysis](docs/design/evidence.md#structure-analysis) and [post-ledger summary](docs/design/evidence.md#post-ledger-simplification-proposal) own the rationale and historical studies (S1, P1, N1/N3/N4, N6, X1/X2, P4 are merged and shipped; A/B and T2 are rejected). A new candidate lands when one mechanism replaces at least two, satisfies the [hosted performance rule](CONTRIBUTING.md#performance-changes) for every hosted alert, and lists and accepts any additional local loss up to 10% individually (never as a standing budget and never in place of hosted alert acceptance). Preserve ordering, stability, ownership, panic recovery, changing-key progress and the public memory bound.
+Candidates replace specialized mechanisms with more general operations; they are not promises to remove every listed path. The [structure analysis](docs/design/evidence.md#structure-analysis) owns the rationale, shipped simplifications and rejected alternatives. A new candidate lands when one mechanism replaces at least two, satisfies the [hosted performance rule](CONTRIBUTING.md#performance-changes) for every hosted alert, and lists and accepts any additional local loss up to 10% individually (never as a standing budget and never in place of hosted alert acceptance). Preserve ordering, stability, ownership, panic recovery, changing-key progress and the public memory bound.
 
-| ID | Scope | Status / Done when |
-|---|---|---|
-| P3 | Unify `tile::Scratch`, `block::Buffers` and parallel job `Pool` into one scratch lifecycle | `engine::Scratch` already pairs the first two; preserve nested/reentrant lifetimes and allocation reuse rather than assuming one buffer per worker. |
+- **Unified scratch lifecycle:** unify `tile::Scratch`, `block::Buffers` and the parallel workspace pool into one scratch lifecycle (`engine::workspace::Workspace` already pairs the first two); preserve nested/reentrant lifetimes and allocation reuse rather than assuming one buffer per worker.
 
-Do not reopen flat-state removal, fused order/variation, block-only tiles or rejected A/B/T2 constructions without a new saving-preserving construction ([evidence](docs/design/evidence.md#structure-analysis)).
+Do not reopen flat-state removal, fused order/variation, block-only tiles, independent block packing, scattered completion or MSD-only tile finishing without a new saving-preserving construction ([rejected directions](docs/design/evidence.md#rejected-or-on-hold), [structure analysis](docs/design/evidence.md#structure-analysis)).
 
 ### Rayon
 
@@ -94,5 +94,6 @@ Rerun the StarRocks and ClickHouse benchmarks against a released crate and link 
 ## Not planned
 
 - A dedicated unstable kernel without a saving-preserving general primitive ([evidence](docs/design/evidence.md#nodes-movement-and-unstable-contracts)).
+- Default `(key, index)` auto-projection for wide records ([evidence](docs/design/evidence.md#nodes-movement-and-unstable-contracts)).
 - vcpkg and Conan packages: on demand after C++ releases.
 - A `core`-only build taking scratch from the caller instead of `alloc`: only for a real use case without a global allocator.

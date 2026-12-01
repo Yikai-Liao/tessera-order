@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { bucketColor } from "../palette";
 import {
   blockName,
@@ -11,8 +11,7 @@ import {
   type Prefix,
   simulate,
 } from "../sim/blockPartition";
-import { type Engine, loadEngine } from "../sim/engine";
-import wasmUrl from "../sim/tessera_trace.wasm?url";
+import { useFigureEngine } from "../useFigureEngine";
 import { useStepper } from "../useStepper";
 
 // Two-digit keys 0–39 split on their tens digit: 2^RADIX = 4 buckets.
@@ -21,16 +20,7 @@ const BUCKETS = 1 << RADIX;
 const DIVISOR = 10;
 
 // The figure replays the engine's own partition, compiled to WebAssembly.
-const engine = shallowRef<Engine | null>(null);
-const failed = ref(false);
-onMounted(async () => {
-  try {
-    engine.value = await loadEngine(wasmUrl);
-  } catch (error) {
-    failed.value = true;
-    console.error(error);
-  }
-});
+const { engine, failed } = useFigureEngine();
 
 const blockSize = ref(3);
 const length = ref(19);

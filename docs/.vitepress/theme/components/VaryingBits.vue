@@ -1,16 +1,17 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause -->
 <script setup lang="ts">
-import { computed, onMounted, ref, shallowRef } from "vue";
-import { type Engine, loadEngine } from "../sim/engine";
-import wasmUrl from "../sim/tessera_trace.wasm?url";
+import { computed, ref } from "vue";
+import type { Engine } from "../sim/engine";
+import { useFigureEngine } from "../useFigureEngine";
+
+const props = defineProps<{ loader?: () => Promise<Engine> }>();
 
 // `scan_varying_bits` in order.rs: a bit varies if it is set in the union of
 // all keys but not in their intersection.
 const text = ref("0x1A40, 0x1A48, 0x1B40, 0x1A4C, 0x1B44");
 const BITS = 16;
 
-const engine = shallowRef<Engine | null>(null);
-onMounted(() => loadEngine(wasmUrl).then((e) => (engine.value = e), console.error));
+const { engine, failed } = useFigureEngine(props.loader);
 
 const keys = computed(() =>
   text.value
@@ -30,9 +31,9 @@ const count = computed(
       .split("")
       .filter((c) => c === "1").length,
 );
-const passes = computed(() => {
+const passes = computed<number | null>(() => {
+  if (!engine.value) return null;
   if (varying.value === 0) return 0;
-  if (!engine.value) return 1;
   let remaining = BigInt(varying.value);
   let windows = 0;
   while (remaining !== 0n) {
@@ -74,9 +75,14 @@ const isVarying = (i: number) => ((varying.value >> (BITS - 1 - i)) & 1) === 1;
         </tr>
       </tbody>
     </table>
-    <p class="tsr-caption">
-      {{ count }} of {{ BITS }} bits vary. With 8-bit digits, a radix sort over all 16 bits makes two passes; digits that
-      cover only the varying bits need {{ passes }}.
+    <p class="tsr-caption" :role="failed ? 'alert' : undefined">
+      {{ count }} of {{ BITS }} bits vary.
+      <template v-if="passes !== null">
+        With 8-bit digits, a radix sort over all 16 bits makes two passes; digits that cover only
+        the varying bits need {{ passes }}.
+      </template>
+      <template v-else-if="failed">The figure engine failed to load.</template>
+      <template v-else>Loading the figure engine…</template>
     </p>
   </figure>
 </template>

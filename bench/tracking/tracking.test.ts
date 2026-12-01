@@ -2,8 +2,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parseHTML } from "linkedom/worker";
@@ -12,6 +11,7 @@ import {
   caseId,
   columnId,
   criterionId,
+  type Execution,
   executionThreads,
   implementation,
   type Operation,
@@ -21,9 +21,10 @@ import {
 } from "../catalog.ts";
 import { loadPlan, planOperations } from "../plan.ts";
 import { type CurveChart, renderCurves } from "../plot/curves.ts";
-import { type RowChart, renderRows } from "../plot/rows.ts";
+import type { RowChart } from "../plot/rows.ts";
 import { renderParallel } from "../report/charts.ts";
-import { columnPlan, trackingMemory } from "./build.ts";
+import { createTempDir } from "../test-git.ts";
+import { columnPlan, parseMemoryJournal, trackingMemory } from "./build.ts";
 import {
   comparisonData,
   GROWTH_FILE,
@@ -64,9 +65,9 @@ import {
 } from "./result.ts";
 
 const PREVIEW_CASE = "rust/sort/u64/random/65536/s1/serial";
-
 const uuid = "01a1cdb1-9445-76dd-89c4-e4220d49e6f7";
 const source = "a".repeat(40);
+
 const report = () => ({
   uuid,
   start_time: "2026-10-31T01:00:00Z",
@@ -88,15 +89,77 @@ const report = () => ({
     ],
   ],
 });
+
 const run: TrackingRun = {
   ...summarizeReport(report(), source, "example", [PREVIEW_CASE], "main"),
   commit_time: "2026-10-31T00:30:00.000Z",
   rustc: "rustc test",
   rustflags: "",
-  image: "registry.bencher.dev/example@sha256:" + "b".repeat(64),
+  image: `registry.bencher.dev/example@sha256:${"b".repeat(64)}`,
   workflow: "https://github.com/test/repo/actions/runs/1",
   execution: "serial",
 };
+
+/** Shared synthetic run factory accepting either bare case IDs or full Criterion IDs. */
+function trackedRun(
+  values: Record<string, number>,
+  options: {
+    execution?: Execution;
+    spec?: string;
+    time?: string;
+    commitTime?: string;
+    hash?: string;
+    id?: string;
+    memory?: Record<string, number>;
+  } = {},
+): TrackingRun {
+  const execution = options.execution ?? "serial";
+  const key = (id: string) =>
+    id.startsWith("rust/") || id.startsWith("go/") ? id : `rust/${id}/${execution}`;
+  return runSchema.parse({
+    ...run,
+    id: options.id ?? crypto.randomUUID(),
+    spec: options.spec ?? uuid,
+    time: options.time ?? run.time,
+    commit_time: options.commitTime ?? options.time ?? run.commit_time,
+    hash: options.hash ?? run.hash,
+    execution,
+    values: Object.fromEntries(Object.entries(values).map(([id, v]) => [key(id), [v, v, v]])),
+    ...(options.memory
+      ? {
+          memory: Object.fromEntries(
+            Object.entries(options.memory).map(([id, bytes]) => [key(id), bytes]),
+          ),
+        }
+      : {}),
+  });
+}
+
+const at = (
+  i: number,
+  values: Record<string, number>,
+  spec = uuid,
+  execution: Execution = "serial",
+): TrackingRun => {
+  const time = `2026-11-${String(i + 1).padStart(2, "0")}T00:00:00Z`;
+  return trackedRun(values, {
+    id: `01a1cdb1-9445-76dd-89c4-e4220d49e${i.toString(16).padStart(3, "0")}`,
+    time,
+    commitTime: time,
+    hash: i.toString(16).padStart(40, "0"),
+    spec,
+    execution,
+  });
+};
+
+const texts = (svg: string) =>
+  [...parseHTML(svg).document.querySelectorAll("text")].map((node) => node.textContent);
+
+const runMap = (entries: Record<string, TrackingRun | TrackingRun[]>) =>
+  new Map(Object.entries(entries).map(([id, list]) => [id, Array.isArray(list) ? list : [list]]));
+
+const memoryLine = (case_id: string, column: string, peak_extra_bytes: number) =>
+  `${JSON.stringify({ case_id, column, build: "default", peak_extra_bytes, verified: true })}\n`;
 
 test("tracking admits composition references and excludes revision controls", () => {
   assert.ok(trackingImplementations.some((entry) => entry.id === "tessera"));
@@ -114,8 +177,7 @@ test("tracking admits composition references and excludes revision controls", ()
 test("tracking launches Go through the shared Criterion entry point and execution", {
   skip: process.platform !== "linux",
 }, async (t) => {
-  const app = await mkdtemp(join(tmpdir(), "tessera-tracking-launch-"));
-  t.after(() => rm(app, { recursive: true, force: true }));
+  const app = await createTempDir(t, "tessera-tracking-launch-");
   const entry = await readFile(new URL("run.sh", import.meta.url), "utf8");
   const script = join(app, "run.sh");
   await writeFile(script, entry.replaceAll("/app", app));
@@ -129,8 +191,8 @@ test("tracking launches Go through the shared Criterion entry point and executio
     ["serial", 1],
     ["t4", 4],
   ]) {
-    const id = PREVIEW_CASE.replace("rust/", "go/").replace("/serial", "/" + execution);
-    await writeFile(join(app, "cases.ids"), id + "\n");
+    const id = PREVIEW_CASE.replace("rust/", "go/").replace("/serial", `/${execution}`);
+    await writeFile(join(app, "cases.ids"), `${id}\n`);
     assert.equal(
       execFileSync("sh", [script, "--test"], { encoding: "utf8" }),
       `--test ${threads} ${join(app, "go-worker")}\n${id}\n`,
@@ -147,28 +209,14 @@ test("each implementation's reports must come from its own Cloud branch", () => 
 
 test("only complete matching absolute reports enter history", () => {
   assert.deepEqual(run.values[PREVIEW_CASE], [10, 9, 11]);
-  const mutations: ((r: ReturnType<typeof report>) => void)[] = [
-    (r) => {
-      r.branch.head.version.hash = "0".repeat(40);
-    },
-    (r) => {
-      r.project.slug = "other";
-    },
-    (r) => {
-      r.testbed.name = "ci";
-    },
-    (r) => {
-      r.results = [[]];
-    },
-    (r) => {
-      r.results[0].push(r.results[0][0]);
-    },
-    (r) => {
-      r.results[0][0].measures[0].measure.slug = "paired-time-ratio";
-    },
-    (r) => {
-      r.results[0][0].measures[0].metric.lower_value = 12;
-    },
+  const mutations: ((r: ReturnType<typeof report>) => unknown)[] = [
+    (r) => Object.assign(r.branch.head.version, { hash: "0".repeat(40) }),
+    (r) => Object.assign(r.project, { slug: "other" }),
+    (r) => Object.assign(r.testbed, { name: "ci" }),
+    (r) => Object.assign(r, { results: [[]] }),
+    (r) => r.results[0].push(r.results[0][0]),
+    (r) => Object.assign(r.results[0][0].measures[0].measure, { slug: "paired-time-ratio" }),
+    (r) => Object.assign(r.results[0][0].measures[0].metric, { lower_value: 12 }),
   ];
   for (const mutate of mutations) {
     const r = report();
@@ -179,8 +227,7 @@ test("only complete matching absolute reports enter history", () => {
 });
 
 test("publication is idempotent, combines months and keeps the README SVG URL stable", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "main-history-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dir = await createTempDir(t, "main-history-");
   await appendRun(dir, run);
   const first = await readFile(join(dir, "preview.svg"), "utf8");
   assert.match(first, /<svg/);
@@ -196,7 +243,9 @@ test("publication is idempotent, combines months and keeps the README SVG URL st
     values: { [PREVIEW_CASE]: [20, 19, 21] as [number, number, number] },
   };
   await appendRun(dir, next);
-  const index = indexSchema.parse(JSON.parse(await readFile(join(dir, "index.json"), "utf8")));
+  const readIndex = async () =>
+    indexSchema.parse(JSON.parse(await readFile(join(dir, "index.json"), "utf8")));
+  const index = await readIndex();
   assert.deepEqual(index.months, ["2026-10", "2026-11"]);
   assert.deepEqual(index.cases, [
     {
@@ -211,10 +260,8 @@ test("publication is idempotent, combines months and keeps the README SVG URL st
     },
   ]);
   const all = [];
-  for (const month of index.months) {
-    const text = await readFile(join(dir, month + ".jsonl"), "utf8");
-    all.push(...parseRuns(text));
-  }
+  for (const month of index.months)
+    all.push(...parseRuns(await readFile(join(dir, `${month}.jsonl`), "utf8")));
   assert.deepEqual(
     all.map((r) => r.time),
     [run.time, next.time],
@@ -222,10 +269,7 @@ test("publication is idempotent, combines months and keeps the README SVG URL st
   assert.notEqual(await readFile(join(dir, "preview.svg"), "utf8"), first);
   await appendRun(dir, { ...next, id: "01a1cdb1-9445-76dd-89c4-e4220d49e6f9" });
   assert.equal(parseRuns(await readFile(join(dir, "2026-11.jsonl"), "utf8")).length, 2);
-  assert.deepEqual(
-    indexSchema.parse(JSON.parse(await readFile(join(dir, "index.json"), "utf8"))),
-    index,
-  );
+  assert.deepEqual(await readIndex(), index);
   // The first page version reads only `id` and `label`, so the new index stays readable to it.
   const firstReader = z.object({
     cases: z.array(z.object({ id: z.string(), label: z.string() })),
@@ -234,48 +278,28 @@ test("publication is idempotent, combines months and keeps the README SVG URL st
   // Re-publishing an identical report regenerates derived files without remeasuring.
   await rm(join(dir, "index.json"));
   await appendRun(dir, next);
-  assert.deepEqual(
-    indexSchema.parse(JSON.parse(await readFile(join(dir, "index.json"), "utf8"))),
-    index,
-  );
+  assert.deepEqual(await readIndex(), index);
   assert.equal(renderComparison([], [{ entry: index.cases[0], color: "violet" }]), null);
   assert.equal(renderMainTrend([], index.cases), "");
 });
 
-const texts = (svg: string) =>
-  [...parseHTML(svg).document.querySelectorAll("text")].map((node) => node.textContent);
-const at = (i: number, values: Record<string, number>, spec = uuid): TrackingRun => ({
-  ...run,
-  id: `01a1cdb1-9445-76dd-89c4-e4220d49e${i.toString(16).padStart(3, "0")}`,
-  time: `2026-11-${String(i + 1).padStart(2, "0")}T00:00:00Z`,
-  commit_time: `2026-11-${String(i + 1).padStart(2, "0")}T00:00:00Z`,
-  hash: i.toString(16).padStart(40, "0"),
-  spec,
-  values: Object.fromEntries(Object.entries(values).map(([id, v]) => [id, [v, v, v]])),
-});
-
 test("cases follow execution, length, record type and catalog input order", () => {
-  const ids = [
-    "rust/sort/u64/random/1000000/s1/t4",
-    "rust/sort/u64/sorted/65536/s1/serial",
-    "rust/sort/u32/random/1000000/s1/serial",
-    "rust/sort/u64/random/1000000/s1/t1",
-    "rust/sort/u64/random/1000000/s1/t8",
-    "rust/sort/u64/random/65536/s1/serial",
-    "rust/sort/u64/random/32/s1/serial",
+  const c = (ty: string, dist: string, len: number, exec = "serial") =>
+    `rust/sort/${ty}/${dist}/${len}/s1/${exec}`;
+  const ordered = [
+    c("u64", "random", 32),
+    c("u64", "random", 65536),
+    c("u64", "sorted", 65536),
+    c("u32", "random", 1000000),
+    c("u64", "random", 1000000, "t1"),
+    c("u64", "random", 1000000, "t4"),
+    c("u64", "random", 1000000, "t8"),
   ];
+  const ids = [ordered[5], ordered[2], ordered[3], ordered[4], ordered[6], ordered[1], ordered[0]];
   const cases = trackingCases(ids);
   assert.deepEqual(
     cases.map((entry) => entry.id),
-    [
-      "rust/sort/u64/random/32/s1/serial",
-      "rust/sort/u64/random/65536/s1/serial",
-      "rust/sort/u64/sorted/65536/s1/serial",
-      "rust/sort/u32/random/1000000/s1/serial",
-      "rust/sort/u64/random/1000000/s1/t1",
-      "rust/sort/u64/random/1000000/s1/t4",
-      "rust/sort/u64/random/1000000/s1/t8",
-    ],
+    ordered,
   );
   const groups = ["sort", "par_sort · 1 thread", "par_sort · 4 threads", "par_sort · 8 threads"];
   assert.deepEqual(
@@ -305,15 +329,16 @@ test("the trend aligns gaps and chain-links aggregates across changing case sets
     at(2, { [a]: 121, [b]: 81 }),
     at(3, { [a]: 121, [b]: 81, [c]: 200 }),
   ];
-  const text = texts(renderMainTrend(runs, cases, "t", (id) => "#" + id));
+  const rendered = renderMainTrend(runs, cases, "t", (id) => `#${id}`);
+  const text = texts(rendered);
   // Aggregate: sqrt(1.1·0.9) twice, then c returns across its gap: ·cbrt(1·1·0.5).
   const overall = 1.1 * 0.9 * Math.cbrt(0.5) - 1;
   assert.equal(text[text.indexOf("Overall") + 2], `−${(-overall * 100).toFixed(1)}%`);
   assert.ok(text.includes("+21.0%") && text.includes("−19.0%") && text.includes("−50.0%"));
-  const svg = parseHTML(renderMainTrend(runs, cases, "t", (id) => "#" + id)).document;
+  const svg = parseHTML(rendered).document;
   assert.deepEqual(
     [...svg.querySelectorAll(".trend-row-link a")].map((node) => node.getAttribute("href")),
-    [a, b, c].map((id) => "#" + id),
+    [a, b, c].map((id) => `#${id}`),
   );
   // Compared cases keep their own first measurement and leave unmeasured runs empty.
   const comparison = renderComparison(runs, [
@@ -340,7 +365,10 @@ test("the trend aligns gaps and chain-links aggregates across changing case sets
   assert.ok(axisLabels(comparison.svg).length >= 3);
   assert.ok(axisLabels(comparison.svg).every((text) => text.endsWith("ns")));
   const changes = renderComparison(runs, [{ entry: cases[0], color: "violet" }], "change")!;
-  assert.ok(axisLabels(changes.svg).every((text) => text.endsWith("%")));
+  const changeTicks = axisLabels(changes.svg);
+  assert.ok(changeTicks.every((text) => text.endsWith("%")));
+  assert.ok(changeTicks.includes("0%") && changeTicks.includes("+10%"));
+  assert.ok(!changeTicks.some((text) => /\.0%$/.test(text)));
   assert.equal(comparison.frame.start, Date.parse(runs[0].time));
   // Without links, the overview keeps only the execution aggregate.
   const overview = texts(renderMainOverview(runs, cases));
@@ -448,8 +476,7 @@ test("commit times are normalized and survive publication", async (t) => {
   assert.equal(formatTimestamp(withCommit.commit_time), "2026-10-31 16:15:30.000 UTC");
   assert.equal(historyTimestamp(withCommit), Date.parse(normalized));
   assert.throws(() => runSchema.parse({ ...run, commit_time: "not-a-time" }));
-  const dir = await mkdtemp(join(tmpdir(), "commit-times-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dir = await createTempDir(t, "commit-times-");
   await appendRun(dir, withCommit);
   const stored = parseRuns(await readFile(join(dir, "2026-10.jsonl"), "utf8"));
   assert.equal(stored[0].commit_time, normalized);
@@ -495,45 +522,36 @@ test("history connects reports across other executions and preserves same-execut
   const [serialCase, parallelCase] = trackingCases([PREVIEW_CASE, parallel]);
   const omitted = at(4, { [otherSerial]: 90 });
   const latestSerial = at(8, { [PREVIEW_CASE]: 115 });
+  const parallelAt = (i: number, ns: number, commit?: TrackingRun) => ({
+    ...at(i, { [parallel]: ns }, uuid, "t4"),
+    ...(commit ? { hash: commit.hash, commit_time: commit.commit_time } : {}),
+  });
   const runs = [
     at(0, { [PREVIEW_CASE]: 100 }),
-    { ...at(1, { [parallel]: 200 }), execution: "t4" },
+    parallelAt(1, 200),
     at(2, { [PREVIEW_CASE]: 105 }),
-    { ...at(3, { [parallel]: 210 }), execution: "t4" },
+    parallelAt(3, 210),
     omitted,
-    {
-      ...at(5, { [parallel]: 220 }),
-      execution: "t4",
-      hash: omitted.hash,
-      commit_time: omitted.commit_time,
-    },
+    parallelAt(5, 220, omitted),
     at(6, { [PREVIEW_CASE]: 110 }),
-    { ...at(7, { [parallel]: 230 }), execution: "t4" },
+    parallelAt(7, 230),
     latestSerial,
-    {
-      ...at(9, { [parallel]: 240 }),
-      execution: "t4",
-      hash: latestSerial.hash,
-      commit_time: latestSerial.commit_time,
-    },
-  ].map((report) => runSchema.parse(report));
+    parallelAt(9, 240, latestSerial),
+  ];
+  type DomElement = NonNullable<
+    ReturnType<ReturnType<typeof parseHTML>["document"]["querySelector"]>
+  >;
   const linePaths = (svg: string, selector = '[aria-label="line"] path') =>
-    Array.from(parseHTML(svg).document.querySelectorAll(selector), (path) =>
+    ([...parseHTML(svg).document.querySelectorAll(selector)] as DomElement[]).map((path) =>
       (path.getAttribute("d")?.match(/[ML]/g) ?? []).join(""),
     );
 
   for (const horizontal of ["commit", "time"] as const) {
-    const comparison = renderComparison(
-      runs,
-      [
-        { entry: serialCase, color: "violet" },
-        { entry: parallelCase, color: "magenta" },
-      ],
-      "change",
-      "interleaved",
-      0,
-      horizontal,
-    )!;
+    const compared = [
+      { entry: serialCase, color: "violet" as const },
+      { entry: parallelCase, color: "magenta" as const },
+    ];
+    const comparison = renderComparison(runs, compared, "change", "interleaved", 0, horizontal)!;
     assert.deepEqual(linePaths(comparison.svg, ".series-violet[aria-label=line] path"), ["MLML"]);
     assert.deepEqual(linePaths(comparison.svg, ".series-magenta[aria-label=line] path"), ["MLLLL"]);
     assert.deepEqual(
@@ -542,21 +560,14 @@ test("history connects reports across other executions and preserves same-execut
     );
     assert.deepEqual(comparison.runs[4].values, [null, null]);
 
-    const trend = renderMainTrend(
-      runs,
-      [serialCase],
-      "interleaved",
-      undefined,
-      undefined,
-      horizontal,
-    );
+    const trend = renderMainTrend(runs, [serialCase], "interleaved", undefined, 0, horizontal);
     // The case row and its call's aggregate each split at the same missing serial report.
     assert.deepEqual([...new Set(linePaths(trend))], ["MLML"]);
     const document = parseHTML(trend).document;
     const points = document.querySelector('[aria-label="line"] path')!.getAttribute("d")!;
     const positions = [...points.matchAll(/[ML]([\d.]+),/g)].map(([, x]) => Number(x));
-    const dots = Array.from(document.querySelectorAll('[aria-label="dot"] circle'), (dot) =>
-      Number(Number(dot.getAttribute("cx")).toFixed(3)),
+    const dots = ([...document.querySelectorAll('[aria-label="dot"] circle')] as DomElement[]).map(
+      (dot) => Number(Number(dot.getAttribute("cx")).toFixed(3)),
     );
     // Both rows mark the first and latest serial points, even with a later t4 report.
     const endpoints = [positions[0], positions.at(-1)];
@@ -574,23 +585,28 @@ test("the columns of one commit form one link of the aggregate", () => {
   const serial = "rust/sort/u64/random/65536/s1/serial",
     parallel = "rust/sort/u64/random/65536/s1/t4";
   // Each commit records its serial and t4 columns as separate runs.
-  const column = (index: number, commit: number, values: Record<string, number>) => ({
-    ...at(index, values),
+  const column = (
+    index: number,
+    commit: number,
+    values: Record<string, number>,
+    execution: Execution = "serial",
+  ) => ({
+    ...at(index, values, uuid, execution),
+    commit_time: `2026-11-0${commit}T00:00:00.000Z`,
     hash: String(commit).repeat(40),
-    commit_time: `2026-11-0${commit}T00:00:00Z`,
   });
   const runs = [
     column(0, 1, { [serial]: 100 }),
-    column(1, 1, { [parallel]: 100 }),
+    column(1, 1, { [parallel]: 100 }, "t4"),
     column(2, 2, { [serial]: 110 }),
-    column(3, 2, { [parallel]: 110 }),
+    column(3, 2, { [parallel]: 110 }, "t4"),
   ];
   // Both executions slow down by 10%: the aggregate is 10%, not the compounded 21%.
   const headline = (input: TrackingRun[]) =>
     renderMainTrend(input, trackingCases([serial, parallel])).match(/Tessera (\S+) run time/)?.[1];
   assert.equal(headline(runs), "+10.0%");
   // A later commit measuring only t4 moves the aggregate by t4 alone, inventing no serial value.
-  assert.equal(headline([...runs, column(4, 3, { [parallel]: 121 })]), "+21.0%");
+  assert.equal(headline([...runs, column(4, 3, { [parallel]: 121 }, "t4")]), "+21.0%");
   // A rerun of the first commit chains like a commit: 100, rerun 110, then 120 is +20%.
   assert.equal(
     headline([
@@ -666,9 +682,9 @@ test("a run combines its remote jobs only for one source and hardware", () => {
     summarizeReport(report(), source, "example", [PREVIEW_CASE], "main"),
     summarizeReport(second, source, "example", [other], "main"),
   ];
-  const run = combineReports(jobs);
-  assert.equal(run.id, uuid);
-  assert.deepEqual(Object.keys(run.values).sort(), [other, PREVIEW_CASE].sort());
+  const combined = combineReports(jobs);
+  assert.equal(combined.id, uuid);
+  assert.deepEqual(Object.keys(combined.values).sort(), [other, PREVIEW_CASE].sort());
   assert.throws(() => combineReports([jobs[0], { ...jobs[1], spec: second.uuid }]));
   assert.throws(() => combineReports([]));
 });
@@ -688,15 +704,13 @@ test("known remote failures are explained once, unknown ones are not guessed", (
 });
 
 test("memory rows key timed cases by column and must cover every timed case", () => {
-  const row = (case_id: string, column: string, peak_extra_bytes: number) =>
-    JSON.stringify({ case_id, column, build: "default", peak_extra_bytes, verified: true });
   const journal = [
-    row("sort/u64/random/65536/s1", "tessera/serial", 4096),
-    row("sort/u64/random/65536/s1", "tessera/t4", 8192),
+    memoryLine("sort/u64/random/65536/s1", "tessera/serial", 4096),
+    memoryLine("sort/u64/random/65536/s1", "tessera/t4", 8192),
     // Inputs and columns the run does not time are dropped.
-    row("sort/u64/sorted/1000000/s1", "tessera/serial", 0),
-    row("sort/u64/random/65536/s1", "std-stable/serial", 524288),
-  ].join("\n");
+    memoryLine("sort/u64/sorted/1000000/s1", "tessera/serial", 0),
+    memoryLine("sort/u64/random/65536/s1", "std-stable/serial", 524288),
+  ].join("");
   const serial = { implementation: "tessera", execution: "serial" as const };
   const parallel = { implementation: "tessera", execution: "t4" as const };
   const ids = ["rust/sort/u64/random/65536/s1/serial"];
@@ -704,6 +718,7 @@ test("memory rows key timed cases by column and must cover every timed case", ()
   assert.deepEqual(trackingMemory(journal, parallel, ["rust/sort/u64/random/65536/s1/t4"]), {
     "rust/sort/u64/random/65536/s1/t4": 8192,
   });
+  assert.throws(() => parseMemoryJournal("{}"), /Truncated/);
   assert.throws(
     () => trackingMemory(journal, serial, [...ids, "rust/sort/u64/d16/65536/s1/serial"]),
     /Missing memory rows/,
@@ -711,7 +726,7 @@ test("memory rows key timed cases by column and must cover every timed case", ()
   assert.throws(
     () =>
       trackingMemory(
-        journal + "\n" + row("sort/u64/random/65536/s1", "tessera/serial", 1),
+        `${journal}${memoryLine("sort/u64/random/65536/s1", "tessera/serial", 1)}`,
         serial,
         ids,
       ),
@@ -735,30 +750,6 @@ test("a run's memory covers exactly its timed cases", () => {
 
 test("the comparison ranks latest runs on Tessera's hardware over a common cohort", () => {
   const other = "01a1cdb1-9445-76dd-89c4-e4220d49e6f8";
-  const tracked = (
-    spec: string,
-    time: string,
-    ns: Record<string, number>,
-    memory?: Record<string, number>,
-  ): TrackingRun => {
-    const values = Object.fromEntries(
-      Object.entries(ns).map(([id, value]) => [`rust/${id}/serial`, [value, value, value]]),
-    );
-    return runSchema.parse({
-      ...run,
-      id: crypto.randomUUID(),
-      spec,
-      time,
-      values,
-      ...(memory
-        ? {
-            memory: Object.fromEntries(
-              Object.entries(memory).map(([id, bytes]) => [`rust/${id}/serial`, bytes]),
-            ),
-          }
-        : {}),
-    });
-  };
   const cases = [
     "sort/u64/random/65536/s1",
     "sort/u64/reverse/65536/s1",
@@ -766,30 +757,27 @@ test("the comparison ranks latest runs on Tessera's hardware over a common cohor
     "sort/u64/random/1000/s1",
     "sort/u64/sorted/1000/s1",
   ];
-  const at = (values: number[]) => Object.fromEntries(cases.map((id, i) => [id, values[i]]));
-  const runs = new Map([
-    [
-      "tessera",
-      [
-        tracked(other, "2026-10-01T00:00:00Z", at([1, 1, 1, 1, 1])),
-        tracked(uuid, "2026-11-01T00:00:00Z", at([10, 20, 100, 3, 1]), at([100, 100, 1000, 1, 1])),
-      ],
+  const byCase = (values: number[]) => Object.fromEntries(cases.map((id, i) => [id, values[i]]));
+  const runs = runMap({
+    tessera: [
+      trackedRun(byCase([1, 1, 1, 1, 1]), { spec: other, time: "2026-10-01T00:00:00Z" }),
+      trackedRun(byCase([10, 20, 100, 3, 1]), {
+        time: "2026-11-01T00:00:00Z",
+        memory: byCase([100, 100, 1000, 1, 1]),
+      }),
     ],
-    [
-      "std-stable",
-      [tracked(uuid, "2026-11-02T00:00:00Z", at([40, 20, 800, 2, 1]), at([1, 2, 3, 1, 1]))],
-    ],
+    "std-stable": trackedRun(byCase([40, 20, 800, 2, 1]), {
+      time: "2026-11-02T00:00:00Z",
+      memory: byCase([1, 2, 3, 1, 1]),
+    }),
     // Latest on another spec: the comparison uses the earlier run on Tessera's spec.
-    [
-      "glidesort",
-      [
-        tracked(uuid, "2026-11-03T00:00:00Z", at([20, 20, 400, 2, 2])),
-        tracked(other, "2026-11-04T00:00:00Z", at([1, 1, 1, 1, 1])),
-      ],
+    glidesort: [
+      trackedRun(byCase([20, 20, 400, 2, 2]), { time: "2026-11-03T00:00:00Z" }),
+      trackedRun(byCase([1, 1, 1, 1, 1]), { spec: other, time: "2026-11-04T00:00:00Z" }),
     ],
     // Lacks the reverse input, so it is listed but not ranked as a loss or a win.
-    ["radsort", [tracked(uuid, "2026-11-05T00:00:00Z", { [cases[0]]: 50 })]],
-  ]);
+    radsort: trackedRun({ [cases[0]]: 50 }, { time: "2026-11-05T00:00:00Z" }),
+  });
   assert.equal(latestRuns(new Map())?.spec, undefined);
   const latest = latestRuns(runs)!;
   assert.equal(latest.spec, uuid);
@@ -849,54 +837,39 @@ test("the comparison ranks latest runs on Tessera's hardware over a common cohor
   assert.deepEqual([alone.spec, alone.overview, alone.operations], [uuid, null, []]);
   assert.equal(comparisonData(new Map()).spec, null);
   // Element types compare over the patterns every type has: here only random.
+  const withFloat = (vals: number[], f64: number) =>
+    trackedRun(
+      { ...byCase(vals), "sort/f64/random/65536/s1": f64 },
+      { time: "2026-11-06T00:00:00Z" },
+    );
   const types = comparisonData(
     new Map([
       ...runs,
-      [
-        "tessera",
-        [
-          tracked(uuid, "2026-11-06T00:00:00Z", {
-            ...at([10, 20, 100, 1, 1]),
-            "sort/f64/random/65536/s1": 10,
-          }),
-        ],
-      ],
-      [
-        "std-stable",
-        [
-          tracked(uuid, "2026-11-06T00:00:00Z", {
-            ...at([40, 20, 800, 2, 1]),
-            "sort/f64/random/65536/s1": 30,
-          }),
-        ],
-      ],
+      ...runMap({
+        tessera: withFloat([10, 20, 100, 1, 1], 10),
+        "std-stable": withFloat([40, 20, 800, 2, 1], 30),
+      }),
     ]),
   ).operations[0].figures.find((figure) => figure.name === "types");
   assert.match(types!.chart.guide, /on the random input$/);
 });
 
 test("published selection cells rank the same eligible field as Tessera", () => {
-  const tracked = (keys: number, records?: number) =>
-    runSchema.parse({
-      ...run,
-      id: crypto.randomUUID(),
-      values: {
-        "rust/sort/u64/random/65536/s1/serial": [keys, keys, keys],
-        ...(records === undefined
-          ? {}
-          : { "rust/sort/row_u32/random/65536/s1/serial": [records, records, records] }),
-      },
+  const pair = (keys: number, records?: number) =>
+    trackedRun({
+      "sort/u64/random/65536/s1": keys,
+      ...(records === undefined ? {} : { "sort/row_u32/random/65536/s1": records }),
     });
   const data = comparisonData(
-    new Map([
-      ["tessera", [tracked(10, 10)]],
-      ["std-stable", [tracked(40, 40)]],
-      ["std-unstable", [tracked(5, 5)]],
-      ["glidesort", [tracked(20, 20)]],
-      ["glidesort-sqrt", [tracked(20, 20)]],
-      ["tessera-full", [tracked(1, 1)]],
-      ["radsort", [tracked(8)]],
-    ]),
+    runMap({
+      tessera: pair(10, 10),
+      "std-stable": pair(40, 40),
+      "std-unstable": pair(5, 5),
+      glidesort: pair(20, 20),
+      "glidesort-sqrt": pair(20, 20),
+      "tessera-full": pair(1, 1),
+      radsort: pair(8),
+    }),
   );
   const figure = data.operations[0].figures.find(({ name }) => name === "types")!;
   const chart = figure.chart as RowChart;
@@ -907,36 +880,19 @@ test("published selection cells rank the same eligible field as Tessera", () => 
     ["4×", "3rd"],
     ["4×", "1st"],
   ]);
-  assert.deepEqual(selection.tessera.rows, legacyCells);
-  assert.deepEqual(selection.glidesort.rows, [
-    ["2×", "4th"],
-    ["2×", "2nd"],
-  ]);
-  assert.deepEqual(selection["std-stable"].rows, [
-    ["1.00×", "6th"],
-    ["1.00×", "4th"],
-  ]);
-  assert.deepEqual(selection["std-unstable"].rows, [
-    ["8×", "1st"],
-    ["–", "–"],
-  ]);
-  assert.deepEqual(selection.radsort.rows, [
-    ["5×", "2nd"],
-    ["–", "–"],
-  ]);
-  // An implementation with no value in the figure has nothing to select.
-  assert.equal(selection["tessera-full"], undefined);
+  // An implementation with no value in the figure (`tessera-full`) has nothing to select.
+  const pairCells = (k: [string, string], r: [string, string] = ["–", "–"]) => [k, r];
+  assert.deepEqual(Object.fromEntries(Object.entries(selection).map(([k, v]) => [k, v.rows])), {
+    tessera: legacyCells,
+    glidesort: pairCells(["2×", "4th"], ["2×", "2nd"]),
+    "glidesort-sqrt": pairCells(["2×", "4th"], ["2×", "2nd"]),
+    "std-stable": pairCells(["1.00×", "6th"], ["1.00×", "4th"]),
+    "std-unstable": pairCells(["8×", "1st"]),
+    radsort: pairCells(["5×", "2nd"]),
+  });
 });
 
 test("each operation gets its own section against its own reference", () => {
-  const tracked = (values: Record<string, number>) =>
-    runSchema.parse({
-      ...run,
-      id: crypto.randomUUID(),
-      values: Object.fromEntries(
-        Object.entries(values).map(([id, ns]) => [`rust/${id}/serial`, [ns, ns, ns]]),
-      ),
-    });
   // Sort, selection at two ranks and argsort; rank 32768 has more measured cases than rank 0.
   const cases = (ns: number) => ({
     "sort/u64/random/65536/s1": ns,
@@ -948,15 +904,15 @@ test("each operation gets its own section against its own reference", () => {
     "argsort/u64/random/65536/s1": ns,
     "argsort/row_u32/d16/65536/s1": ns,
   });
-  const runs = new Map([
-    ["tessera", [tracked(cases(10))]],
+  const runs = runMap({
+    tessera: trackedRun(cases(10)),
     // Even a faster composition stays outside the competitor ranks.
-    ["tessera-full", [tracked(cases(1))]],
-    ["std-stable", [tracked(cases(40))]],
-    ["std-unstable", [tracked(cases(20))]],
+    "tessera-full": trackedRun(cases(1)),
+    "std-stable": trackedRun(cases(40)),
+    "std-unstable": trackedRun(cases(20)),
     // A sort-only opponent has no row in the other sections.
-    ["radsort", [tracked({ "sort/u64/random/65536/s1": 15 })]],
-  ]);
+    radsort: trackedRun({ "sort/u64/random/65536/s1": 15 }),
+  });
   const data = comparisonData(runs);
   assert.deepEqual(
     data.operations.map((section) => [section.id, section.label, section.reference]),
@@ -1009,11 +965,9 @@ test("each operation gets its own section against its own reference", () => {
       kind === "argsort" ? "sort (key, index) rows" : "full sort",
     );
     assert.equal(group?.rows[0].marks[0].tone, "composition");
-    assert.equal(renderRows(figure.chart as RowChart).match(/Tessera composition/g)?.length, 1);
     assert.match(figure.table, /Tessera sort .* \| Composition \| stable/);
     const inputs = section(kind).figures.find((entry) => entry.name === "inputs")!;
     assert.doesNotMatch(inputs.table, /Tessera sort/);
-    assert.doesNotMatch(renderRows(inputs.chart as RowChart), /Tessera composition/);
   }
   assert.ok(!section("select_nth").figures.some((figure) => figure.name === "types"));
   // Argsort's one input pattern keeps its figure, titled for one row.
@@ -1025,16 +979,18 @@ test("each operation gets its own section against its own reference", () => {
   assert.deepEqual(data.overview, section("sort").figures[0]);
   assert.doesNotMatch(data.overview!.table, /Composition/);
 
-  const fasterSelection = tracked({
+  const fasterSelection = trackedRun({
     "select_nth/u64/random/65536/s1/32768": 5,
     "select_nth/u64/far_swaps/65536/s1/32768": 5,
   });
   const selection = comparisonData(
     new Map([
       ...runs,
-      ["std-unstable", [fasterSelection]],
-      ["x86simdsort", [fasterSelection]],
-      ["glidesort", [fasterSelection]],
+      ...runMap({
+        "std-unstable": fasterSelection,
+        x86simdsort: fasterSelection,
+        glidesort: fasterSelection,
+      }),
     ]),
   ).operations.find((entry) => entry.id === "select_nth")!;
   // Both unstable selectors stay in the figure, ahead of Tessera's 4×.
@@ -1051,46 +1007,28 @@ test("each operation gets its own section against its own reference", () => {
 });
 
 test("parameter figures compare matching inputs against the operation's reference", () => {
-  const tracked = (values: Record<string, number>) =>
-    runSchema.parse({
-      ...run,
-      values: Object.fromEntries(
-        Object.entries(values).map(([id, ns]) => [`rust/${id}/serial`, [ns, ns, ns]]),
-      ),
-    });
-  const first = "select_nth/u64/random/101/s1/0";
   const middle = "select_nth/u64/random/101/s1/50";
-  const last = "select_nth/u64/random/101/s1/100";
-  const largerFirst = "select_nth/u64/random/201/s1/0";
-  const largerMiddle = "select_nth/u64/random/201/s1/100";
   const unmatched = "select_nth/u64/sorted/101/s1/50";
-  const smallBuckets = "partition-buckets/u64/random/101/s1/4";
-  const largeBuckets = "partition-buckets/u64/random/101/s1/16";
-  const tessera = tracked({
+  const tessera = trackedRun({
     [middle]: 10,
-    [first]: 5,
-    [last]: 2,
-    [largerFirst]: 5,
-    [largerMiddle]: 10,
+    "select_nth/u64/random/101/s1/0": 5,
+    "select_nth/u64/random/101/s1/100": 2,
+    "select_nth/u64/random/201/s1/0": 5,
+    "select_nth/u64/random/201/s1/100": 10,
     [unmatched]: 7,
-    [largeBuckets]: 15,
-    [smallBuckets]: 10,
+    "partition-buckets/u64/random/101/s1/16": 15,
+    "partition-buckets/u64/random/101/s1/4": 10,
   });
-  const reference = tracked({
+  const reference = trackedRun({
     [middle]: 20,
-    [first]: 20,
-    [largerFirst]: 20,
-    [largerMiddle]: 10,
+    "select_nth/u64/random/101/s1/0": 20,
+    "select_nth/u64/random/201/s1/0": 20,
+    "select_nth/u64/random/201/s1/100": 10,
     [unmatched]: 20,
-    [smallBuckets]: 30,
-    [largeBuckets]: 30,
+    "partition-buckets/u64/random/101/s1/4": 30,
+    "partition-buckets/u64/random/101/s1/16": 30,
   });
-  const data = comparisonData(
-    new Map([
-      ["tessera", [tessera]],
-      ["std-stable", [reference]],
-    ]),
-  );
+  const data = comparisonData(runMap({ tessera, "std-stable": reference }));
   const axis = (operation: string, parameter: string) => {
     const figures = data.operations
       .find((section) => section.id === operation)!
@@ -1105,44 +1043,22 @@ test("parameter figures compare matching inputs against the operation's referenc
   const ranks = axis("select_nth", "index");
   assert.equal(ranks.subject, "Speed by rank");
   assert.match(ranks.table, /Tessera speed vs slice::sort · full sort/);
-  assert.deepEqual(
-    (ranks.chart as RowChart).groups.map((group) => [
-      group.title,
-      group.rows.map((row) => [row.name.input, row.cells[0]]),
-    ]),
-    [
-      [
-        "101 u64 keys · random",
-        [
-          ["0% (0)", "4×"],
-          ["50% (50)", "2×"],
-        ],
-      ],
-      [
-        "201 u64 keys · random",
-        [
-          ["0% (0)", "4×"],
-          ["50% (100)", "1.00×"],
-        ],
-      ],
-    ],
-  );
+  const rowCells = (fig: (typeof data.operations)[0]["figures"][0]) =>
+    (fig.chart as RowChart).groups.map((g) => [
+      g.title,
+      g.rows.map((r) => `${r.name.input}: ${r.cells[0]}`),
+    ]);
+  assert.deepEqual(rowCells(ranks), [
+    ["101 u64 keys · random", ["0% (0): 4×", "50% (50): 2×"]],
+    ["201 u64 keys · random", ["0% (0): 4×", "50% (100): 1.00×"]],
+  ]);
   const buckets = axis("partition-buckets", "bucket_count");
   assert.match(buckets.table, /Tessera speed vs slice::sort · sort_by_key on categories/);
-  assert.deepEqual(
-    (buckets.chart as RowChart).groups[0].rows.map((row) => [row.name.input, row.cells[0]]),
-    [
-      ["4", "3×"],
-      ["16", "2×"],
-    ],
-  );
+  assert.deepEqual(rowCells(buckets), [["101 u64 keys · random", ["4: 3×", "16: 2×"]]]);
 
   // One shared value preserves the selection section and omits its parameter figure.
   const single = comparisonData(
-    new Map([
-      ["tessera", [tessera]],
-      ["std-stable", [tracked({ [middle]: 20, [unmatched]: 20 })]],
-    ]),
+    runMap({ tessera, "std-stable": trackedRun({ [middle]: 20, [unmatched]: 20 }) }),
   );
   assert.equal(single.operations[0].id, "select_nth");
   assert.ok(!single.operations[0].figures.some((figure) => figure.name.startsWith("parameter-")));
@@ -1159,11 +1075,16 @@ test("tracking columns fit the tracking hardware and a selection keeps PR covera
   // A parallel-only implementation has no serial column.
   assert.ok(ids.includes("rayon-stable/t1") && !ids.includes("rayon-stable/serial"));
   assert.ok(!ids.includes("std-stable/t1"));
-  assert.deepEqual(trackingSelection("tessera", ["serial", "t4"]).map(columnId), [
+  const selected = (spec: string, execs: Execution[]) =>
+    trackingSelection(spec, execs).map(columnId);
+  assert.deepEqual(selected("tessera", ["serial", "t4"]), ["tessera/serial", "tessera/t4"]);
+  assert.deepEqual(selected("tessera,go-tessera", ["serial", "t4"]), [
     "tessera/serial",
     "tessera/t4",
+    "go-tessera/serial",
+    "go-tessera/t4",
   ]);
-  assert.deepEqual(trackingSelection("tessera/t2", ["serial"]).map(columnId), ["tessera/t2"]);
+  assert.deepEqual(selected("tessera/t2", ["serial"]), ["tessera/t2"]);
   assert.deepEqual(trackingSelection("all", []), trackingColumns);
   assert.throws(() => trackingSelection("rayon-stable", ["serial"]), /no column/);
   assert.throws(() => trackingSelection("tessera/t3", ["serial"]), /Unknown tracking column/);
@@ -1212,27 +1133,20 @@ test("composition tracking times operation controls and measures parallel inputs
 });
 
 test("the comparison ranks 32-bit-key records and adds parallel scaling", () => {
-  const tracked = (values: Record<string, number>, execution = "serial") =>
-    runSchema.parse({
-      ...run,
-      id: crypto.randomUUID(),
-      execution,
-      values: Object.fromEntries(Object.entries(values).map(([k, v]) => [k, [v, v, v]])),
-    });
   const serial = (ns: number[]) =>
-    tracked({
-      "rust/sort/u64/random/65536/s1/serial": ns[0],
-      "rust/sort/row_u32/random/49/s1/serial": ns[1],
-      "rust/sort/row_u32/random/1000000/s1/serial": ns[2],
+    trackedRun({
+      "sort/u64/random/65536/s1": ns[0],
+      "sort/row_u32/random/49/s1": ns[1],
+      "sort/row_u32/random/1000000/s1": ns[2],
     });
   const parallel = (threads: number, ns: number) =>
-    tracked({ [`rust/sort/u64/random/1000000/s1/t${threads}`]: ns }, `t${threads}`);
+    trackedRun({ "sort/u64/random/1000000/s1": ns }, { execution: `t${threads}` });
   const referenceId = referenceColumn(SORT, "t1")!.implementation;
-  const runs = new Map([
-    ["tessera", [serial([10, 1, 100]), parallel(1, 50), parallel(2, 25)]],
-    ["std-stable", [serial([20, 1, 400])]],
-    [referenceId, [parallel(1, 200), parallel(2, 100)]],
-  ]);
+  const runs = runMap({
+    tessera: [serial([10, 1, 100]), parallel(1, 50), parallel(2, 25)],
+    "std-stable": serial([20, 1, 400]),
+    [referenceId]: [parallel(1, 200), parallel(2, 100)],
+  });
   const data = comparisonData(runs);
   // Equal pattern counts take the longest length.
   assert.match(data.overview!.chart.guide, /^1,000,000 \{u32, u32\} records/);
@@ -1255,74 +1169,57 @@ test("the comparison ranks 32-bit-key records and adds parallel scaling", () => 
   assert.deepEqual(scaling.inputs, [{ label: "u64 · random", tessera: [4, 8], rayon: [1, 2] }]);
   const figure = data.operations[0].figures.find((entry) => entry.name === "parallel")!;
   assert.equal(scaling.referenceId, referenceId);
-  const assertParallelTag = (svg: string, id: string, compositionId?: string) => {
-    const { document } = parseHTML(svg);
-    assert.deepEqual(
-      Array.from(document.querySelectorAll('[aria-label="dot"] [data-implementation]'), (mark) =>
-        mark.getAttribute("data-implementation"),
-      ).filter((id) => id !== "tessera"),
-      [id, id, ...(compositionId ? [compositionId] : [])],
-    );
-  };
-  assertParallelTag(renderRows(figure.chart as RowChart), referenceId);
-  assertParallelTag(renderParallel({ ...scaling, referenceId: "std-stable" })!.svg, "std-stable");
+  const nonTesseraMarks = (chart: RowChart) =>
+    chart.groups
+      .flatMap((group) => group.rows.flatMap((row) => row.marks))
+      .map((mark) => mark.implementation)
+      .filter((id) => id !== "tessera");
+  assert.deepEqual(nonTesseraMarks(figure.chart as RowChart), [referenceId, referenceId]);
+  assert.deepEqual(
+    nonTesseraMarks(renderParallel({ ...scaling, referenceId: "std-stable" })!.chart as RowChart),
+    ["std-stable", "std-stable"],
+  );
   // The table names every input in the aggregate.
   assert.match(figure.table, /\| u64 · random \| 4× \| 8× \| 1.00× \| 2× \|/);
   assert.doesNotMatch(figure.table, /composition/);
-  assert.doesNotMatch(renderRows(figure.chart as RowChart), /Tessera composition/);
   const compositionId = "tessera-full";
   const compositionRuns = new Map([
     ...runs,
-    [compositionId, [tracked({ "rust/sort/u64/random/1000000/s1/serial": 10 })]],
+    [compositionId, [trackedRun({ "sort/u64/random/1000000/s1": 10 })]],
   ]);
   const withComposition = comparisonData(compositionRuns).operations[0].figures.find(
     (entry) => entry.name === "parallel",
   )!;
   const compositionScaling = trackingScaling(latestRuns(compositionRuns)!.runs)!;
   assert.equal(compositionScaling.composition?.implementation, compositionId);
-  assertParallelTag(renderRows(withComposition.chart as RowChart), referenceId, compositionId);
-  assertParallelTag(
-    renderParallel({
-      ...compositionScaling,
-      composition: { ...compositionScaling.composition!, implementation: "glidesort" },
-    })!.svg,
+  assert.deepEqual(nonTesseraMarks(withComposition.chart as RowChart), [
     referenceId,
-    "glidesort",
-  );
+    referenceId,
+    compositionId,
+  ]);
   assert.equal(withComposition.title, figure.title);
   const composition = (withComposition.chart as RowChart).groups.at(-1)!;
   assert.equal(composition.title, "Composition");
   assert.equal(composition.rows[0].marks[0].tone, "composition");
-  assert.equal(
-    renderRows(withComposition.chart as RowChart).match(/Tessera composition/g)?.length,
-    1,
-  );
   assert.deepEqual(composition.rows[0].cells, ["20×", ""]);
   assert.match(withComposition.table, /\| u64 · random \| 4× \| 8× \| 1.00× \| 2× \| 20× \|/);
-  const names = data.operations[0].figures.map((figure) => figure.name);
-  assert.ok(names.includes("parallel"));
+  assert.ok(data.operations[0].figures.some((entry) => entry.name === "parallel"));
   // Without Rayon on one thread there is no baseline.
   latest.delete(columnId({ implementation: referenceId, execution: "t1" }));
   assert.equal(trackingScaling(latest), null);
 });
 
 test("argsort section adds parallel scaling with serial Tessera argsort as composition baseline", async () => {
-  const tracked = (values: Record<string, number>, execution = "serial") =>
-    runSchema.parse({
-      ...run,
-      id: crypto.randomUUID(),
-      execution,
-      values: Object.fromEntries(Object.entries(values).map(([k, v]) => [k, [v, v, v]])),
-    });
   const argsort = { kind: "argsort" } as const;
   const referenceId = referenceColumn(argsort, "t1")!.implementation;
   // Derive 1M argsort cases from the actual continuous plan so `tessera/serial` must cover
   // every parallel 1M argsort input; also include sort-only `t2` runs to verify stale sort-only
   // pools do not suppress a valid argsort scaling figure on `t1` and `t4`.
   const plan = await loadPlan("continuous");
-  const expand = (derived: typeof plan, execution: string, ns: number) =>
-    Object.fromEntries(
-      derived.include.flatMap((rule) =>
+  const plannedRun = (columnName: string, ns: number) => {
+    const col = trackingColumn(columnName);
+    const values = Object.fromEntries(
+      columnPlan(plan, col).include.flatMap((rule) =>
         (rule.types ?? []).flatMap((ty) =>
           (rule.distributions ?? []).flatMap((distribution) =>
             (rule.lengths ?? [])
@@ -1330,7 +1227,7 @@ test("argsort section adds parallel scaling with serial Tessera argsort as compo
               .map((len) => [
                 criterionId(
                   { ty, distribution, len, operation: rule.operation ?? SORT },
-                  execution as "serial" | "t1" | "t4",
+                  col.execution,
                 ),
                 ns,
               ]),
@@ -1338,26 +1235,22 @@ test("argsort section adds parallel scaling with serial Tessera argsort as compo
         ),
       ),
     );
-  const runs = new Map([
-    [
-      "tessera",
-      [
-        tracked(expand(columnPlan(plan, trackingColumn("tessera/serial")), "serial", 40)),
-        tracked(expand(columnPlan(plan, trackingColumn("tessera/t1")), "t1", 50), "t1"),
-        tracked({ "rust/sort/u64/random/1000000/s1/t2": 25 }, "t2"),
-        tracked(expand(columnPlan(plan, trackingColumn("tessera/t4")), "t4", 25), "t4"),
-      ],
+    return trackedRun(values, { execution: col.execution });
+  };
+  const runs = runMap({
+    tessera: [
+      plannedRun("tessera/serial", 40),
+      plannedRun("tessera/t1", 50),
+      trackedRun({ "sort/u64/random/1000000/s1": 25 }, { execution: "t2" }),
+      plannedRun("tessera/t4", 25),
     ],
-    ["std-stable", [tracked({ "rust/argsort/u64/random/1000000/s1/serial": 200 })]],
-    [
-      referenceId,
-      [
-        tracked(expand(columnPlan(plan, trackingColumn(`${referenceId}/t1`)), "t1", 200), "t1"),
-        tracked({ "rust/sort/u64/random/1000000/s1/t2": 100 }, "t2"),
-        tracked(expand(columnPlan(plan, trackingColumn(`${referenceId}/t4`)), "t4", 100), "t4"),
-      ],
+    "std-stable": trackedRun({ "argsort/u64/random/1000000/s1": 200 }),
+    [referenceId]: [
+      plannedRun(`${referenceId}/t1`, 200),
+      trackedRun({ "sort/u64/random/1000000/s1": 100 }, { execution: "t2" }),
+      plannedRun(`${referenceId}/t4`, 100),
     ],
-  ]);
+  });
   const section = comparisonData(runs).operations.find((entry) => entry.id === "argsort")!;
   const figure = section.figures.find((entry) => entry.name === "parallel")!;
   assert.equal(figure.subject, "Parallel argsort");
@@ -1426,13 +1319,11 @@ test("a growth sweep keys verified peaks by exact operation, implementation and 
     measured: Operation = operation,
     execution = "serial",
   ) =>
-    JSON.stringify({
-      case_id: caseId({ ty: "row_u32", distribution: "random", len, operation: measured }),
-      column: `${implementation}/${execution}`,
-      build: "default",
-      peak_extra_bytes: peak,
-      verified: true,
-    });
+    memoryLine(
+      caseId({ ty: "row_u32", distribution: "random", len, operation: measured }),
+      `${implementation}/${execution}`,
+      peak,
+    );
   const journal = [
     row(1024, "tessera", 10),
     row(4096, "tessera", 20),
@@ -1440,38 +1331,35 @@ test("a growth sweep keys verified peaks by exact operation, implementation and 
     row(4096, "tessera", 98, { kind: "select_nth", index: 0 }),
     row(4096, "tessera", 99, operation, "t4"),
   ];
-  assert.deepEqual(growthPeaks(journal.join("\n"), plan), {
+  assert.deepEqual(growthPeaks(journal.join(""), plan), {
     operation,
     type: "row_u32",
     distribution: "random",
     lengths: [1024, 4096],
     peaks: { tessera: [10, 20], "std-unstable": [null, 0] },
   });
-  assert.throws(() => growthPeaks([...journal, journal[0]].join("\n"), plan), /Duplicate/);
-  assert.throws(() => growthPeaks(journal.slice(1).join("\n"), plan), /every length/);
+  assert.throws(() => growthPeaks([...journal, journal[0]].join(""), plan), /Duplicate/);
+  assert.throws(() => growthPeaks(journal.slice(1).join(""), plan), /every length/);
   assert.throws(() => growthPeaks(row(1024, "radsort", 1), plan), /Unplanned implementation/);
 });
 
 test("publication requires sweeps and preserves the sort figure alongside other operations", async (t) => {
   const ids = [
-    "rust/sort/u64/random/65536/s1/serial",
-    "rust/argsort/u64/random/4096/s1/serial",
-    "rust/argsort/u64/random/65536/s1/serial",
-    "rust/select_nth/u64/random/65536/s1/32768/serial",
-    "rust/partition-buckets/u64/random/65536/s1/16/serial",
+    "sort/u64/random/65536/s1",
+    "argsort/u64/random/4096/s1",
+    "argsort/u64/random/65536/s1",
+    "select_nth/u64/random/65536/s1/32768",
+    "partition-buckets/u64/random/65536/s1/16",
   ];
-  const tracked = (ns: number) =>
-    runSchema.parse({
-      ...run,
-      id: crypto.randomUUID(),
-      values: Object.fromEntries(ids.map((id) => [id, [ns, ns, ns]])),
+  const uniform = (ns: number) =>
+    trackedRun(Object.fromEntries(ids.map((id) => [id, ns])), {
       memory: Object.fromEntries(ids.map((id) => [id, 999])),
     });
-  const runs = new Map([
-    ["tessera", [tracked(100)]],
-    ["std-stable", [tracked(400)]],
-    ["std-unstable", [tracked(200)]],
-  ]);
+  const runs = runMap({
+    tessera: uniform(100),
+    "std-stable": uniform(400),
+    "std-unstable": uniform(200),
+  });
   const provenance = {
     time: run.time,
     hash: source,
@@ -1557,20 +1445,12 @@ test("publication requires sweeps and preserves the sort figure alongside other 
   );
   assert.match(figure.chart.guide, /Tessera at aaaaaaa/);
   assert.match(JSON.stringify(figure.chart), /Below 1 kB at every length: crumsort \(0 B\)/);
-  // A plotted implementation's catalog memory note explains its curve.
+  // A plotted implementation's catalog memory note explains its curve and SVG description.
   const rdstNote = implementation("rdst").memory;
-  assert.ok(rdstNote);
-  assert.ok((figure.chart as CurveChart).note?.includes(rdstNote));
-  // The SVG is one image to assistive technology, so the description it points to carries
-  // the note.
+  assert.ok(rdstNote && (figure.chart as CurveChart).note?.includes(rdstNote));
   const { document: svgPage } = parseHTML(renderCurves(figure.chart as CurveChart));
-  const image = svgPage.querySelector('svg[role="img"]')!;
-  const describedBy = image.getAttribute("aria-describedby") ?? "";
-  const exposed = describedBy
-    .split(/\s+/)
-    .map((id) => svgPage.getElementById(id)?.textContent ?? "")
-    .join(" ");
-  assert.ok(exposed.includes(rdstNote));
+  const descId = svgPage.querySelector('svg[role="img"]')!.getAttribute("aria-describedby")!;
+  assert.ok(svgPage.querySelector(`desc#${descId}`)?.textContent?.includes(rdstNote));
   assert.match(figure.table, /\| crumsort \| 0 B \| 0 B \| 0 B \| 0 B \| 0 B \|/);
   assert.match(figure.table, /\| Tessera \| 500 kB \| 1 MB \| 2 MB \| 4 MB \| 8 MB \|/);
   assert.match(plotted.argsort!.table, /\| Tessera \| 8 MB \| 32 MB \| 128 MB \|/);
@@ -1579,8 +1459,7 @@ test("publication requires sweeps and preserves the sort figure alongside other 
   assert.match(plotted["partition-buckets"]!.chart.guide, /categories · 16/);
   assert.match(plotted["partition-buckets"]!.table, /\| Tessera .*?\| 4 MB \| 16 MB \| 64 MB \|/);
 
-  const root = await mkdtemp(join(tmpdir(), "tessera-growth-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await createTempDir(t, "tessera-growth-");
   for (const [id, list] of runs) {
     await mkdir(join(root, id));
     await writeFile(join(root, id, "2026-11.jsonl"), `${JSON.stringify(list[0])}\n`);

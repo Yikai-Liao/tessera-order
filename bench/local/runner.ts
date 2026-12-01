@@ -4,8 +4,8 @@ import { createHash } from "node:crypto";
 import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { arch, cpus, platform, release } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
-import { parse, stringify } from "smol-toml";
 import { type Execution, parseCriterionId } from "../catalog.ts";
+import { parseCpuList } from "../execution.ts";
 import { buildGoWorker, goBuildInfo } from "../go.ts";
 import { type Plan, parsePlan, planExecutions, planFeatures, selectCaseIds } from "../plan.ts";
 import { command, diagnostic } from "../process.ts";
@@ -16,9 +16,9 @@ import {
   buildBenchmark,
   copyLibraryRevision,
   copySnapshot,
+  listWorkerCases,
   nameLibraryPackage,
   resolveCommit,
-  simdFeatures,
   sourceHash,
   type Workspace,
   withWorkspace,
@@ -81,38 +81,20 @@ export function assertWorkerEnvironment() {
       throw new Error(`Unset TESSERA_BENCH_${name} before starting an experiment`);
 }
 
-/** Complete inactive optional metadata only for pre-parallel serial comparisons. */
-export function serialBaselineManifest(baseline: string, current: string, parallel = false) {
-  const manifest = parse(baseline);
-  const features = manifest.features as Record<string, unknown>;
-  if ("rayon" in features) return baseline;
-  if (parallel) throw new Error("Parallel revision comparisons require a Rayon-capable baseline");
-  const dependencies = manifest.dependencies as Record<string, unknown>;
-  if ("rayon" in dependencies)
-    throw new Error("Historical Rayon dependencies require explicit review");
-  const reference = parse(current);
-  const dependency = (reference.dependencies as Record<string, { optional?: boolean }>).rayon;
-  if (!dependency?.optional) throw new Error("The serial baseline shim requires optional Rayon");
-  features.rayon = (reference.features as Record<string, unknown>).rayon;
-  dependencies.rayon = dependency;
-  return stringify(manifest);
-}
-
 async function withBaselineLibrary<T>(
   root: string,
   workspace: Workspace,
   baseline: string,
   path: string,
-  build: (saved: string) => Promise<T>,
-  archivePath?: string,
+  build: () => Promise<T>,
 ) {
   const { tree, directory } = workspace;
   const library = join(tree, path);
   const saved = join(directory, "current-source");
   await copySnapshot(library, saved, tree);
   await rm(library, { recursive: true });
-  await copyLibraryRevision(root, baseline, library, archivePath);
-  const result = await build(saved);
+  await copyLibraryRevision(root, baseline, library, path);
+  const result = await build();
   await rm(library, { recursive: true });
   await copySnapshot(saved, library, directory);
   return result;
@@ -135,7 +117,6 @@ export async function buildRevisions(
     harness: await sourceHash(join(tree, "bench/rust")),
     catalog: await fileHash(join(tree, "bench/catalog.toml")),
   };
-  const manifest = join(crate, "Cargo.toml");
   const map = join(directory, "layout.map");
   // Keep the map path out of -Wl's comma-separated argument list.
   const rustcArgs = (seed: number | undefined) =>
@@ -159,12 +140,6 @@ export async function buildRevisions(
     control === "cgu1" ? ["-Ccodegen-units=1"] : control === "aligned" ? ALIGNMENT_RUSTFLAGS : [];
   let env: NodeJS.ProcessEnv | undefined;
   const build = async (role: "baseline" | "current", seed: number | undefined) => {
-    const selectedFeatures = [
-      ...features,
-      ...simdFeatures(await readFile(manifest, "utf8")).map(
-        (feature) => `tessera-order/${feature}`,
-      ),
-    ];
     const args = rustcArgs(seed);
     if (extraFlags.length && !env) {
       // Cargo resolves target/build config flags before exposing them to the
@@ -177,7 +152,7 @@ export async function buildRevisions(
           .join("\x1f"),
       };
     }
-    let built = await buildBenchmark(tree, target, "smoke", selectedFeatures, {
+    let built = await buildBenchmark(tree, target, "smoke", features, {
       rustcArgs: args,
       env,
       noDefaultFeatures: true,
@@ -198,7 +173,7 @@ export async function buildRevisions(
       const order = join(directory, "engine.order");
       await writeFile(order, `${symbols.join("\n")}\n`);
       await cp(order, join(layout.out, `layout-${seed}-${role}.order`));
-      built = await buildBenchmark(tree, target, "smoke", selectedFeatures, {
+      built = await buildBenchmark(tree, target, "smoke", features, {
         env,
         noDefaultFeatures: true,
         rustcArgs: [
@@ -222,18 +197,8 @@ export async function buildRevisions(
     workspace,
     baseline,
     "rust/tessera-order",
-    async (saved) => {
+    async () => {
       await nameLibraryPackage(crate, tree);
-      // Cargo validates inactive forwarding and locks optional dependency edges.
-      // Only serial baselines may receive the inactive optional dependency shim.
-      await writeFile(
-        manifest,
-        serialBaselineManifest(
-          await readFile(manifest, "utf8"),
-          await readFile(join(saved, "Cargo.toml"), "utf8"),
-          features.includes("rayon"),
-        ),
-      );
       source.baseline = await sourceHash(crate);
       const built = await build("baseline", layout?.baselineSeed);
       if (layout) {
@@ -275,7 +240,7 @@ export async function buildRevisions(
 }
 
 /** Both language workers use one frozen coordinator and its canonical inputs. */
-async function revisionHarnessHash(root: string, go: boolean) {
+export async function revisionHarnessHash(root: string, go: boolean) {
   const rust = await sourceHash(join(root, "bench/rust"));
   return go
     ? createHash("sha256")
@@ -291,17 +256,10 @@ async function buildGoRevisions(workspace: Workspace, root: string, baseline: st
   const library = join(tree, path);
   const build = (role: string) =>
     buildGoWorker(tree, { ...workspace, directory: join(directory, role) });
-  const old = await withBaselineLibrary(
-    root,
-    workspace,
-    baseline,
-    path,
-    async () => ({
-      hash: await sourceHash(library),
-      binary: await build("baseline"),
-    }),
-    path,
-  );
+  const old = await withBaselineLibrary(root, workspace, baseline, path, async () => ({
+    hash: await sourceHash(library),
+    binary: await build("baseline"),
+  }));
   const workers = { baseline: old.binary, current: await build("current") };
   const builds = {
     baseline: await goBuildInfo(workers.baseline),
@@ -350,19 +308,12 @@ export async function selectedCases(
 ) {
   const list = async (role: "baseline" | "current") =>
     (
-      await command(binaries[role], ["--bench"], {
+      await listWorkerCases(binaries[role], planPath, {
+        args: ["--bench"],
         cwd,
-        capture: true,
-        env: {
-          TESSERA_BENCH_LIST: "1",
-          TESSERA_BENCH_PLAN: planPath,
-          TESSERA_GO_WORKER: workers?.[role],
-        },
+        goWorker: workers?.[role],
       })
-    )
-      .split("\n")
-      .filter(Boolean)
-      .sort();
+    ).sort();
   const current = await list("current");
   for (const execution of executions)
     if (!current.some((id) => parseCriterionId(id).execution === execution))
@@ -381,21 +332,14 @@ export async function selectedCases(
 export async function comparisonCpus(threads: number, requested?: string) {
   if (threads === 1) return requested;
   if (platform() !== "linux") throw new Error("Multi-thread comparisons require Linux");
-  const allowed =
+  const allowedText =
     (await readFile("/proc/self/status", "utf8")).match(/^Cpus_allowed_list:\s*(.+)$/m)?.[1] ?? "";
-  const selected = new Set<number>();
-  for (const range of (requested ?? allowed).split(",")) {
-    const [first, last = first] = range.split("-").map(Number);
-    for (let cpu = first; cpu <= last && selected.size < threads; cpu++) selected.add(cpu);
-  }
-  const permits = (cpu: number) =>
-    allowed.split(",").some((range) => {
-      const [first, last = first] = range.split("-").map(Number);
-      return cpu >= first && cpu <= last;
-    });
-  if (selected.size !== threads || [...selected].some((cpu) => !permits(cpu)))
+  const allowed = new Set(allowedText ? parseCpuList(allowedText) : []);
+  const candidates = requested ? parseCpuList(requested) : [...allowed];
+  const selected = [...new Set(candidates)].slice(0, threads);
+  if (selected.length !== threads || selected.some((cpu) => !allowed.has(cpu)))
     throw new Error(`${threads}-thread comparisons require ${threads} available CPUs`);
-  return [...selected].join(",");
+  return selected.join(",");
 }
 
 /** Record the host that actually executes samples, separately from build provenance. */
@@ -445,12 +389,9 @@ export async function comparePrepared(options: {
   const plan = parsePlan(frozenPlan);
   assertWorkerEnvironment();
   if (platform() === "linux") await command("setarch", ["-R", "true"]);
-  const catalogHash = createHash("sha256")
-    .update(await readFile(join(root, "bench/catalog.toml")))
-    .digest("hex");
   if (
     pair.source.harness !== (await revisionHarnessHash(root, Boolean(pair.go))) ||
-    pair.source.catalog !== catalogHash
+    pair.source.catalog !== (await fileHash(join(root, "bench/catalog.toml")))
   )
     throw new Error("Prepared pair requires its original harness and catalog");
   const cpu = await comparisonCpus(revisionThreads(plan, pair.go ? "go" : "rust"), options.cpu);
@@ -630,9 +571,6 @@ async function compareRevisions(
         binaryPaths,
         builds: built.builds,
         ...(goInfo ? { go: goInfo } : {}),
-        rustc: built.builds?.current.rustc,
-        flags: built.builds?.current.cargo_encoded_rustflags,
-        configuration: "portable-simd",
         cases: allCases,
       };
       if (options.prepareOnly) {

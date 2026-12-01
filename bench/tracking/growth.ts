@@ -15,14 +15,16 @@ import {
 import { loadPlan, type Plan, parsePlan } from "../plan.ts";
 import { command, repositoryRoot, runTask } from "../process.ts";
 import { withComparisonWorkspace } from "../release.ts";
+import { buildBenchmark } from "../workspace.ts";
 import {
-  benchmarkEnvironment,
-  buildBenchmark,
-  resolveCommit,
-  workingTreeDirty,
-} from "../workspace.ts";
+  actionsWorkflowUrl,
+  clangTargetEnvironment,
+  LINUX_GNU_TARGET,
+  parseMemoryJournal,
+  requireMainCheckout,
+} from "./build.ts";
 import { reportFailure } from "./failure.ts";
-import { runSchema } from "./result.ts";
+import { commitHashSchema, nativeProvenanceSchema, runSchema } from "./result.ts";
 
 const sweepSchema = z
   .object({
@@ -40,15 +42,12 @@ const sweepSchema = z
     "Every implementation needs one peak entry per length",
   );
 
-const provenanceSchema = z.object({
+export const growthSchema = z.object({
   time: z.iso.datetime(),
-  hash: z.string().regex(/^[a-f0-9]{40}$/),
+  hash: commitHashSchema,
   workflow: runSchema.shape.workflow,
   rustc: z.string(),
-  native: z.object({ cc: z.string(), cxx: z.string(), build: z.json() }),
-});
-
-export const growthSchema = provenanceSchema.extend({
+  native: nativeProvenanceSchema,
   sweeps: z
     .array(sweepSchema.safeExtend({ operation: operationSchema }))
     .min(1)
@@ -91,21 +90,12 @@ export function growthPeaks(journal: string, plan: Plan) {
     lengths.map((len, index) => [caseId({ ty: type, distribution, len, operation }), index]),
   );
   const peaks: Record<string, (number | null)[]> = {};
-  for (const line of journal.split("\n").filter(Boolean)) {
-    const row = JSON.parse(line) as {
-      case_id: string;
-      column: string;
-      build: string;
-      peak_extra_bytes: number;
-      verified: boolean;
-    };
+  for (const row of parseMemoryJournal(journal)) {
     const at = positions.get(caseId(parseCaseId(row.case_id)));
     const { implementation, execution } = parseColumnId(row.column);
-    if (row.build !== "default" || execution !== "serial" || at === undefined) continue;
+    if (execution !== "serial" || at === undefined) continue;
     if (!plan.implementations.includes(implementation))
       throw new Error(`Unplanned implementation: ${implementation}`);
-    if (!row.verified || !Number.isSafeInteger(row.peak_extra_bytes) || row.peak_extra_bytes < 0)
-      throw new Error(`Invalid memory row: ${row.case_id} ${row.column}`);
     peaks[implementation] ??= lengths.map(() => null);
     const values = peaks[implementation];
     if (values[at] !== null) throw new Error(`Duplicate memory row: ${row.case_id} ${row.column}`);
@@ -123,23 +113,16 @@ if (import.meta.main) {
   const out = join(root, "bench/results/growth");
   await reportFailure("Memory growth", `${out}.log`, () =>
     runTask(out, false, async () => {
-      if (await workingTreeDirty(root))
-        throw new Error("Growth requires a clean committed checkout");
-      const hash = await resolveCommit(root, "HEAD");
-      if (process.env.GITHUB_SHA !== hash || process.env.GITHUB_REF !== "refs/heads/main")
-        throw new Error("Expected the exact main Actions source");
+      const hash = await requireMainCheckout(root, "Growth");
       await mkdir(out);
       return withComparisonWorkspace(root, true, async ({ tree, target }) => {
-        const env = await benchmarkEnvironment(tree, {
-          targetTriple: "x86_64-unknown-linux-gnu",
-          env: { CC: "clang", CXX: "clang++" },
-        });
+        const env = await clangTargetEnvironment(tree);
         const memory = await buildBenchmark(
           tree,
           target,
           "memory",
           ["operations", "rayon", "compare-native"],
-          { profile: "bench", targetTriple: "x86_64-unknown-linux-gnu", env },
+          { profile: "bench", targetTriple: LINUX_GNU_TARGET, env },
         );
         const sweeps = [];
         for (const plan of growthPlans(await loadPlan("growth"))) {
@@ -154,7 +137,7 @@ if (import.meta.main) {
         const record: GrowthRecord = growthSchema.parse({
           time: new Date().toISOString(),
           hash,
-          workflow: `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}/attempts/${process.env.GITHUB_RUN_ATTEMPT}`,
+          workflow: actionsWorkflowUrl(),
           rustc: provenance.rustc,
           native: { cc: provenance.cc, cxx: provenance.cxx, build: provenance.native_build },
           sweeps,

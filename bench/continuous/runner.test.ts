@@ -2,12 +2,12 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parseCriterionId, revisionSampling } from "../catalog.ts";
 import { shardCases } from "../local/model.ts";
+import { createTempDir } from "../test-git.ts";
 import { writePaired } from "./fixtures/paired.ts";
 import { baseHash, hash } from "./fixtures/report.ts";
 import { CONTINUOUS_SHARDS, pairedBmf, readPaired } from "./paired.ts";
@@ -23,8 +23,7 @@ test("hosted matrix is the shared shard count", () => {
 });
 
 test("all shards cover the same input inventory once, including four-thread modes", async (t) => {
-  const out = await mkdtemp(join(tmpdir(), "tessera-shards-"));
-  t.after(() => rm(out, { recursive: true, force: true }));
+  const out = await createTempDir(t, "tessera-shards-");
   const runs = await writePaired(out);
   const selected = runs.flatMap((run) => run.cases).sort();
   assert.deepEqual(selected, runs[0].shard!.allCases);
@@ -41,16 +40,14 @@ test("all shards cover the same input inventory once, including four-thread mode
 });
 
 test("complete results from an earlier matrix width can still be rendered", async (t) => {
-  const out = await mkdtemp(join(tmpdir(), "tessera-shards-retained-"));
-  t.after(() => rm(out, { recursive: true, force: true }));
+  const out = await createTempDir(t, "tessera-shards-retained-");
   const retained = await writePaired(out, 1.2, undefined, 6);
   const loaded = await readPaired(out, source, join(out, "prepared"));
   assert.deepEqual(pairedBmf(loaded), pairedBmf(retained));
 });
 
 test("rejects a self-consistent but shortened inventory across every shard", async (t) => {
-  const out = await mkdtemp(join(tmpdir(), "tessera-shard-truncated-"));
-  t.after(() => rm(out, { recursive: true, force: true }));
+  const out = await createTempDir(t, "tessera-shard-truncated-");
   const runs = await writePaired(out);
   const trusted = runs[0].shard!.allCases;
   const omitted = trusted.find((id) => id.endsWith("/t4"));
@@ -76,58 +73,55 @@ test("rejects a self-consistent but shortened inventory across every shard", asy
   await assert.rejects(readPaired(out, source, join(out, "prepared")), /Incompatible/);
 });
 
-for (const damage of [
-  "missing",
-  "duplicate",
-  "head",
-  "baseline",
-  "plan",
-  "blocks",
-  "selection",
-  "settings",
-  "features",
-  "invalid-time",
-  "provenance",
-  "different-build",
-  "aslr",
-  "budget",
-  "missing-budget",
-] as const) {
-  test(`rejects ${damage} evidence before upload`, async (t) => {
-    const out = await mkdtemp(join(tmpdir(), "tessera-shard-invalid-"));
-    t.after(() => rm(out, { recursive: true, force: true }));
-    const runs = await writePaired(out);
-    const run = runs[0];
-    const path = join(out, `paired-1`, "local.json");
-    if (damage === "missing") await rm(path);
-    else if (damage === "plan") await writeFile(join(out, `paired-1`, "plan.json"), "{}");
-    else {
-      if (damage === "duplicate") run.shard!.index = 2;
-      if (damage === "aslr") delete run.host.aslr;
-      if (damage === "head") run.head = "c".repeat(40);
-      if (damage === "baseline") run.baseline = hash;
-      if (damage === "blocks") run.samples![run.cases[0]].pop();
-      if (damage === "missing-budget") delete (run as Partial<typeof run>).sampleCounts;
-      if (damage === "budget") {
-        run.sampleCounts![run.cases[0]]--;
-        run.samples![run.cases[0]].pop();
+test("rejects damaged shard evidence before upload", async (t) => {
+  const out = await createTempDir(t, "tessera-shard-invalid-");
+  const [template] = await writePaired(out);
+  const localPath = join(out, "paired-1/local.json");
+  const planPath = join(out, "paired-1/plan.json");
+  const originalLocal = JSON.stringify(template);
+  const originalPlan = await readFile(planPath, "utf8");
+
+  const mutations: [string, (run: typeof template) => unknown][] = [
+    ["missing", () => rm(localPath)],
+    ["plan", () => writeFile(planPath, "{}")],
+    ["duplicate", (run) => Object.assign(run.shard!, { index: 2 })],
+    ["aslr", (run) => delete run.host.aslr],
+    ["head", (run) => Object.assign(run, { head: "c".repeat(40) })],
+    ["baseline", (run) => Object.assign(run, { baseline: hash })],
+    ["blocks", (run) => run.samples[run.cases[0]].pop()],
+    ["missing-budget", (run) => delete (run as Partial<typeof run>).sampleCounts],
+    [
+      "budget",
+      (run) => {
+        run.sampleCounts[run.cases[0]]--;
+        run.samples[run.cases[0]].pop();
+      },
+    ],
+    ["selection", (run) => run.cases.pop()],
+    ["settings", (run) => Object.assign(run.builds!.current, { opt_level: "1" })],
+    ["features", (run) => Object.assign(run.builds!.current, { features: [] })],
+    ["invalid-time", (run) => Object.assign(run.samples[run.cases[0]][0], { current: -1 })],
+    ["provenance", (run) => delete (run.source as Partial<typeof run.source>).current],
+    ["different-build", (run) => Object.assign(run.binaries, { current: "1".repeat(64) })],
+  ];
+
+  for (const [name, mutate] of mutations) {
+    await t.test(name, async () => {
+      const copy = structuredClone(template);
+      await mutate(copy);
+      if (name !== "missing" && name !== "plan") await writeFile(localPath, JSON.stringify(copy));
+      try {
+        await assert.rejects(readPaired(out, source, join(out, "prepared")));
+      } finally {
+        await writeFile(localPath, originalLocal);
+        if (name === "plan") await writeFile(planPath, originalPlan);
       }
-      if (damage === "selection") run.cases.pop();
-      if (damage === "settings") run.builds!.current.opt_level = "1";
-      if (damage === "features") run.builds!.current.features = [];
-      if (damage === "invalid-time") run.samples![run.cases[0]][0].current = -1;
-      if (damage === "provenance") delete (run.source as Partial<typeof run.source>).current;
-      if (damage === "different-build") run.binaries.current = "1".repeat(64);
-      await writeFile(path, JSON.stringify(run));
-    }
-    await assert.rejects(readPaired(out, source, join(out, "prepared")));
-    assert.ok(await readFile(join(out, `paired-2`, "local.json"), "utf8"));
-  });
-}
+    });
+  }
+});
 
 test("report uses the prepared plan from its own run instead of a publisher preset", async (t) => {
-  const out = await mkdtemp(join(tmpdir(), "tessera-branch-plan-"));
-  t.after(() => rm(out, { recursive: true, force: true }));
+  const out = await createTempDir(t, "tessera-branch-plan-");
   await writePaired(out);
   const prepared = join(out, "prepared");
   const pair = JSON.parse(await readFile(join(prepared, "prepared.json"), "utf8"));

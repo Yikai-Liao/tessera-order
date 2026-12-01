@@ -2,22 +2,22 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { availableParallelism, tmpdir } from "node:os";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { availableParallelism } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { catalog, criterionId, SORT } from "../catalog.ts";
 import { pairedRun } from "../continuous/fixtures/paired.ts";
 import { loadPlan, parsePlan, planFeatures } from "../plan.ts";
-import { simdFeatures, workingTreeDirty } from "../workspace.ts";
+import { createTempDir, createTempGitRepo } from "../test-git.ts";
+import { workingTreeDirty } from "../workspace.ts";
 import { revisionThreads, summarizeLocal } from "./model.ts";
 import { renderLocalReport } from "./report.ts";
-import { compareLocal, comparisonCpus, selectedCases, serialBaselineManifest } from "./runner.ts";
+import { compareLocal, comparisonCpus, selectedCases } from "./runner.ts";
 import { measureSamples, serialLanes } from "./samples.ts";
 
 test("retained budgets survive catalog changes without accepting incomplete samples", async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), "tessera-retained-budget-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  const directory = await createTempDir(t, "tessera-retained-budget-");
   const run = pairedRun();
   for (const id of run.cases) {
     run.sampleCounts![id]++;
@@ -28,6 +28,12 @@ test("retained budgets survive catalog changes without accepting incomplete samp
   try {
     for (const settings of catalog.revisionSampling) settings.samples += 2;
     await renderLocalReport(directory);
+    const localSvg = await readFile(join(directory, "local.svg"), "utf8");
+    for (const tick of ["0.5×", "1×", "2×"]) assert.ok(localSvg.includes(`>${tick}<`));
+    await renderLocalReport(directory, pairedRun(1, 10));
+    const wideSvg = await readFile(join(directory, "local.svg"), "utf8");
+    for (const tick of ["0.125×", "0.5×", "1×", "2×", "8×", "16×"])
+      assert.ok(wideSvg.includes(`>${tick}<`));
     assert.equal(summarizeLocal(run).length, run.cases.length);
     // Missing or incomplete budgets cannot be regenerated as complete evidence.
     for (const id of run.cases) run.samples![id].pop();
@@ -42,8 +48,7 @@ test("retained budgets survive catalog changes without accepting incomplete samp
 });
 
 test("revision workers alternate adjacent samples, retain evidence and reap failures", async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), "tessera-samples-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  const directory = await createTempDir(t, "tessera-samples-");
   const mask =
     process.platform === "linux" && availableParallelism() >= 4
       ? await comparisonCpus(4)
@@ -124,51 +129,37 @@ rl.on("line", request => {
   }
 });
 
-test("historical manifest completion never fabricates parallel support", () => {
-  const baseline = "[features]\n[dependencies]\n";
-  const current =
-    '[features]\nrayon = ["dep:rayon"]\n[dependencies]\nrayon = { version = "1.12", optional = true }\n';
-  assert.match(serialBaselineManifest(baseline, current), /rayon/);
-  assert.equal(serialBaselineManifest(current, current, true), current);
-  assert.throws(() => serialBaselineManifest(baseline, current, true), /Rayon-capable baseline/);
-});
-
 test("revision selection checks parallel IDs from both binaries", {
   skip: process.platform === "win32",
-}, async () => {
-  const directory = await mkdtemp(join(tmpdir(), "tessera-selection-"));
-  try {
-    const input = { ty: "u64", distribution: "random", len: 48, operation: SORT };
-    const serial = criterionId(input, "serial"),
-      parallel = criterionId(input, "t4");
-    const binaries = { baseline: join(directory, "baseline"), current: join(directory, "current") };
-    const plan = join(directory, "plan.json");
-    const source = (withParallel: boolean) => `#!${process.execPath}
+}, async (t) => {
+  const directory = await createTempDir(t, "tessera-selection-");
+  const input = { ty: "u64", distribution: "random", len: 48, operation: SORT };
+  const serial = criterionId(input, "serial"),
+    parallel = criterionId(input, "t4");
+  const binaries = { baseline: join(directory, "baseline"), current: join(directory, "current") };
+  const plan = join(directory, "plan.json");
+  const source = (withParallel: boolean) => `#!${process.execPath}
 if (process.env.TESSERA_BENCH_LIST !== "1" || process.env.TESSERA_BENCH_PLAN !== ${JSON.stringify(plan)}) process.exit(1);
 const supported = [${JSON.stringify(serial)}];
 if (${withParallel} && JSON.parse(require("node:fs").readFileSync(process.env.TESSERA_BENCH_PLAN)).include?.some((rule) => rule.executions?.includes("t4"))) supported.push(${JSON.stringify(parallel)});
 console.log(supported.join("\\n"));
 `;
-    for (const path of Object.values(binaries))
-      await writeFile(path, source(true), { mode: 0o755 });
-    await writeFile(plan, JSON.stringify({}));
-    assert.deepEqual(await selectedCases(binaries, plan, undefined, directory), [serial]);
-    await writeFile(plan, JSON.stringify({ include: [{ executions: ["serial", "t4"] }] }));
-    assert.deepEqual(await selectedCases(binaries, plan, undefined, directory, ["t4"]), [
-      serial,
-      parallel,
-    ]);
-    assert.deepEqual(await selectedCases(binaries, plan, "/t4$", directory, ["t4"]), [parallel]);
-    await writeFile(binaries.baseline, source(false));
-    await assert.rejects(selectedCases(binaries, plan, undefined, directory, ["t4"]), /identical/);
-    await writeFile(binaries.current, source(false));
-    await assert.rejects(
-      selectedCases(binaries, plan, undefined, directory, ["t4"]),
-      /did not list any t4 cases/,
-    );
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+  for (const path of Object.values(binaries)) await writeFile(path, source(true), { mode: 0o755 });
+  await writeFile(plan, JSON.stringify({}));
+  assert.deepEqual(await selectedCases(binaries, plan, undefined, directory), [serial]);
+  await writeFile(plan, JSON.stringify({ include: [{ executions: ["serial", "t4"] }] }));
+  assert.deepEqual(await selectedCases(binaries, plan, undefined, directory, ["t4"]), [
+    serial,
+    parallel,
+  ]);
+  assert.deepEqual(await selectedCases(binaries, plan, "/t4$", directory, ["t4"]), [parallel]);
+  await writeFile(binaries.baseline, source(false));
+  await assert.rejects(selectedCases(binaries, plan, undefined, directory, ["t4"]), /identical/);
+  await writeFile(binaries.current, source(false));
+  await assert.rejects(
+    selectedCases(binaries, plan, undefined, directory, ["t4"]),
+    /did not list any t4 cases/,
+  );
 });
 
 test("revision scheduling reserves the largest selected worker count", async () => {
@@ -186,31 +177,26 @@ test("revision scheduling reserves the largest selected worker count", async () 
   // Mixed serial-operation and parallel-sort plans — including plans where parallel
   // argsort is excluded — must not require `parallel-operations`, so comparisons
   // against pre-par_argsort revisions continue to build.
-  assert.deepEqual(
-    planFeatures({
-      ...local,
-      include: [{ operation: { kind: "argsort" }, executions: ["serial"] }, { executions: ["t4"] }],
-    }),
-    ["rayon", "operations"],
-  );
-  assert.deepEqual(
-    planFeatures({
-      ...local,
-      include: [
-        { operation: { kind: "argsort" }, executions: ["serial", "t4"] },
-        { executions: ["t4"] },
-      ],
-      exclude: [{ operation: { kind: "argsort" }, executions: ["t4"] }],
-    }),
-    ["rayon", "operations"],
-  );
-  assert.deepEqual(
-    planFeatures({
-      ...local,
-      include: [{ operation: { kind: "argsort" }, executions: ["t4"] }],
-    }),
-    ["rayon", "operations", "parallel-operations"],
-  );
+  const argsort = { kind: "argsort" } as const;
+  const cases: [Partial<typeof local>, string[]][] = [
+    [
+      { include: [{ operation: argsort, executions: ["serial"] }, { executions: ["t4"] }] },
+      ["rayon", "operations"],
+    ],
+    [
+      {
+        include: [{ operation: argsort, executions: ["serial", "t4"] }, { executions: ["t4"] }],
+        exclude: [{ operation: argsort, executions: ["t4"] }],
+      },
+      ["rayon", "operations"],
+    ],
+    [
+      { include: [{ operation: argsort, executions: ["t4"] }] },
+      ["rayon", "operations", "parallel-operations"],
+    ],
+  ];
+  for (const [override, expected] of cases)
+    assert.deepEqual(planFeatures({ ...local, ...override }), expected);
   assert.throws(
     () =>
       revisionThreads({
@@ -235,41 +221,22 @@ test("revision scheduling admits only the Tessera implementation for its languag
   );
 });
 
-test("revision comparison enables historical SIMD without changing current builds", () => {
-  assert.deepEqual(simdFeatures('[features]\nportable-simd = ["dep:fearless_simd"]\n'), [
-    "portable-simd",
-  ]);
-  for (const dependency of [
-    '"1.2"',
-    '{ version = "1.2" }',
-    '{ version = "1.2", optional = false }',
-  ]) {
-    assert.deepEqual(simdFeatures("[dependencies]\nfearless_simd = " + dependency), []);
-  }
-  for (const manifest of [
-    "[dependencies]\n",
-    '[dependencies]\nfearless_simd = { version = "1.2", optional = true }',
-  ]) {
-    assert.throws(() => simdFeatures(manifest), /no supported SIMD backend/);
-  }
-});
-
-test("serial lanes take one CPU per physical core", async () => {
+test("serial lanes expand ranges and take one CPU per physical core", async () => {
   const cores: Record<string, string> = { "0": "0:0", "1": "0:0", "2": "0:1", "3": "0:1" };
   assert.deepEqual(await serialLanes("0,1,2,3", async (cpu) => cores[cpu]), ["0", "2"]);
+  assert.deepEqual(await serialLanes("0-3", async (cpu) => cores[cpu]), ["0", "2"]);
   assert.deepEqual(await serialLanes("0,1,2,3", async (cpu) => `0:${cpu}`), ["0", "1"]);
   assert.deepEqual(await serialLanes("0,1", async () => "0:0"), ["0"]);
   const unreadable = async () => {
     throw new Error("no topology");
   };
-  assert.deepEqual(await serialLanes("4,5,6,7", unreadable), ["4"]);
+  assert.deepEqual(await serialLanes("4-7", unreadable), ["4"]);
 });
 
 test("Go preparation returns absent-module baseline before building", {
   skip: process.platform === "win32",
 }, async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), "tessera-no-go-baseline-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  const directory = await createTempDir(t, "tessera-no-go-baseline-");
   await writeFile(
     join(directory, "git"),
     '#!/bin/sh\ncase "$1" in rev-parse) echo "$4";; ls-tree) exit 0;; *) exit 2;; esac\n',
@@ -280,7 +247,7 @@ test("Go preparation returns absent-module baseline before building", {
     process.execPath,
     ["tools/index.ts", "continuous", "prepare", "base", "--language", "go", "--out", out],
     {
-      env: { ...process.env, PATH: directory + ":" + process.env.PATH },
+      env: { ...process.env, PATH: `${directory}:${process.env.PATH}` },
     },
   );
   assert.equal(processResult.status, 0, processResult.stderr.toString());
@@ -293,29 +260,9 @@ test("Go preparation returns absent-module baseline before building", {
 });
 
 test("Go preparation checks the checkout before creating its log", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "tessera-go-dirty-config-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const git = (...args: string[]) => {
-    const result = spawnSync("git", ["-C", root, ...args], { encoding: "utf8" });
-    assert.equal(result.status, 0, result.stderr);
-  };
-  await mkdir(join(root, "go/tessera"), { recursive: true });
-  await writeFile(join(root, "go/tessera/go.mod"), "module example.org/fixture\n");
-  git("init", "-q");
-  git("add", ".");
-  git(
-    "-c",
-    "user.name=Test",
-    "-c",
-    "user.email=test@example.org",
-    "-c",
-    "commit.gpgsign=false",
-    "-c",
-    "core.hooksPath=/dev/null",
-    "commit",
-    "-qm",
-    "fixture",
-  );
+  const { root } = await createTempGitRepo(t, {
+    "go/tessera/go.mod": "module example.org/fixture\n",
+  });
   assert.equal(await workingTreeDirty(root), false);
   const prepare = (out: string) =>
     spawnSync(

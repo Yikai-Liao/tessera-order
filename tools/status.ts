@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-import { benchmarkCheck, marker } from "../bench/continuous/marker.ts";
+import { benchmarkCheck, marker } from "../bench/continuous/github.ts";
 import { command } from "../bench/process.ts";
 
 interface Check {
@@ -91,6 +91,9 @@ function latestRuns(runs: WorkflowRun[]) {
   }
   return [...latest.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
+
+const stateOf = (item: { status: string; conclusion: string | null }) =>
+  item.conclusion ?? item.status;
 
 function hasUnfinishedOrFailedResult(item: Step) {
   return item.conclusion
@@ -184,36 +187,29 @@ export async function readStatus(
     workflows: workflows.map(({ run, jobs }) => ({
       id: run.id,
       name: run.name,
-      state: run.conclusion ?? run.status,
+      state: stateOf(run),
       attempt: run.run_attempt,
       jobs: jobs.map((job) => ({
         name: job.name,
-        state: job.conclusion ?? job.status,
+        state: stateOf(job),
         steps: (job.steps ?? [])
           .filter(
             (step) =>
               step.status === "in_progress" ||
               (step.status === "completed" && hasUnfinishedOrFailedResult(step)),
           )
-          .map((step) => ({
-            name: step.name,
-            state: step.conclusion ?? step.status,
-          })),
+          .map((step) => ({ name: step.name, state: stateOf(step) })),
       })),
     })),
     benchmark: {
-      state: check
-        ? (check.conclusion ?? check.status)
-        : resolved.ref === "main"
-          ? "not_applicable"
-          : "missing",
+      state: check ? stateOf(check) : resolved.ref === "main" ? "not_applicable" : "missing",
       title: check?.output.title ?? null,
     },
     report: comment?.url ?? null,
     ...(pull
       ? {
           goBenchmark: {
-            state: goCheck?.conclusion ?? goCheck?.status ?? "missing",
+            state: goCheck ? stateOf(goCheck) : "missing",
             title: goCheck?.output.title ?? null,
             report: goComment?.html_url ?? goCheck?.details_url ?? null,
           },

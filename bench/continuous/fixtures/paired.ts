@@ -48,9 +48,6 @@ export function pairedRun(
     binaries: { baseline: "e".repeat(64), current: "f".repeat(64) },
     binaryPaths: { baseline: "binaries/baseline/worker", current: "binaries/current/worker" },
     builds: { baseline: build, current: build },
-    rustc: build.rustc,
-    flags: build.cargo_encoded_rustflags,
-    configuration: "portable-simd",
     host: {
       platform: "linux",
       release: "fixture",

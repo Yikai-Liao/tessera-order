@@ -2,15 +2,14 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
 import { revisionSampling } from "../catalog.ts";
 import { parsePlan } from "../plan.ts";
-import { sourceHash } from "../workspace.ts";
+import { createTempDir } from "../test-git.ts";
 import type { LocalRun, PreparedPair } from "./model.ts";
-import { comparePrepared } from "./runner.ts";
+import { comparePrepared, revisionHarnessHash } from "./runner.ts";
 
 const id = "rust/sort/u64/random/48/s1/serial";
 const hash = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
@@ -18,8 +17,7 @@ const hash = (bytes: string) => createHash("sha256").update(bytes).digest("hex")
 /** Synthetic workers exercise frozen-build execution, never performance claims. */
 async function fixture(t: TestContext, go = false) {
   const caseId = go ? id.replace("rust/", "go/") : id;
-  const root = await mkdtemp(join(tmpdir(), "tessera-prepared-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await createTempDir(t, "tessera-prepared-");
   await mkdir(join(root, "bench/rust"), { recursive: true });
   await writeFile(join(root, "bench/rust/fixture.rs"), "// fixture\n");
   await writeFile(join(root, "bench/catalog.toml"), "fixture\n");
@@ -52,6 +50,11 @@ require('node:readline').createInterface({input: process.stdin}).on('line', requ
     debug: "false",
     features: [],
   };
+  const goBuild = {
+    GoVersion: "go1.27.4",
+    Settings: [{ Key: "GOEXPERIMENT", Value: "simd" }],
+    Deps: [],
+  };
   const run: PreparedPair = {
     kind: "prepared-revisions",
     plan: parsePlan({
@@ -67,36 +70,17 @@ require('node:readline').createInterface({input: process.stdin}).on('line', requ
     source: {
       baseline: "b".repeat(64),
       current: "a".repeat(64),
-      harness: go
-        ? createHash("sha256")
-            .update(await sourceHash(join(root, "bench/rust")))
-            .update(await sourceHash(join(root, "bench/go")))
-            .digest("hex")
-        : await sourceHash(join(root, "bench/rust")),
+      harness: await revisionHarnessHash(root, go),
       catalog: hash("fixture\n"),
     },
     binaries: { baseline: hash(worker), current: hash(worker) },
     binaryPaths: { baseline: "binaries/baseline/worker", current: "binaries/current/worker" },
     builds: { baseline: build, current: build },
-    rustc: "fixture",
-    flags: "fixture",
-    configuration: "portable-simd",
     cases: [caseId],
     ...(go
       ? {
           go: {
-            builds: {
-              baseline: {
-                GoVersion: "go1.27.4",
-                Settings: [{ Key: "GOEXPERIMENT", Value: "simd" }],
-                Deps: [],
-              },
-              current: {
-                GoVersion: "go1.27.4",
-                Settings: [{ Key: "GOEXPERIMENT", Value: "simd" }],
-                Deps: [],
-              },
-            },
+            builds: { baseline: goBuild, current: goBuild },
             binaryPaths: {
               baseline: "binaries/baseline/go-worker",
               current: "binaries/current/go-worker",

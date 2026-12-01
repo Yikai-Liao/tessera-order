@@ -9,7 +9,6 @@ import {
   copySnapshot,
   nameLibraryPackage,
   resolveCommit,
-  simdFeatures,
   sourceHash,
 } from "./workspace.ts";
 
@@ -43,14 +42,9 @@ export async function prepareRevisions(
   const manifest = parse(await readFile(manifestPath, "utf8"));
   const dependencies = manifest.dependencies as Record<string, object>;
   const sources: Record<string, string> = {};
+  const rayonFeatures = features.includes("rayon") ? ["rayon"] : [];
   const primary = dependencies["tessera-order"] as { features?: string[] };
-  primary.features = [
-    ...new Set([
-      ...(primary.features ?? []),
-      ...simdFeatures(await readFile(join(library, "Cargo.toml"), "utf8")),
-      ...(features.includes("rayon") ? ["rayon"] : []),
-    ]),
-  ];
+  primary.features = [...new Set([...(primary.features ?? []), ...rayonFeatures])];
   for (const name of ["revision-baseline", "revision-baseline-copy", "revision-current-copy"]) {
     const destination = join(copies, name);
     if (name === "revision-current-copy") await copySnapshot(library, destination, tree);
@@ -63,11 +57,10 @@ export async function prepareRevisions(
     const path = join(destination, "Cargo.toml");
     const copy = parse(await readFile(path, "utf8"));
     (copy.package as { name: string }).name = name;
-    const text = stringify(copy);
-    await writeFile(path, text);
+    await writeFile(path, stringify(copy));
     dependencies[name] = {
       path: `../revision-libraries/${name}`,
-      features: [...simdFeatures(text), ...(features.includes("rayon") ? ["rayon"] : [])],
+      features: rayonFeatures,
     };
   }
   await writeFile(manifestPath, stringify(manifest));

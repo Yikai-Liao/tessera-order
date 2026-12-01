@@ -20,9 +20,9 @@
 |---|---|
 | `tools/` | Task-oriented CLI, exact-ref status, operation logs and workflow dispatch |
 | `.github/scripts/` | Dependency-free CI bootstrap adapters and shared repository policy |
-| `bench/catalog.toml`, `catalog.ts` | Identities, labels, families, record widths, build names, plan order, paired-block and revision-sampling budgets |
-| `bench/plans/`, `plan.ts`, `config.ts` | Presets, strict schema, CLI overrides and syntax decoding |
-| `bench/workspace.ts` | Source snapshots, builds, temporary worktrees and cleanup |
+| `bench/catalog.toml`, `catalog.ts` | Identities, labels, families, record widths, build names, plan order, paired-block and revision-sampling budgets, configuration syntax decoding |
+| `bench/plans/`, `plan.ts` | Presets, strict schema and CLI overrides |
+| `bench/workspace.ts`, `process.ts` | Source snapshots, builds, subprocess execution/cancellation, temporary worktrees and cleanup |
 | `bench/code-change.ts`, `code-source.ts` | Core-engine source scope, Rust AST filtering, revision/working-tree comparison and the table shared by CLI and PR reports |
 | `bench/local/` | Commit comparison, adjacent sample scheduling, prepared/measured results (`model.ts`), layout and counter studies, report |
 | `bench/release.ts`, `bench/session.ts` | Preparation, retained builds and session recovery |
@@ -61,13 +61,13 @@ The [validation commands](../../AGENTS.md#commands) and [CI coverage](../develop
 - **Implementation:** catalog metadata names it and `Variant::prepare` owns adapter/capability decisions, returning one restorable, verified `Kernel`. Local implementation blocks, revision samples and absolute Criterion tracking consume that operation; adding an implementation does not add a second support table or typed visitor. The catalog ID is also the tracking data directory and manual workflow input; there is no second public identity. Native additions need [pinned acquisition/build](../../bench/rust/native/build.ts), wrappers, Rust enum/name mapping and C++ implementation/pair entries (each pair generates declaration and binding together).
 - **Execution or grammar:** the catalog's `parallel` field and the ID owner do not implement an API or grant a worker lane; Rust's typed dispatch, listing validation and the runner's exclusive parallel phase are explicit decisions. For grammar changes compare complete serial-only and parallel listings for both builds and check shard partitioning and the shared fixture.
 - **Figure:** follow the [figure guide](../development/benchmark-figures.md).
-- **CI check:** follow [routing and cells](../development/ci.md). [`tools/tasks.ts`](../../tools/tasks.ts) owns checkout discovery and result locations, [`tools/process.ts`](../../tools/process.ts) execution/cancellation, [`marker.ts`](../../bench/continuous/marker.ts) report identity. Reuse existing jobs; credentials, artifact boundaries and publication permissions remain workflow responsibilities.
+- **CI check:** follow [routing and cells](../development/ci.md). [`bench/process.ts`](../../bench/process.ts) owns checkout discovery, result locations and execution/cancellation, [`github.ts`](../../bench/continuous/github.ts) report identity. Reuse existing jobs; credentials, artifact boundaries and publication permissions remain workflow responsibilities.
 
 ## Source comparison boundary
 
 A prepared pair records its plan, provenance, inventory and frozen executable hashes in `prepared.json`, read by the local executor and the CI publisher through `local/model.ts`; `local.json` holds measurements only. `continuous measure` rejects measured inputs, incompatible harness/catalog sources, escaping paths and modified executables before the normal sample and report path, and shards consume complete cases without reconstructing build settings.
 
-`bench/workspace.ts` implements the [working-tree snapshot](../development/benchmarking.md#working-tree-comparisons). Identical library hashes reuse one executable outside layout studies. Pre-parallel baselines get only the optional Rayon manifest entries, before hashing, so Cargo's inactive-feature validation passes without enabling Rayon. Resolved `library_features` come from Cargo artifacts separately from harness `features`, so a comparison cannot silently substitute a differently configured baseline. `compareLocal` probes `setarch -R` before building and applies it to both workers; protocol `paired-samples-v2` records fresh-process sample pairs.
+`bench/workspace.ts` implements the [working-tree snapshot](../development/benchmarking.md#working-tree-comparisons). Identical library hashes reuse one executable outside layout studies. Resolved `library_features` come from Cargo artifacts separately from harness `features`, so a comparison cannot silently substitute a differently configured baseline. `compareLocal` probes `setarch -R` before building and applies it to both workers; protocol `paired-samples-v2` records fresh-process sample pairs.
 
 Linked comparisons (`revisions.ts`) add named current/baseline copies to the implementation-session pipeline without rewriting Rust source; wrappers do not prove distinct bodies. Layout sampling (`local/layout.ts`) uses the same workspace and runner, selects LLD and a section-shuffle seed through final rustc arguments, validates comparable sources and distinct hashes, and summarizes dispersion apart from paired verdicts; schema 2 wraps one complete run per seed, and continuous publication accepts only complete non-layout shards. CGU, alignment and engine-order controls live there too. `local/counters.ts` owns fixed-work Callgrind comparisons and PMU probes; counts regenerate offline and change no verdict or Bencher setting.
 

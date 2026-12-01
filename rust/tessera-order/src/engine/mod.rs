@@ -23,7 +23,7 @@ pub mod thresholds;
 
 pub use key::RadixKey;
 #[cfg(feature = "trace")]
-pub use trace::{Event, partition as trace_partition};
+pub use trace::{Event, partition as trace_partition, plan_tile, top_window};
 
 pub(crate) use distribution::{MAX_PARTITION_BUCKETS, distribute};
 pub(crate) use key::{ByKey, Direct, Unsigned, bit_len};

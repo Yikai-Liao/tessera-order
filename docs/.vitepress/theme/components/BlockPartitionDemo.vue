@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import { bucketColor } from "../palette";
 import {
   blockName,
@@ -11,7 +11,7 @@ import {
   type Prefix,
   simulate,
 } from "../sim/blockPartition";
-import { type Engine, instantiate } from "../sim/engine";
+import { type Engine, loadEngine } from "../sim/engine";
 import wasmUrl from "../sim/tessera_trace.wasm?url";
 import { useStepper } from "../useStepper";
 
@@ -25,7 +25,7 @@ const engine = shallowRef<Engine | null>(null);
 const failed = ref(false);
 onMounted(async () => {
   try {
-    engine.value = await instantiate(await (await fetch(wasmUrl)).arrayBuffer());
+    engine.value = await loadEngine(wasmUrl);
   } catch (error) {
     failed.value = true;
     console.error(error);
@@ -64,10 +64,9 @@ const result = computed(() =>
 // Records of a new input must not fly from the old input's places.
 const run = computed(() => `${seed.value}-${length.value}-${blockSize.value}`);
 const frames = computed(() => result.value?.frames ?? []);
-const stepper = useStepper(computed(() => frames.value.length));
 // Play pace in milliseconds per step; the default leaves time to read each caption.
 const stepMs = ref(1600);
-watch(stepMs, (ms) => (stepper.speed.value = 700 / ms), { immediate: true });
+const stepper = useStepper(computed(() => frames.value.length), stepMs);
 // Read only while the template shows the engine's result.
 const frame = computed<Frame>(
   () => frames.value[Math.min(stepper.index.value, frames.value.length - 1)],
@@ -667,126 +666,12 @@ function reshuffle() {
 </template>
 
 <style scoped>
-.tsr-steps:focus-visible {
-  outline: 2px solid var(--vp-c-brand-1);
-  outline-offset: 4px;
-  border-radius: 8px;
-}
-
-.tsr-button {
-  padding: 3px 10px;
-  border: 1px solid var(--vp-c-divider);
-  border-radius: 6px;
-  background: var(--vp-c-bg);
-  color: var(--vp-c-text-1);
-  font-size: 13px;
-}
-
-.tsr-button:hover {
-  border-color: var(--vp-c-brand-1);
-}
-
-.tsr-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.tsr-phases {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-/* The page styles space consecutive list items apart; the phases sit on one line. */
-.tsr-phases li {
-  margin: 0;
-}
-
-.tsr-phases button {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 12px 3px 4px;
-  border: 1px solid var(--vp-c-divider);
-  border-radius: 999px;
-  background: var(--vp-c-bg);
-  color: var(--vp-c-text-2);
-  font-size: 13px;
-}
-
-.tsr-phases .number {
-  display: inline-grid;
-  place-items: center;
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  background: var(--vp-c-default-soft);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.tsr-phases button.past {
-  color: var(--vp-c-text-1);
-}
-
-.tsr-phases button.active {
-  border-color: var(--vp-c-brand-1);
-  color: var(--vp-c-brand-1);
-  font-weight: 600;
-}
-
-.tsr-phases button.active .number {
-  background: var(--vp-c-brand-1);
-  color: var(--vp-c-white);
-}
-
-.tsr-steps {
-  display: flex;
-  gap: 6px;
-}
-
-.tsr-next {
-  min-width: 76px;
-  font-weight: 600;
-}
-
-.tsr-play {
-  min-width: 60px;
-}
-
-.tsr-captions {
-  display: grid;
-  margin: 10px 0 12px;
-  font-size: 14px;
-  line-height: 1.5;
-}
-
-.tsr-captions p {
-  grid-area: 1 / 1;
-  margin: 0;
-  visibility: hidden;
-}
-
-.tsr-captions p.current {
-  visibility: visible;
-}
-
 .tsr-fade {
   transition: opacity 0.3s ease;
 }
 
 .tsr-figure svg {
   max-width: none;
-}
-
-.tsr-jump {
-  cursor: pointer;
 }
 
 .tsr-sample {
@@ -817,12 +702,6 @@ function reshuffle() {
   .tsr-move,
   .tsr-fade {
     transition: none;
-  }
-}
-
-@media (max-width: 640px) {
-  .tsr-figure {
-    padding: 12px;
   }
 }
 </style>

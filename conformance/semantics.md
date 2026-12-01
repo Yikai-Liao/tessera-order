@@ -1,6 +1,6 @@
 # Ordering semantics
 
-Status: the Rust crate has supported stable full sorting since 0.1, under the `stable_` names that 0.2 renames. Cached-key sorting, argsort and single-rank selection are additions for 0.2. Cross-language golden vectors in `conformance/vectors/` record key encodings and stable orderings that the Rust and Go tests check. A published crate or module lacks that directory and skips them; repository CI sets `TESSERA_REQUIRE_VECTORS=1` so a missing file fails.
+This document defines the ordering, key-encoding, panic and space guarantees shared by Tessera implementations (`stable_sort`, `stable_sort_by_key`, `par_stable_sort` and `par_stable_sort_by_key` remain deprecated Rust aliases for the `sort` and `par_sort` names). Cross-language golden vectors in `conformance/vectors/` record key encodings and stable orderings that the Rust and Go tests check. A published crate or module lacks that directory and skips them; repository CI sets `TESSERA_REQUIRE_VECTORS=1` so a missing file fails.
 
 ## Sort contracts
 

@@ -6,9 +6,17 @@
 pub const INSERTION_MAX: usize = 48;
 
 /// Charge each inversion one comparison plus the inline bytes moved.
-pub(crate) fn insertion_limit<T>() -> usize {
+#[inline]
+pub(crate) const fn insertion_limit_bytes(record_bytes: usize) -> usize {
     const COMPARISON_BYTES: usize = 16;
-    (INSERTION_MAX * COMPARISON_BYTES / (COMPARISON_BYTES + size_of::<T>())).max(16)
+    let limit = INSERTION_MAX * COMPARISON_BYTES / COMPARISON_BYTES.saturating_add(record_bytes);
+    if limit > 16 { limit } else { 16 }
+}
+
+/// Insertion leaf ceiling for inline records of type `T`.
+#[inline]
+pub(crate) const fn insertion_limit<T>() -> usize {
+    insertion_limit_bytes(size_of::<T>())
 }
 
 /// Default tile budget, in bytes of records.

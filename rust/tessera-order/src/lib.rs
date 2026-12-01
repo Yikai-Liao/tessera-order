@@ -100,11 +100,11 @@ pub use engine::RadixKey;
 #[doc(hidden)]
 pub use engine::thresholds;
 
-/// Block-partition steps for the documentation figures (feature `trace`).
+/// Block-partition steps and tile-planning queries for the documentation figures (feature `trace`).
 ///
-/// Not part of the public API: the events may change in any release.
+/// Not part of the public API: the events and helpers may change in any release.
 #[cfg(feature = "trace")]
 #[doc(hidden)]
 pub mod figures {
-    pub use crate::engine::{Event, trace_partition as partition};
+    pub use crate::engine::{Event, plan_tile, top_window, trace_partition as partition};
 }

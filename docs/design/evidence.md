@@ -198,8 +198,8 @@ Ownership is concentrated rather than proven minimal (paths under `rust/tessera-
 
 | Change | Authority and invariant | Coordinated docs/model edits |
 |---|---|---|
-| Sampling | `refine/plan.rs::KeySample` advises equality/occupancy (never certifies ownership/progress); `refine.rs::probe_order` samples adjacent order. | `explain/routing.md`, `sim/digits.ts` |
-| Tile capacity | `tile.rs::capacity` and `finishing_capacity` derive counts from byte and `Cursor` budgets. | `explain/tiles.md`, `sim/digits.ts` |
+| Sampling | `refine/plan.rs::KeySample` advises equality/occupancy (never certifies ownership/progress); `refine.rs::probe_order` samples adjacent order. | `explain/routing.md` |
+| Tile capacity | `tile.rs::capacity` and `finishing_capacity` derive counts from byte and `Cursor` budgets. | `explain/tiles.md` (planned via `trace.rs`) |
 | Partition selection | `plan_node` feeds serial `execute_node` and parallel `sort_root`; both classify with `KeyDigit`/`Rank` and `Split::equality`, consuming the top varying bit. | `explain/routing.md`, recovery/inconsistent-key tests |
 | Block layout | `block.rs` owns chains, [block sizing and scratch/free-reserve split](../explain/block-partition.md#choosing-the-block-size), and scatter recovery; `block/finish.rs` owns descriptor costs and one source ledger for serial and parallel completion. | `explain/block-partition.md` (replayed via `trace.rs`) |
 | Task size | `refine/parallel.rs` owns cutoff, shard quota and scratch pool; `block/parallel.rs` clamps shards and runs bucket finishing. Reentrant callbacks forbid assuming one live buffer per worker. | `design/engine.md`, parallel/memory tests |

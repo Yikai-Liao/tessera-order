@@ -27,13 +27,11 @@ Every fact has one owner. Other pages link to it and never restate its numbers o
 | Failed experiments, open measured losses, placement lessons, structure analysis | [engine evidence](design/evidence.md) | An experiment is rejected, an accepted change keeps a loss, or a structural conclusion or its premise changes |
 | Measurements of an accepted change | Its PR description; a retained mechanism names the saving that justifies it at its owner | The change merges |
 | Unfinished work and its acceptance | [roadmap](../ROADMAP.md) | Work starts, lands or is rejected |
-| Unimplemented operation interfaces and dependency migration choices | [operation extensions proposal](design/operation-extensions-proposal.md) | A proposed interface or migration decision changes; move implemented facts to their current owners |
+| Public operation admission rules and unadmitted candidates | [operation extensions proposal](design/operation-extensions-proposal.md) | An admission rule or rejected/unadmitted candidate changes; move shipped facts to their current owners |
 | Measurement commands, statistics, inputs, result formats | [benchmark protocol](development/benchmarking.md) | A command, input or statistic changes |
 | Hosted benchmark pipeline, PR reports, alerts | [continuous benchmarks](development/continuous-benchmarks.md) | The hosted pipeline changes |
 | Benchmark module ownership and change paths | [tooling design](design/benchmark-tooling.md) | A module boundary moves |
 | CI lanes and routing, release procedure | [CI](development/ci.md), [releasing](../RELEASING.md) | A workflow changes |
-| Planned CI reuse, operation benchmark selection and cache policy | [CI scaling proposal](design/ci-scaling-proposal.md) | A planned step changes or lands; move landed facts to CI or continuous benchmarks |
-| Planned comparisons of operations beyond full sorting | [comparison model proposal](design/comparison-model-proposal.md) | The plan changes or lands; move landed facts to the benchmark protocol, tooling design or continuous benchmarks |
 | How to choose comparison references and cases | [benchmark protocol](development/benchmarking.md#choosing-references-and-cases) | A selection rule changes |
 | What automated PR review reports | [review rules](../.agentic-review.md) | A review bar or the acceptance it cites changes |
 

@@ -3,12 +3,13 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig, type MarkdownRenderer } from "vitepress";
+import { REPOSITORY_URL } from "./theme/benchmarkData";
 
 // The site renders the Markdown files of the repository in place, so the
 // same files read correctly on GitHub, in an editor, and on the site. Pages
 // are the files under `docs/` plus the shared documents listed here.
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const repository = "https://github.com/Yikai-Liao/tessera-order";
+const repository = REPOSITORY_URL;
 const sharedPages = new Set([
   "conformance/semantics.md",
   "ROADMAP.md",
@@ -199,8 +200,6 @@ function developmentSidebar() {
         { text: "Engine reference", link: "/design/engine" },
         { text: "Python binding design", link: "/design/python-binding" },
         { text: "Engine evidence", link: "/design/evidence" },
-        { text: "CI scaling proposal", link: "/design/ci-scaling-proposal" },
-        { text: "Comparison model proposal", link: "/design/comparison-model-proposal" },
         { text: "Benchmark tooling", link: "/design/benchmark-tooling" },
       ],
     },

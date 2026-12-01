@@ -139,6 +139,68 @@ pub fn partition(
     EVENTS.with(|events| events.borrow_mut().take().unwrap_or_default())
 }
 
+/// Returns `(shift, width, cleared_mask)` for the snapped top window of `width` bits.
+///
+/// # Panics
+///
+/// Panics if `width` is not in `1..=128`.
+#[cfg(feature = "trace")]
+pub fn top_window(remaining: u128, width: u32) -> Option<(u32, u32, u128)> {
+    assert!(
+        (1..=128).contains(&width),
+        "window width must be in 1..=128"
+    );
+    (remaining != 0).then(|| {
+        let (d, window) = crate::engine::tile::plan::top_window(remaining, width as usize);
+        (d.shift as u32, d.width as u32, window)
+    })
+}
+
+/// Returns `(leaf_tag, digits)` for `records` (`record_bytes` bytes each) under `table_width`.
+///
+/// # Panics
+///
+/// Panics if `table_width` is not in `1..=16`.
+#[cfg(feature = "trace")]
+pub fn plan_tile(
+    records: u32,
+    varying: u128,
+    table_width: u32,
+    record_bytes: u32,
+    simd_msd: bool,
+) -> (u32, alloc::vec::Vec<[u32; 2]>) {
+    use crate::engine::{portable_simd::SIMD_MIN, thresholds::insertion_limit_bytes, tile::plan};
+    assert!((1..=16).contains(&table_width), "table width in 1..=16");
+    if varying == 0 {
+        return (0, alloc::vec::Vec::new());
+    }
+    let len = records as usize;
+    let (radix_leaf, digits) = match plan::plan_digits(
+        varying,
+        table_width as usize,
+        len,
+        simd_msd && len >= SIMD_MIN,
+    ) {
+        plan::TilePlan::Msd(d) => (2, alloc::vec![[d.shift as u32, d.width as u32]]),
+        plan::TilePlan::Lsd { digits, passes } => (
+            3,
+            digits[..passes]
+                .iter()
+                .map(|d| [d.shift as u32, d.width as u32])
+                .collect(),
+        ),
+        plan::TilePlan::Insertion => unreachable!(),
+    };
+    let leaf = if records < 2 {
+        0
+    } else if len <= insertion_limit_bytes(record_bytes as usize) {
+        1
+    } else {
+        radix_leaf
+    };
+    (leaf, digits)
+}
+
 #[cfg(all(test, feature = "trace"))]
 mod tests {
     use super::*;
@@ -179,5 +241,14 @@ mod tests {
             })
             .sum();
         assert_eq!(bands, keys.len());
+    }
+
+    #[test]
+    fn byte_insertion_limit_matches_typed_threshold() {
+        use crate::engine::thresholds::insertion_limit;
+        for (bytes, limit) in [(4, insertion_limit::<u32>()), (8, insertion_limit::<u64>())] {
+            assert_eq!(plan_tile(limit as u32, 1, 6, bytes, false).0, 1);
+            assert_eq!(plan_tile(limit as u32 + 1, 1, 6, bytes, false).0, 3);
+        }
     }
 }

@@ -5,7 +5,7 @@
 //! and the live-copy guard never cross this boundary. The private leaf planner
 //! consumes this module's cursor limits without depending on node execution.
 
-mod plan;
+pub(in crate::engine) mod plan;
 
 use crate::engine::key::{self, Digit, Extract, Unsigned};
 use crate::engine::order::scan_varying_bits;

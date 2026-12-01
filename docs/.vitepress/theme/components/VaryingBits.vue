@@ -1,12 +1,16 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause -->
 <script setup lang="ts">
-import { computed, ref } from "vue";
-import { planDigits } from "../sim/digits";
+import { computed, onMounted, ref, shallowRef } from "vue";
+import { type Engine, loadEngine } from "../sim/engine";
+import wasmUrl from "../sim/tessera_trace.wasm?url";
 
-// `varying_key_bits` in block.rs: a bit varies if it is set in the union of
+// `scan_varying_bits` in order.rs: a bit varies if it is set in the union of
 // all keys but not in their intersection.
 const text = ref("0x1A40, 0x1A48, 0x1B40, 0x1A4C, 0x1B44");
 const BITS = 16;
+
+const engine = shallowRef<Engine | null>(null);
+onMounted(() => loadEngine(wasmUrl).then((e) => (engine.value = e), console.error));
 
 const keys = computed(() =>
   text.value
@@ -26,7 +30,17 @@ const count = computed(
       .split("")
       .filter((c) => c === "1").length,
 );
-const passes = computed(() => planDigits(BigInt(varying.value), 8, BITS).length);
+const passes = computed(() => {
+  if (varying.value === 0) return 0;
+  if (!engine.value) return 1;
+  let remaining = BigInt(varying.value);
+  let windows = 0;
+  while (remaining !== 0n) {
+    remaining &= ~engine.value.topWindow(remaining, 8)!.window;
+    windows++;
+  }
+  return windows;
+});
 const bitsOf = (v: number) => v.toString(2).padStart(BITS, "0").split("");
 const isVarying = (i: number) => ((varying.value >> (BITS - 1 - i)) & 1) === 1;
 </script>

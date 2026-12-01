@@ -8,11 +8,9 @@ Pull-request performance acceptance is governed by hosted PR paired benchmarks (
 
 <a id="operation-extension-experiment"></a>
 
-### 0.2 release surface and follow-ups
+### Post-0.2 follow-ups
 
-The [0.2 scope decision](docs/design/operation-extensions-proposal.md#release-surface-alignment) shipped in 0.2.0: full and cached-key sorting, optional Rayon full sorting and argsort (`par_argsort`, `par_argsort_by_key`), serial argsort, single-rank selection, and fixed-width keys including `bool`, `char`, `NonZero`, byte arrays and tuples up to 128 bits.
-
-Post-0.2 cleanup and capabilities (new capabilities require a concrete consumer and per-PR acceptance):
+New capabilities require a concrete consumer and per-PR acceptance:
 
 - **Parallel argsort at 10M:** compare whole `par_argsort` and `par_argsort_by_key` calls, including output allocation, against serial `argsort` and `par_sort` at 10M records in a focused local plan beyond the [hosted cases](docs/development/continuous-benchmarks.md#cases), with serial `argsort` regression checks.
 - Remove the revision benchmarks' use of the deprecated 0.1 `stable_*` names once no compared baseline needs them.
@@ -72,20 +70,13 @@ Current language differences:
 
 ## Benchmark tooling and investigations
 
-- Finish the [CI scaling proposal](docs/design/ci-scaling-proposal.md) (per-operation cross-implementation plans).
+- Add per-operation cross-implementation plans and release coverage (kept manual outside PR timing, which checks adapter builds and output verification only), and evaluate external opponents once approved as dependencies: Polars' stable `arg_sort` and NumPy's stable `argsort` for argsort, and ParlayLib's `counting_sort_inplace` for stable category partition with all offsets.
 - Calibrate a structural acceptance lane before relaxing the per-case timing rule ([rationale](docs/design/evidence.md#structural-acceptance-needs-calibration)).
 - Populate and validate manual opponent tracking runs on Bare Metal (`main-benchmarks.yml`), confirming timeout headroom (< 300 s per remote job), native runtime images, `glidesort-sqrt` scratch evidence and site rendering on the [implementation comparison](docs/benchmarks/implementations.md).
 - Size local paired session sample duration and prepared-memory cap from host RAM and 10M-record runtime; investigate benchmark build invalidation without weakening provenance.
 - Let the Rust comparison manifest own the expected memory-case inventory; evaluate one normalized worker request instead of parallel TS/Rust CLI rules; expose structured current-head performance summaries in `status`.
 - Validate the [optional local AOT CLI](docs/development/benchmarking.md#optional-local-aot-cli) beyond offline commands (real preparation, frozen binary identity, cleanup, interruption recovery). Keep direct Bun as default and in CI.
 - Add cold-cache experiments, more seeds/threshold cases and native-CPU placement controls for source A/B studies as needed.
-
-## Documentation figures
-
-The block-partition figure replays the engine through WebAssembly ([site guide](docs/development/docs-site.md#writing-pages)); next retire the remaining engine model:
-
-- Move `CountingPassDemo` from the frame slider in `StepControls` to structural navigation, then retire `StepControls`.
-- Replace `sim/digits.ts` (`KeySample::collect`, `plan_digits`, `top_window`) with engine events, and extend the trace to tile finishing where a figure needs it.
 
 ## Integrations
 

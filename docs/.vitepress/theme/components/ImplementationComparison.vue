@@ -7,6 +7,13 @@ import { type CurveChart, renderCurves } from "../../../../bench/plot/curves.ts"
 import { type RowChart, renderRows } from "../../../../bench/plot/rows.ts";
 import { formatBytes, ordinal, times } from "../../../../bench/report/format.ts";
 import { type ComparisonData, comparisonSchema } from "../../../../bench/tracking/result.ts";
+import {
+  BENCHMARK_DATA_URL,
+  fetchBenchmarkText,
+  formatDataError,
+  parseBenchmarkData,
+  REPOSITORY_URL,
+} from "../benchmarkData.ts";
 import { useFigureSelection } from "./figureSelection.ts";
 import { data as implementationChoices } from "./implementationChoices.data.ts";
 
@@ -15,7 +22,7 @@ const props = withDefaults(defineProps<{ view?: "overview" | "all"; source?: str
   view: "all",
   source:
     (import.meta.env.DEV && import.meta.env.VITE_COMPARISON_SOURCE) ||
-    "https://raw.githubusercontent.com/Yikai-Liao/tessera-order/benchmark-data/comparison.json",
+    `${BENCHMARK_DATA_URL}comparison.json`,
 });
 
 const data = shallowRef<ComparisonData | null>(null);
@@ -54,23 +61,14 @@ const cards = computed(() =>
 
 onMounted(async () => {
   window.addEventListener("keydown", clearOnEscape);
-  let response: Response;
   try {
-    response = await fetch(props.source, { cache: "no-cache" });
+    const text = await fetchBenchmarkText(props.source, "comparison data");
+    data.value = parseBenchmarkData(
+      () => comparisonSchema.parse(JSON.parse(text)),
+      "comparison data",
+    );
   } catch (cause) {
-    console.error("Implementation comparison:", cause);
-    error.value = "The comparison data could not be reached. Check the connection and reload.";
-    return;
-  }
-  if (!response.ok) {
-    error.value = `The comparison data could not be downloaded (HTTP ${response.status}).`;
-    return;
-  }
-  try {
-    data.value = comparisonSchema.parse(await response.json());
-  } catch (cause) {
-    console.error("Implementation comparison:", cause);
-    error.value = "The published comparison data has a format this page cannot read.";
+    error.value = formatDataError("Implementation comparison", cause, "comparison data");
   }
 });
 onUnmounted(() => window.removeEventListener("keydown", clearOnEscape));
@@ -152,7 +150,7 @@ function provenance(runs: Run[]) {
     text: `Latest run of each implementation on Bencher Intel v1 bare metal, ${span}${tessera ? "; Tessera at" : ""}`,
     tessera: tessera && {
       short: tessera.hash.slice(0, 7),
-      link: `https://github.com/Yikai-Liao/tessera-order/commit/${tessera.hash}`,
+      link: `${REPOSITORY_URL}/commit/${tessera.hash}`,
     },
     unmeasured: runs.filter((run) => !run.memory).map((run) => run.label),
   };

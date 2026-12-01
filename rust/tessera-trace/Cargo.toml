@@ -2,7 +2,7 @@
 name = "tessera-trace"
 version = "0.0.0"
 publish = false
-description = "WebAssembly build of Tessera's block partition for the documentation figures"
+description = "WebAssembly build of Tessera's figure trace and tile planner"
 edition = "2024"
 rust-version = "1.89"
 license = "BSD-2-Clause"

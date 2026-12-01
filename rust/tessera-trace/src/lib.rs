@@ -83,7 +83,35 @@ pub extern "C" fn partition(radix: usize, block_size: usize, divisor: u32) -> us
     })
 }
 
-/// Address of the event log [`partition`] wrote, valid until the next call.
+/// Writes `[shift, width, w0, w1, w2, w3]` for [`figures::top_window`] to [`events`].
+#[unsafe(no_mangle)]
+pub extern "C" fn top_window(lo: u64, hi: u64, width: u32) -> usize {
+    LOG.with(|log| {
+        let mut log = log.borrow_mut();
+        log.clear();
+        if let Some((s, w, m)) = figures::top_window(u128::from(lo) | (u128::from(hi) << 64), width)
+        {
+            log.extend([s, w, m as u32, (m >> 32) as u32, (m >> 64) as u32, (m >> 96) as u32]);
+        }
+        log.len()
+    })
+}
+
+/// Writes `[leaf_tag, shift, width, ...]` for [`figures::plan_tile`] to [`events`].
+#[unsafe(no_mangle)]
+pub extern "C" fn plan_tile(n: u32, lo: u64, hi: u64, w: u32, bytes: u32, simd: u32) -> usize {
+    let (leaf, digits) =
+        figures::plan_tile(n, u128::from(lo) | (u128::from(hi) << 64), w, bytes, simd != 0);
+    LOG.with(|log| {
+        let mut log = log.borrow_mut();
+        log.clear();
+        log.push(leaf);
+        log.extend(digits.into_iter().flatten());
+        log.len()
+    })
+}
+
+/// Address of the output buffer written by [`partition`], [`top_window`] or [`plan_tile`].
 #[unsafe(no_mangle)]
 pub extern "C" fn events() -> *const u32 {
     LOG.with(|log| log.borrow().as_ptr())

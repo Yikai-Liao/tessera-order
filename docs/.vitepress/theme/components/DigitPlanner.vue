@@ -1,19 +1,29 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause -->
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onMounted, ref, shallowRef } from "vue";
 import { bucketColor } from "../palette";
-import { chooseTileLeaf, type Digit, planDigits } from "../sim/digits";
+import { type Digit, type Engine, loadEngine } from "../sim/engine";
+import wasmUrl from "../sim/tessera_trace.wasm?url";
 
 const BITS = 32;
 const RECORDS = 8192;
+const RECORD_BYTES = 4;
 const varying = ref((1n << 32n) - 1n);
 const width = ref(14);
 const simdMsd = ref(true);
+
+const engine = shallowRef<Engine | null>(null);
+onMounted(() => loadEngine(wasmUrl).then((e) => (engine.value = e), console.error));
+
 const tileLeaf = computed(() =>
-  chooseTileLeaf(RECORDS, varying.value, width.value, BITS, 4, simdMsd.value),
+  engine.value
+    ? engine.value.chooseTileLeaf(RECORDS, varying.value, width.value, RECORD_BYTES, simdMsd.value)
+    : varying.value === 0n
+      ? "done"
+      : "msd",
 );
-const tileLeafLabel = computed(() =>
-  ({ done: "already ordered", insertion: "insertion sort", msd: "MSD", lsd: "LSD" })[tileLeaf.value],
+const tileLeafLabel = computed(
+  () => ({ done: "already ordered", insertion: "insertion sort", msd: "MSD", lsd: "LSD" })[tileLeaf.value],
 );
 const presets: [string, bigint][] = [
   ["all 32 bits", (1n << 32n) - 1n],
@@ -29,7 +39,7 @@ function toggle(bit: number) {
 const isSet = (bit: number) => ((varying.value >> BigInt(bit)) & 1n) === 1n;
 
 const plan = computed(() =>
-  planDigits(varying.value, width.value, BITS, RECORDS, simdMsd.value),
+  engine.value ? engine.value.planDigits(varying.value, width.value, RECORDS, simdMsd.value) : [],
 );
 const tileLeafReason = computed(() => {
   if (varying.value === 0n) return "No key bits vary, so no pass is needed.";

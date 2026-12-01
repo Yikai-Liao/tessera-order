@@ -149,18 +149,90 @@ test("toolchain pins stay synchronized with their single authorities", async () 
   const goMod = /^go (\d+\.\d+)$/m.exec(await readFile("go/tessera/go.mod", "utf8"))?.[1];
   assert.ok(goMod);
   assert.equal(/^go (\d+\.\d+)$/m.exec(await readFile("bench/go/go.mod", "utf8"))?.[1], goMod);
-  const workflows = (await readdir(".github/workflows")).filter((name) => name.endsWith(".yml"));
-  const goPins: string[] = [];
-  const goPinRe = /(?:go-version:\s*["']?(\d[^"'\s#]+)|GOTOOLCHAIN:\s*["']?go(\d[^"'\s#"]+))/g;
-  for (const path of ["bench/go.ts", ...workflows.map((name) => `.github/workflows/${name}`)])
-    for (const m of (await readFile(path, "utf8")).matchAll(goPinRe)) goPins.push(m[1] ?? m[2]);
-  assert.ok(goPins.length >= 6 && new Set(goPins).size === 1);
-  assert.match(goPins[0], new RegExp(`^${goMod.replace(".", "\\.")}\\.\\d+$`));
+  const workflows = Object.fromEntries(
+    await Promise.all(
+      (await readdir(".github/workflows"))
+        .filter((name) => name.endsWith(".yml"))
+        .sort()
+        .map(
+          async (name) =>
+            [
+              `.github/workflows/${name}`,
+              await readFile(`.github/workflows/${name}`, "utf8"),
+            ] as const,
+        ),
+    ),
+  );
+  const goTs = await readFile("bench/go.ts", "utf8");
+  const unquote = (raw: string) => raw.trim().replace(/^(["'])(.*)\1$/, "$2");
+  const normalizeGo = (raw: string) => unquote(raw).replace(/^go(?=\d)/, "");
+  const checkGoPins = (tsSource: string, ymlFiles: Record<string, string>) => {
+    const selections: string[] = [];
+    const tsPins = [...tsSource.matchAll(/\bGOTOOLCHAIN\s*:\s*(["'][^"']*["'])/g)].map((m) =>
+      normalizeGo(m[1]),
+    );
+    assert.ok(tsPins.length >= 1, "bench/go.ts must pin GOTOOLCHAIN");
+    selections.push(...tsPins);
+    for (const [path, text] of Object.entries(ymlFiles)) {
+      const envPins = [...text.matchAll(/^\s*GOTOOLCHAIN:\s*([^\n#]+)/gm)].map((m) =>
+        normalizeGo(m[1]),
+      );
+      selections.push(...envPins);
+      const setupSteps = [...text.matchAll(/^\s*-\s*uses:\s*actions\/setup-go@/gm)].length;
+      assert.equal(
+        /^\s*go-version-file:/m.test(text),
+        false,
+        `${path}: unexpected go-version-file`,
+      );
+      const versions = [...text.matchAll(/^\s*go-version:\s*([^\n#]+)/gm)].map((m) =>
+        unquote(m[1]),
+      );
+      assert.equal(versions.length, setupSteps, `${path}: every setup-go step needs go-version`);
+      for (const version of versions) {
+        if (/^\$\{\{\s*env\.GOTOOLCHAIN\s*\}\}$/.test(version)) {
+          assert.equal(envPins.length, 1, `${path}: ambiguous or missing env.GOTOOLCHAIN`);
+          selections.push(envPins[0]);
+        } else {
+          selections.push(normalizeGo(version));
+        }
+      }
+    }
+    assert.ok(selections.length >= 7 && new Set(selections).size === 1, `${selections}`);
+    assert.match(selections[0], new RegExp(`^${goMod.replace(".", "\\.")}\\.\\d+$`));
+  };
+  checkGoPins(goTs, workflows);
+  assert.throws(() =>
+    checkGoPins(goTs, {
+      ...workflows,
+      ".github/workflows/ci.yml": workflows[".github/workflows/ci.yml"].replace(
+        /go-version:\s*["'][^"']+["']/,
+        'go-version: "stable"',
+      ),
+    }),
+  );
+  assert.throws(() =>
+    checkGoPins(goTs, {
+      ...workflows,
+      ".github/workflows/go-ci.yml": workflows[".github/workflows/go-ci.yml"].replace(
+        /GOTOOLCHAIN:\s*\S+/,
+        "GOTOOLCHAIN: auto",
+      ),
+    }),
+  );
+  assert.throws(() =>
+    checkGoPins(goTs, {
+      ...workflows,
+      ".github/workflows/ci.yml": workflows[".github/workflows/ci.yml"].replace(
+        /^\s*go-version:.*$/m,
+        "",
+      ),
+    }),
+  );
 
   const pkg = JSON.parse(await readFile("package.json", "utf8")) as { packageManager: string };
   const bunVersion = /^bun@(.+)$/.exec(pkg.packageManager)?.[1];
   assert.ok(bunVersion);
-  const dco = await readFile(".github/workflows/dco.yml", "utf8");
+  const dco = workflows[".github/workflows/dco.yml"];
   assert.equal(/bun-version:\s*([^\s#]+)/.exec(dco)?.[1], bunVersion);
 });
 

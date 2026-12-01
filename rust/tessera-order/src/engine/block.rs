@@ -57,10 +57,10 @@ pub(crate) const MAX_RADIX_BITS: usize = 12;
 mod finish;
 #[cfg(feature = "rayon")]
 mod parallel;
-#[cfg(all(test, feature = "rayon"))]
-pub(crate) use parallel::partition_for_test;
 #[cfg(feature = "rayon")]
 pub(crate) use parallel::partition_parallel;
+#[cfg(all(test, feature = "rayon"))]
+pub(crate) use parallel::partition_sharded;
 
 /// Original input-block cursor and count of completed output blocks.
 struct ScatterPosition {
@@ -415,10 +415,6 @@ impl<'a, 'w, T> Partition<'a, 'w, T> {
     fn step<C: Classify<T>>(&mut self, classifier: C) -> C {
         assert!(!self.owns_recovery, "partition already scattered");
         self.begin_pass();
-        self.position = ScatterPosition {
-            input: 0,
-            output: 0,
-        };
         // Every table and initial writer exists before any record can move.
         self.owns_recovery = true;
         // Owning the classifier keeps its constants in the scatter's register

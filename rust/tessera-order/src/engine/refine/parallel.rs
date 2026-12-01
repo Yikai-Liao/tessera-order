@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::engine::key::{ByKey, RadixKey};
+use crate::engine::workspace::WorkspacePool;
 use rayon::prelude::*;
 
 /// The archived experiment did not reliably win at 512 KiB; keep 1 MiB as a
@@ -102,21 +103,19 @@ pub(crate) fn argsort<T: Sync, K: RadixKey>(
         rest = tail;
     }
     bands.push(rest);
+    let pool = WorkspacePool::new();
     bands.into_par_iter().for_each(|band| {
-        let (mut scratch, mut extract) = (Workspace::new(), indexed.clone());
-        let mut sorter = Sorter {
+        let mut scratch = pool.take();
+        Sorter {
             scratch: &mut scratch,
-            extractor: &mut extract,
+            extractor: &mut indexed.clone(),
             tile_len,
-        };
-        for ties in band.chunk_by_mut(|a, b| (*a >> index_bits) == (*b >> index_bits)) {
-            ties.iter_mut().for_each(|w| *w &= index_mask);
-            if ties.len() > 1 {
-                sorter.sort_child(ties, remaining, Requirement::All);
-            }
         }
+        .refine_ties(band, index_bits, remaining);
+        pool.put(scratch);
     });
-    let (mut scratch, mut extract) = (Workspace::new(), indexed);
+    let (mut scratch, mut extract) = (pool.take(), indexed);
+    drop(pool);
     for ties in huge {
         let (sub, done) = scan_varying_waves(ties, remaining, (), |_, slot| {
             *slot &= index_mask;
@@ -342,11 +341,7 @@ impl<T: Send, E: Extract<T> + Clone + Send + Sync> Sorter<'_, T, E> {
             usize::MAX
         };
         // Recycle scratch between finishers without holding the lock across user code.
-        let pool = std::sync::Mutex::new(Vec::<Workspace<T>>::new());
-        let lock = || {
-            pool.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        };
+        let pool = WorkspacePool::new();
         let extractor = &*self.extractor;
         let tile_len = self.tile_len;
         let visit = |bucket: usize, range: core::ops::Range<usize>, child: &mut [T]| {
@@ -365,14 +360,14 @@ impl<T: Send, E: Extract<T> + Clone + Send + Sync> Sorter<'_, T, E> {
             else {
                 return;
             };
-            let mut scratch = lock().pop().unwrap_or_else(Workspace::new);
+            let mut scratch = pool.take();
             Sorter::<T, E> {
                 scratch: &mut scratch,
                 extractor: &mut key,
                 tile_len: tile::finishing_capacity::<T>(child.len(), varying, tile_len),
             }
             .sort_node(child, varying, required);
-            lock().push(scratch);
+            pool.put(scratch);
         };
         let ends = block::partition_parallel(
             records,

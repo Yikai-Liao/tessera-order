@@ -246,48 +246,29 @@ fn rotated_runs_project_post_rotation_coordinates() {
 
 #[test]
 fn partial_child_failure_restores_records_and_releases_workspace() {
+    use crate::engine::unwind::{self, Drops, Tracked};
     let len = if cfg!(miri) { 97 } else { 193 };
-    use std::rc::Rc;
-    struct Owned {
-        key: u64,
-        id: usize,
-        text: String,
-        seen: Cell<bool>,
-        drops: Rc<Vec<Cell<usize>>>,
-    }
-    impl Drop for Owned {
-        fn drop(&mut self) {
-            assert_eq!(self.text, self.id.to_string());
-            self.drops[self.id].set(self.drops[self.id].get() + 1);
-        }
-    }
     for tile_len in [2, len / 3 * 2] {
         for changing in [false, true] {
-            let drops = Rc::new((0..len).map(|_| Cell::new(0)).collect::<Vec<_>>());
-            let mut records: Vec<_> = (0..len)
-                .map(|id| {
-                    let low = (id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 1;
-                    Owned {
-                        key: low | if id % 3 == 0 { 0 } else { 1 << 63 },
-                        id,
-                        text: id.to_string(),
-                        seen: Cell::new(false),
-                        drops: drops.clone(),
-                    }
-                })
-                .collect();
+            let (drops, mut records) = Drops::records(len, |id| {
+                let low = (id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 1;
+                (
+                    low | if id % 3 == 0 { 0 } else { 1 << 63 },
+                    Cell::new(false),
+                )
+            });
             let mut workspace = Workspace::new();
             let entered = Cell::new(false);
             let mut calls = 0u64;
-            let outcome = crate::engine::unwind::catch(|| {
-                let mut extractor = ByKey(|record: &Owned| {
+            let outcome = unwind::catch(|| {
+                let mut extractor = ByKey(|record: &Tracked<(u64, Cell<bool>)>| {
                     calls += 1;
-                    if record.seen.replace(true) {
+                    if record.value.1.replace(true) {
                         entered.set(true);
                         assert!(changing, "panic in requested child analysis");
                         return calls.wrapping_mul(0x9e37_79b9_7f4a_7c15);
                     }
-                    record.key
+                    record.value.0
                 });
                 Sorter::<_, _> {
                     scratch: &mut workspace,
@@ -306,35 +287,30 @@ fn partial_child_failure_restores_records_and_releases_workspace() {
             });
             assert!(entered.get(), "fixture never reached child analysis");
             assert_eq!(outcome.is_err(), !changing);
-            assert!(drops.iter().all(|count| count.get() == 0));
-            let mut ids: Vec<_> = records.iter().map(|record| record.id).collect();
-            ids.sort_unstable();
-            assert_eq!(ids, (0..len).collect::<Vec<_>>());
+            drops.assert_live(&records);
 
             // No movement state survives return or unwind. Reuse the same
             // capacity for an independent complete operation on these records.
             let mut expected: Vec<_> = records
                 .iter()
-                .map(|record| (record.key, record.id))
+                .map(|record| (record.value.0, record.id))
                 .collect();
             expected.sort_by_key(|record| record.0);
             Sorter {
                 scratch: &mut workspace,
-                extractor: &mut ByKey(|record: &Owned| record.key),
+                extractor: &mut ByKey(|record: &Tracked<(u64, Cell<bool>)>| record.value.0),
                 tile_len,
             }
             .sort_child(&mut records, u64::MAX as u128, Requirement::All);
             assert_eq!(
                 records
                     .iter()
-                    .map(|record| (record.key, record.id))
+                    .map(|record| (record.value.0, record.id))
                     .collect::<Vec<_>>(),
                 expected
             );
             drop(workspace);
-            assert!(drops.iter().all(|count| count.get() == 0));
-            drop(records);
-            assert!(drops.iter().all(|count| count.get() == 1));
+            drops.assert_dropped(records);
         }
     }
 }

@@ -3,6 +3,8 @@ name = "tessera-order-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2024"
+rust-version = "1.89"
+license = "BSD-2-Clause"
 
 [package.metadata]
 cargo-fuzz = true

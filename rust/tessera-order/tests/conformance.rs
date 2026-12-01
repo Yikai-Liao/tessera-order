@@ -46,14 +46,7 @@ fn integer_encodings() {
             let mut values: Vec<$ty> = (0..if cfg!(miri) { 80 } else { 5000 })
                 .map(|_| next(&mut state) as $ty).collect();
             values.extend([<$ty>::MIN, 0, <$ty>::MAX]);
-            let mut expected = values.clone();
-            expected.sort();
-            sort(&mut values);
-            assert_eq!(values, expected);
-            let mut descending: Vec<_> = values.into_iter().map(Reverse).collect();
-            sort(&mut descending);
-            expected.reverse();
-            assert_eq!(descending.into_iter().map(|x| x.0).collect::<Vec<_>>(), expected);
+            check_sort(&values);
         )*};
     }
     check!(

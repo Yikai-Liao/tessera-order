@@ -885,45 +885,24 @@ mod tests {
 
     #[test]
     fn changing_pivot_keeps_owned_records() {
-        use std::cell::{Cell, RefCell};
-        use std::rc::Rc;
-
-        struct Owned {
-            id: usize,
-            text: String,
-            key: Cell<u16>,
-            drops: Rc<RefCell<Vec<usize>>>,
-        }
-        impl Drop for Owned {
-            fn drop(&mut self) {
-                self.drops.borrow_mut().push(self.id);
-            }
-        }
+        use crate::engine::unwind::{Drops, Tracked};
 
         for greater in [false, true] {
             let len = if cfg!(miri) { 65 } else { 129 };
             let pivot = if greater { 0 } else { 0x1ff };
-            let drops = Rc::new(RefCell::new(Vec::new()));
-            let mut records: Vec<_> = (0..len)
-                .map(|id| Owned {
-                    id,
-                    text: format!("record {id}"),
-                    key: Cell::new(1),
-                    drops: drops.clone(),
-                })
-                .collect();
+            let (drops, mut records) = Drops::records(len, |_| Cell::new(1u16));
             let mut scratch = Workspace::new();
             let planning = Cell::new(true);
-            let mut extractor = ByKey(|record: &Owned| {
+            let mut extractor = ByKey(|record: &Tracked<Cell<u16>>| {
                 if planning.get() {
                     return pivot;
                 }
                 // Every record first enters the same outer band. Later keys
                 // differ only in the bit the equality split consumed, so
                 // continued sorting must leave their original order intact.
-                record.key.replace((record.id as u16 % 2) << 8)
+                record.value.replace((record.id as u16 % 2) << 8)
             });
-            let tile_len = tile_capacity::<Owned>(128);
+            let tile_len = tile_capacity::<Tracked<Cell<u16>>>(128);
             // Select the real equality plan, then change keys at its execution
             // boundary. No fixture needs to count probes, samples or scans.
             let plan = plan_node(&records, 0x1ff, tile_len, &mut extractor);
@@ -936,11 +915,10 @@ mod tests {
             }
             .execute_node(&mut records, 0x1ff, plan, Requirement::All);
 
-            assert!(drops.borrow().is_empty());
+            drops.assert_live(&records);
             for (id, record) in records.iter().enumerate() {
                 assert_eq!(record.id, id);
-                assert_eq!(record.text, format!("record {id}"));
-                assert_eq!(record.key.get(), (id as u16 % 2) << 8);
+                assert_eq!(record.value.get(), (id as u16 % 2) << 8);
             }
             // The owned records remain usable through another public key width.
             crate::sort_by_key(&mut records, |record| (record.id as u128) << 64);
@@ -950,9 +928,7 @@ mod tests {
                     .enumerate()
                     .all(|(id, record)| record.id == id)
             );
-            drop(records);
-            drops.borrow_mut().sort_unstable();
-            assert_eq!(*drops.borrow(), (0..len).collect::<Vec<_>>());
+            drops.assert_dropped(records);
         }
     }
 

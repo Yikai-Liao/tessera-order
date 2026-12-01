@@ -2,19 +2,22 @@
 
 #![no_main]
 
+use core::cmp::{Ordering, Reverse};
 use libfuzzer_sys::fuzz_target;
-use std::cmp::Reverse;
-use tessera_order::{sort, sort_by_key};
+use tessera_order::{
+    RadixKey, argsort, argsort_by_key, select_nth, select_nth_by_key, sort, sort_by_cached_key,
+    sort_by_key,
+};
 
 fuzz_target!(|data: &[u8]| check(data));
 
-/// Sorts records derived from `data` and compares them with the standard
-/// library's stable sort.
+/// Checks Tessera's ordering operations against independent standard-library
+/// comparators (`Ord::cmp` and `f64::total_cmp`).
 ///
-/// The first two bytes give the length, below 8,193, or one million when both
-/// are 255. Bytes 2 and 3 are unused, and the rest is the key material,
-/// repeated as needed. Each record carries its input index, so a comparison
-/// checks stability and that no record was lost or duplicated.
+/// Bytes `0..2` select a length below 8,193, or one million when both are 255.
+/// Bytes `2..4` select the rank for `select_nth` (and enable `argsort`,
+/// `select_nth` and `sort_by_cached_key` below one million records, keeping the
+/// 1M branch fast). Remaining bytes supply repeating key material.
 fn check(data: &[u8]) {
     if data.len() < 5 {
         return;
@@ -24,80 +27,112 @@ fn check(data: &[u8]) {
     } else {
         usize::from(u16::from_le_bytes([data[0], data[1]])) % 8193
     };
+    let selector = (len < 1_000_000).then(|| u16::from_le_bytes([data[2], data[3]]));
     let payload = &data[4..];
-    let input: Vec<(i8, usize)> = (0..len)
-        .map(|i| (payload[i % payload.len()] as i8, i))
-        .collect();
-    let mut expected = input.clone();
-    expected.sort_by_key(|record| record.0);
 
+    let bytes: Vec<i8> = (0..len).map(|i| payload[i % payload.len()] as i8).collect();
+    check_key(bytes.clone(), selector, Ord::cmp);
+    check_key(
+        bytes.iter().copied().map(Reverse).collect(),
+        selector,
+        Ord::cmp,
+    );
+
+    // Inconsistent keys may return any order, but must preserve every record.
+    let input: Vec<(i8, usize)> = bytes.into_iter().zip(0..len).collect();
     let mut actual = input.clone();
-    sort_by_key(&mut actual, |record| record.0);
-    // Stable sorting must preserve every record and the order of equal keys.
-    // mutant: ext/tessera-order-sort/src/rust/tessera-order/src/lib.rs:150 `values` -> `&mut []`
-    // input: unsorted
-    assert_eq!(actual, expected);
-
-    expected.sort_by_key(|record| Reverse(record.0));
-    actual = input.clone();
-    sort_by_key(&mut actual, |record| Reverse(record.0));
-    // Descending order must retain the original order of equal keys.
-    // mutant: ext/tessera-order-sort/src/rust/tessera-order/src/key.rs:198 `!self.0.encode()` -> `self.0.encode()`
-    // input: unsorted
-    assert_eq!(actual, expected);
-
-    let mut expected_keys: Vec<i8> = input.iter().map(|record| record.0).collect();
-    expected_keys.sort();
-    let mut keys: Vec<i8> = input.iter().map(|record| record.0).collect();
-    sort(&mut keys);
-    // Sorting keys directly must produce the same values as a reference sort.
-    // mutant: ext/tessera-order-sort/src/rust/tessera-order/src/lib.rs:104 `values` -> `&mut []`
-    // input: unsorted
-    assert_eq!(keys, expected_keys);
     let mut calls = 0u8;
-    actual = input.clone();
-    sort_by_key(&mut actual, |record| {
+    sort_by_key(&mut actual, |&(key, _)| {
         calls = calls.wrapping_add(1);
-        record.0.wrapping_add(calls as i8)
+        key.wrapping_add(calls as i8)
     });
-    actual.sort_by_key(|record| record.1);
-    // Even an inconsistent key function must leave every record intact.
-    // mutant: ext/tessera-order-sort/src/fuzz/fuzz_targets/sort.rs:78 `actual.sort_by_key` -> `actual[0] = actual[1]; actual.sort_by_key`
-    // input: unsorted
+    actual.sort_by_key(|&(_, id)| id);
     assert_eq!(actual, input);
 
-    let wide_input: Vec<(i128, usize)> = (0..len)
-        .map(|i| {
-            let bytes = std::array::from_fn(|j| payload[(i + j) % payload.len()]);
-            (i128::from_le_bytes(bytes), i)
-        })
+    let wide: Vec<i128> = (0..len)
+        .map(|i| i128::from_le_bytes(std::array::from_fn(|j| payload[(i + j) % payload.len()])))
         .collect();
-    let mut wide_expected = wide_input.clone();
-    wide_expected.sort_by_key(|record| record.0);
-    let mut wide_actual = wide_input;
-    sort_by_key(&mut wide_actual, |record| record.0);
-    // Wide signed keys must have stable numerical ordering.
-    // mutant: ext/tessera-order-sort/src/fuzz/fuzz_targets/sort.rs:93 `record.0` -> `Reverse(record.0)`
-    // input: unsorted
-    assert_eq!(wide_actual, wide_expected);
+    check_key(wide, selector, Ord::cmp);
 
-    let float_input: Vec<f64> = (0..len)
+    let tuples: Vec<(u16, u8)> = (0..len)
         .map(|i| {
-            let bytes = std::array::from_fn(|j| payload[(i + j) % payload.len()]);
-            f64::from_bits(u64::from_le_bytes(bytes))
+            let [a, b, c] = std::array::from_fn(|j| payload[(i + j) % payload.len()]);
+            (u16::from_le_bytes([a, b]), c)
         })
         .collect();
-    let mut float_expected = float_input.clone();
-    float_expected.sort_by(f64::total_cmp);
-    let mut float_actual = float_input;
-    sort(&mut float_actual);
-    // Float ordering follows total_cmp and preserves each value's bits.
-    // mutant: ext/tessera-order-sort/src/rust/tessera-order/src/key.rs:181 `!bits` -> `bits`
-    // input: float-special
-    assert!(
-        float_actual
-            .iter()
-            .map(|value| value.to_bits())
-            .eq(float_expected.iter().map(|value| value.to_bits()))
-    );
+    check_key(tuples, selector, Ord::cmp);
+
+    let floats: Vec<f64> = (0..len)
+        .map(|i| {
+            f64::from_bits(u64::from_le_bytes(std::array::from_fn(|j| {
+                payload[(i + j) % payload.len()]
+            })))
+        })
+        .collect();
+    check_key(floats, selector, f64::total_cmp);
+}
+
+fn check_key<K: RadixKey>(keys: Vec<K>, selector: Option<u16>, cmp: fn(&K, &K) -> Ordering) {
+    let len = keys.len();
+    let rows: Vec<(K, usize)> = keys.iter().copied().zip(0..len).collect();
+    let mut expected = rows.clone();
+    expected.sort_by(|(a, _), (b, _)| cmp(a, b));
+    let same_rows = |a: &[(K, usize)], b: &[(K, usize)]| {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|((ak, ai), (bk, bi))| ai == bi && cmp(ak, bk).is_eq())
+    };
+    let same_keys = |a: &[K], b: &[(K, usize)]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(ak, (bk, _))| cmp(ak, bk).is_eq())
+    };
+
+    let mut by_key = rows.clone();
+    sort_by_key(&mut by_key, |&(k, _)| k);
+    assert!(same_rows(&by_key, &expected));
+
+    let mut direct = keys.clone();
+    sort(&mut direct);
+    assert!(same_keys(&direct, &expected));
+
+    let Some(raw) = selector else {
+        return;
+    };
+
+    let mut cached = rows.clone();
+    let mut seen = 0usize;
+    sort_by_cached_key(&mut cached, |&(k, i)| {
+        assert_eq!(i, seen);
+        seen += 1;
+        k
+    });
+    assert_eq!(seen, if len < 2 { 0 } else { len });
+    assert!(same_rows(&cached, &expected));
+
+    let expected_indices: Vec<usize> = expected.iter().map(|&(_, i)| i).collect();
+    assert_eq!(argsort(&keys), expected_indices);
+    assert_eq!(argsort_by_key(&rows, |&(k, _)| k), expected_indices);
+
+    if len > 0 {
+        let rank = usize::from(raw) % len;
+        let pivot_row = expected[rank];
+
+        let mut direct_sel = keys;
+        let (before, nth, after) = select_nth(&mut direct_sel, rank);
+        assert!(cmp(nth, &pivot_row.0).is_eq());
+        assert!(before.iter().all(|k| cmp(k, &pivot_row.0).is_le()));
+        assert!(after.iter().all(|k| cmp(k, &pivot_row.0).is_ge()));
+        direct_sel.sort_by(cmp);
+        assert!(same_keys(&direct_sel, &expected));
+
+        let cmp_row =
+            |(ak, ai): &(K, usize), (bk, bi): &(K, usize)| cmp(ak, bk).then_with(|| ai.cmp(bi));
+        let mut keyed_sel = rows;
+        let (before, nth, after) = select_nth_by_key(&mut keyed_sel, rank, |&(k, _)| k);
+        assert!(cmp_row(nth, &pivot_row).is_eq());
+        assert!(before.iter().all(|row| cmp_row(row, &pivot_row).is_lt()));
+        assert!(after.iter().all(|row| cmp_row(row, &pivot_row).is_gt()));
+        keyed_sel.sort_by(|(a, _), (b, _)| cmp(a, b));
+        assert!(same_rows(&keyed_sel, &expected));
+    }
 }

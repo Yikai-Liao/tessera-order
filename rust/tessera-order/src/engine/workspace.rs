@@ -23,3 +23,28 @@ impl<T> Workspace<T> {
         }
     }
 }
+
+/// Invocation-local pool of reusable finisher workspaces for parallel tasks.
+/// Locks are never held across user callbacks, and the pool drops before
+/// deferred oversized child recursion.
+#[cfg(feature = "rayon")]
+pub(super) struct WorkspacePool<T>(std::sync::Mutex<alloc::vec::Vec<Workspace<T>>>);
+
+#[cfg(feature = "rayon")]
+impl<T> WorkspacePool<T> {
+    pub(super) fn new() -> Self {
+        Self(std::sync::Mutex::new(alloc::vec::Vec::new()))
+    }
+
+    pub(super) fn take(&self) -> Workspace<T> {
+        let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        pool.pop().unwrap_or_else(Workspace::new)
+    }
+
+    pub(super) fn put(&self, workspace: Workspace<T>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(workspace);
+    }
+}

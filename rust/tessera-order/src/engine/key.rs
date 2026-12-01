@@ -8,9 +8,11 @@
 //! selects the scan an insertion pass uses.
 
 use crate::engine::block::Classify;
+use crate::engine::portable_simd::SimdKey;
 use core::cmp::Reverse;
 use core::num::NonZero;
 use core::ops::{BitAnd, BitOrAssign, Not, Shl, Shr};
+use fearless_simd::Simd;
 
 /// A key type that Tessera can sort by.
 ///
@@ -64,7 +66,7 @@ use core::ops::{BitAnd, BitOrAssign, Not, Shl, Shr};
 /// let mut keys = [(0u128, 0u8)];
 /// tessera_order::sort(&mut keys);
 /// ```
-pub trait RadixKey: sealed::Sealed + Copy + Send + Sync {
+pub trait RadixKey: SimdKey + Copy + Send + Sync {
     #[doc(hidden)]
     type Encoded: Unsigned;
     #[doc(hidden)]
@@ -78,12 +80,6 @@ pub trait RadixKey: sealed::Sealed + Copy + Send + Sync {
     /// Inverts [`Self::encode`] bit for bit, including NaN payloads.
     #[doc(hidden)]
     fn decode(encoded: Self::Encoded) -> Self;
-}
-
-mod sealed {
-    /// Seals [`super::RadixKey`] so external crates cannot implement it.
-    pub trait Sealed: crate::engine::portable_simd::SimdKey {}
-    impl<T: crate::engine::portable_simd::SimdKey> Sealed for T {}
 }
 
 /// Sealed type-level encoded bit width (multiples of 8 up to 128) for packing
@@ -234,6 +230,15 @@ impl<K: RadixKey> RadixKey for Reverse<K> {
     }
 }
 
+macro_rules! scalar_simd {
+    ($($ty:ty),*) => {$( impl SimdKey for $ty { type Vec<S: Simd> = S::u64s; } )*};
+}
+scalar_simd!(bool, char, u128, i128);
+
+impl<A: SimdKey, B: SimdKey> SimdKey for (A, B) {
+    type Vec<S: Simd> = S::u64s;
+}
+
 impl<A: RadixKey, B: RadixKey> RadixKey for (A, B)
 where
     A::Width: SumWidth<B::Width>,
@@ -260,6 +265,10 @@ where
 
 macro_rules! tuple_keys {
     (@step [$($head:ident),+]; $last:ident $(, $rest:ident)*) => {
+        impl<$($head: SimdKey,)+ $last: SimdKey> SimdKey for ($($head,)+ $last) {
+            type Vec<S: Simd> = S::u64s;
+        }
+
         impl<$($head: RadixKey,)+ $last: RadixKey> RadixKey for ($($head,)+ $last)
         where
             ($($head,)+): RadixKey,
@@ -324,6 +333,7 @@ impl RadixKey for char {
 
 macro_rules! non_zero {
     ($($ty:ty),* $(,)?) => {$(
+        scalar_simd!(NonZero<$ty>);
         impl RadixKey for NonZero<$ty> {
             type Encoded = <$ty as RadixKey>::Encoded;
             type Width = <$ty as RadixKey>::Width;

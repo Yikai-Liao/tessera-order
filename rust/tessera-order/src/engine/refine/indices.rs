@@ -4,7 +4,7 @@
 
 use super::{Requirement, Sorter, bit_len, prepare, spans::SourceOrder, tile_capacity};
 use crate::engine::{
-    key::{ByKey, RadixKey, Unsigned},
+    key::{ByKey, Extract, RadixKey, Unsigned},
     thresholds::TILE_BYTES,
     workspace::Workspace,
 };
@@ -67,7 +67,6 @@ fn order_indices<T, K: RadixKey>(
     let digit_shift = bit_len(varying).saturating_sub(u8::BITS as usize).max(low);
     let lower = varying & ((1u128 << digit_shift) - 1);
     let index_bits = bit_len((len - 1) as u128);
-    let index_mask = usize::MAX >> (usize::BITS as usize - index_bits);
     // When a high-byte band averages at most one entry per next-byte value,
     // finish its short index list from source keys. Denser bands amortize
     // packing another prefix and decoding its ties.
@@ -116,15 +115,23 @@ fn order_indices<T, K: RadixKey>(
         if prefix_mask == 0 {
             sorter.sort_child(band, remaining, Requirement::All);
         } else {
-            for ties in band.chunk_by_mut(|a, b| *a >> index_bits == *b >> index_bits) {
-                for word in &mut *ties {
-                    *word &= index_mask;
-                }
-                sorter.sort_child(ties, remaining, Requirement::All);
-            }
+            sorter.refine_ties(band, index_bits, remaining);
         }
     }
     None
+}
+
+impl<E: Extract<usize>> Sorter<'_, usize, E> {
+    /// Unmasks packed `[prefix | source_index]` tie runs in place and refines
+    /// each tie group on the `remaining` lower key bits.
+    #[inline]
+    pub(super) fn refine_ties(&mut self, band: &mut [usize], bits: usize, remaining: u128) {
+        let mask = usize::MAX >> (usize::BITS as usize - bits);
+        for ties in band.chunk_by_mut(|a, b| *a >> bits == *b >> bits) {
+            ties.iter_mut().for_each(|w| *w &= mask);
+            self.sort_child(ties, remaining, Requirement::All);
+        }
+    }
 }
 
 /// Emit words into stable high-byte bands. Changed extractor results may

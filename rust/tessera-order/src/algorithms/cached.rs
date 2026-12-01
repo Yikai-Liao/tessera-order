@@ -87,15 +87,13 @@ where
     let low = varying.trailing_zeros() as usize;
     let width = bit_len(varying) - low;
     if width <= MAX_PARTITION_BUCKETS.ilog2() as usize {
-        let shift = <K::Encoded as Unsigned>::from_usize(low);
-        let mask = <K::Encoded as Unsigned>::from_usize((1 << width) - 1);
         // The distribution classifies each record exactly once, in input
         // order, so its `n`th call belongs to the `n`th cached key.
         let mut next = 0;
-        engine::distribute(values, width, |_: &T| {
-            let digit = (keys[next] >> shift) & mask;
+        engine::distribute(values, low, width, |_: &T| {
+            let key = keys[next];
             next += 1;
-            digit
+            key
         });
     } else {
         engine::order_by_cached_indices(values, keys);

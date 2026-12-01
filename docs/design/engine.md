@@ -30,9 +30,9 @@ The [Rust architecture policies](../development/ci.md#rust-architecture-policies
 | `../algorithms.rs` | Expose serial sort, argsort and selection through the engine operations | Their public contracts and key extractors |
 | `../algorithms/cached.rs` | Cache encoded keys, detect order and variation, and choose distribution or an index permutation | Complete distribution or sort, not their scratch or intermediate boundaries |
 | `../algorithms/parallel.rs` | Define the feature-gated parallel sorting and argsort APIs and their record and extractor bounds | Complete parallel sort and argsort, not their scheduling or ownership transfer |
-| `distribution.rs` | Stable finite-category distribution and its storage lifetime | Category keys in a bounded bit window; no returned boundaries |
+| `distribution.rs` | Stable finite-category distribution and its storage lifetime | Category keys in a bounded bit window at an explicit shift; no returned boundaries |
 | `refine.rs` | Selection bounds, rank projection, root preparation, default tile budget, candidate-bit progress and ordered refinement. Serial and parallel entries preserve actual variation and narrow a 128-bit key through one `KeyHalf` (`key.rs`) | Final band ranges and complete partition and finishing operations |
-| `workspace.rs` | Reusable tile and block capacity owned inside refinement | Capacity is reusable after restoration; no live movement state survives an operation |
+| `workspace.rs` | Reusable tile and block capacity and parallel finisher pooling | Capacity is reusable after restoration; no live movement state survives an operation |
 | `order.rs` | Scalar order and candidate-masked variation scans, stable insertion loops, independent of recursive execution | Extractors supply keys; direct-key callers supply a scan in their selected SIMD context |
 | `refine/plan.rs` | Bounded sampling and executable node partition decisions | Records, candidate variation and tile capacity go in; a node decision comes out |
 | `tile.rs`, `tile/plan.rs` | Capacity, complete leaf planning, scratch allocation, cached classification, counting passes and restoration | Finish a cursor-bounded slice; no raw pointer, cursor layout or guard crosses the boundary |
@@ -44,9 +44,9 @@ A change to sampled occupancy or a leaf estimate stays in planning and does not 
 
 ## Category distribution
 
-When the [cached keys](../../conformance/semantics.md#cached-keys) vary only within one distribution's bit window, their digits already determine final key order. `engine::distribute` bypasses ordered refinement and classifies each record exactly once in input order. That order lets `sort_by_cached_key` replay its cached digits by call count without calling the user's extractor again. Wider keys take the adapter's index-permutation path.
+When the [cached keys](../../conformance/semantics.md#cached-keys) vary only within one distribution's bit window, that window already determines final key order. `engine::distribute` bypasses ordered refinement and classifies each record's window at its bit offset once in input order, so `sort_by_cached_key` replays its cached keys by call count without calling the user's extractor again. Wider keys take the adapter's index-permutation path.
 
-A bounded tile uses `Scratch::distribute`: one counting pass with the existing cached-ID storage and restoration guard, without collecting per-bucket ends. A larger input uses `block::partition` and returns after every band retires. That shared operation still builds the ends and invokes a band finisher for full refinement; distribution discards the ends and supplies a no-op finisher. Neither path returns boundaries to the cached-key caller.
+A bounded tile uses `Scratch::counting_passes`: one counting pass with the existing cached-ID storage and restoration guard, discarding the cursor ends. A larger input uses `block::partition` and returns after every band retires. That shared operation still builds the ends and invokes a band finisher for full refinement; distribution discards the ends and supplies a no-op finisher. Neither path returns boundaries to the cached-key caller.
 
 ## Cost model
 

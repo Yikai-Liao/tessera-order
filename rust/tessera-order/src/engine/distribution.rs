@@ -5,10 +5,12 @@
 
 use super::{
     block,
-    key::{ByKey, KeyDigit, RadixKey},
+    key::{ByKey, Digit, KeyDigit, RadixKey},
     thresholds::TILE_BYTES,
     tile,
+    workspace::Workspace,
 };
+use core::mem::MaybeUninit;
 #[cfg(test)]
 mod tests;
 
@@ -25,29 +27,36 @@ pub(crate) const MAX_PARTITION_BUCKETS: usize = {
     limit
 };
 
-/// Stably moves at least two sized records into the `2^radix` categories that
-/// `category` assigns, evaluating it exactly once per record, in input order.
+/// Stably distributes at least two sized records by the `width`-bit window at
+/// `shift` of `category`, evaluating it once per record in input order.
 /// Cached-key sorting relies on that order to replay keys by call count.
 ///
-/// Keys must be below `2^radix`. An extractor panic propagates after every record
-/// is restored to `values`, in unspecified order.
+/// An extractor panic propagates after every record is restored to `values`,
+/// in unspecified order.
 pub(crate) fn distribute<T, K: RadixKey>(
     values: &mut [T],
-    radix: usize,
+    shift: usize,
+    width: usize,
     category: impl FnMut(&T) -> K,
 ) {
     // ByKey retains category IDs; direct-key scatter may evaluate the key again.
-    let mut extractor = ByKey(category);
+    let (mut extractor, mut workspace) = (ByKey(category), Workspace::new());
+    assert!((1..=MAX_PARTITION_BUCKETS.ilog2() as usize).contains(&width));
     debug_assert!(values.len() >= 2 && size_of::<T>() != 0);
-    debug_assert!(1 << radix <= MAX_PARTITION_BUCKETS);
     if values.len() <= tile::capacity::<T>(TILE_BYTES) {
-        tile::Scratch::new().distribute(values, radix, &mut extractor)
+        let mut counts = MaybeUninit::uninit();
+        workspace.tile.counting_passes(
+            values,
+            &[Digit { shift, width }],
+            &mut counts,
+            &mut extractor,
+        );
     } else {
         block::partition(
             values,
-            radix,
-            KeyDigit::new(&mut extractor, 0),
-            &mut block::Buffers::new(),
+            width,
+            KeyDigit::new(&mut extractor, shift),
+            &mut workspace.block,
             &mut |_, _, _, _| {},
         );
     }

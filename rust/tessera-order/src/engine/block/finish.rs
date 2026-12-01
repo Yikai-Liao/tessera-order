@@ -514,48 +514,33 @@ pub(super) fn complete_serial<'records, T>(
     core::mem::take(&mut completion.ends)
 }
 
-/// Completes all scattered partitions in the caller's pool and lends final
-/// bands. The completion guard restores pending bands after all jobs join.
+/// Completes all scattered partitions through the parallel source ledger,
+/// running bucket jobs in the caller's pool when `PARALLEL` is true or
+/// sequentially for Miri tests. The completion guard restores pending bands.
 ///
 /// # Safety
 ///
 /// The [`build_completion`] requirements hold.
 #[cfg(feature = "rayon")]
-pub(super) unsafe fn complete<'records, T: Send>(
-    input: *mut T,
-    input_len: usize,
-    partitions: &mut [Partition<'records, '_, T>],
-    visit: BucketVisit<'_, 'records, T>,
-) -> Vec<usize> {
-    use rayon::prelude::*;
-    // SAFETY: forwarded from the caller.
-    let mut completion = unsafe { build_completion::<T, Parallel>(input, input_len, partitions) };
-    completion
-        .buckets
-        .par_iter_mut()
-        .for_each(|bucket| bucket.finish(&completion.storage, Some(visit)));
-    core::mem::take(&mut completion.ends)
-}
-
-/// Completes scattered partitions sequentially for Miri tests that exercise
-/// the parallel ledger without spawning Rayon workers.
-///
-/// # Safety
-///
-/// The [`build_completion`] requirements hold.
-#[cfg(all(test, feature = "rayon"))]
-pub(super) unsafe fn complete_serial_for_test<'records, T: Send>(
+pub(super) unsafe fn complete<'records, const PARALLEL: bool, T: Send>(
     input: *mut T,
     input_len: usize,
     partitions: &mut [Partition<'records, '_, T>],
     visit: Option<BucketVisit<'_, 'records, T>>,
 ) -> Vec<usize> {
+    use rayon::prelude::*;
     // SAFETY: forwarded from the caller.
-    let mut completion = unsafe { build_completion::<T, Parallel>(input, input_len, partitions) };
-    for bucket in &mut completion.buckets {
-        bucket.finish(&completion.storage, visit);
+    let mut c = unsafe { build_completion::<T, Parallel>(input, input_len, partitions) };
+    if PARALLEL {
+        c.buckets
+            .par_iter_mut()
+            .for_each(|b| b.finish(&c.storage, visit));
+    } else {
+        c.buckets
+            .iter_mut()
+            .for_each(|b| b.finish(&c.storage, visit));
     }
-    core::mem::take(&mut completion.ends)
+    core::mem::take(&mut c.ends)
 }
 
 #[cfg(test)]
@@ -593,13 +578,11 @@ mod serial_tests {
 
 #[cfg(all(test, feature = "rayon"))]
 mod tests {
-    use super::super::parallel::partition_for_test;
+    use super::super::parallel::partition_sharded;
     use super::*;
     use crate::engine::key::{ByKey, Extract, KeyDigit};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use crate::engine::unwind::{Drops, Tracked};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn transfers_recycle_only_sources_outside_the_final_range() {
@@ -644,14 +627,13 @@ mod tests {
         shards: usize,
         finish: &(dyn Fn(&mut [T]) + Sync),
     ) {
-        partition_for_test(
+        partition_sharded::<{ !cfg!(miri) }, _, _>(
             records,
             3,
             KeyDigit::new(key, 5),
             &mut Buffers::new(),
             shards,
             block_size,
-            !cfg!(miri),
             Some(&|_, _, band| finish(band)),
         );
     }
@@ -676,14 +658,13 @@ mod tests {
                 ends.push(end);
             }
             let seen = Mutex::new([false; 8]);
-            let actual_ends = partition_for_test(
+            let actual_ends = partition_sharded::<{ !cfg!(miri) }, _, _>(
                 &mut records,
                 3,
                 KeyDigit::new(ByKey(|record: &(u32, String)| record.0), 5),
                 &mut Buffers::new(),
                 shards,
                 5,
-                !cfg!(miri),
                 Some(&|bucket, range, band| {
                     let start = if bucket == 0 { 0 } else { ends[bucket - 1] };
                     assert_eq!(range, start..ends[bucket]);
@@ -708,45 +689,24 @@ mod tests {
 
     #[test]
     fn callback_panic_keeps_owners() {
-        /// An owned payload whose destructor detects loss or duplication.
-        struct Owned {
-            key: u32,
-            id: usize,
-            text: String,
-            drops: Arc<Vec<AtomicUsize>>,
-        }
-        impl Drop for Owned {
-            fn drop(&mut self) {
-                assert_eq!(self.text, self.id.to_string());
-                self.drops[self.id].fetch_add(1, Ordering::Relaxed);
-            }
-        }
         for fail in [None, Some(0), Some(31), Some(96)] {
             let len = 97;
-            let drops = Arc::new((0..len).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
-            let mut records: Vec<_> = (0..len)
-                .map(|id| Owned {
-                    key: ((id * 7919 + 73) % 256) as u32,
-                    id,
-                    text: id.to_string(),
-                    drops: drops.clone(),
-                })
-                .collect();
+            let (drops, mut records) = Drops::records(len, |id| ((id * 7919 + 73) % 256) as u32);
             let mut expected: Vec<_> = records
                 .iter()
-                .map(|record| (record.key, record.id))
+                .map(|record| (record.value, record.id))
                 .collect();
             expected.sort_by_key(|record| record.0);
             let result = unwind::catch(|| {
                 finish_records(
                     &mut records,
-                    ByKey(|record: &Owned| record.key),
+                    ByKey(|record: &Tracked<u32>| record.value),
                     5,
                     3,
                     &|records| {
                         records.sort_by_key(|record| {
                             assert_ne!(Some(record.id), fail, "injected finishing panic");
-                            record.key
+                            record.value
                         })
                     },
                 )
@@ -756,17 +716,13 @@ mod tests {
                 assert_eq!(
                     records
                         .iter()
-                        .map(|record| (record.key, record.id))
+                        .map(|record| (record.value, record.id))
                         .collect::<Vec<_>>(),
                     expected
                 );
             }
-            let mut ids: Vec<_> = records.iter().map(|record| record.id).collect();
-            ids.sort_unstable();
-            assert_eq!(ids, (0..len).collect::<Vec<_>>());
-            assert!(drops.iter().all(|count| count.load(Ordering::Relaxed) == 0));
-            drop(records);
-            assert!(drops.iter().all(|count| count.load(Ordering::Relaxed) == 1));
+            drops.assert_live(&records);
+            drops.assert_dropped(records);
         }
     }
 
@@ -968,14 +924,13 @@ mod tests {
                     .map(|(id, value)| (((id * 7919 + 73) % 256) as u32, id, value))
                     .collect();
                 let result = unwind::catch(|| {
-                    partition_for_test(
+                    partition_sharded::<{ !cfg!(miri) }, _, _>(
                         &mut records,
                         3,
                         KeyDigit::new(ByKey(|record: &(u32, usize, &mut Cell<usize>)| record.0), 5),
                         &mut Buffers::new(),
                         shards,
                         block_size,
-                        !cfg!(miri),
                         Some(&|_, _, band| {
                             if !cfg!(miri) {
                                 let (a, b) = rayon::join(|| 13 * 7, || 13 * 7);
@@ -1015,34 +970,16 @@ mod tests {
     #[test]
     fn scheduler_panic_restores_owners() {
         use rayon::prelude::*;
-        struct Owned {
-            id: usize,
-            drops: Arc<Vec<AtomicUsize>>,
-            text: String,
-        }
-        impl Drop for Owned {
-            fn drop(&mut self) {
-                assert_eq!(self.text, self.id.to_string());
-                self.drops[self.id].fetch_add(1, Ordering::Relaxed);
-            }
-        }
         let len = if cfg!(miri) { 23 } else { 113 };
         for parallel in [false, !cfg!(miri)] {
-            let drops = Arc::new((0..len).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
-            let mut records: Vec<_> = (0..len)
-                .map(|id| Owned {
-                    id,
-                    drops: drops.clone(),
-                    text: id.to_string(),
-                })
-                .collect();
+            let (drops, mut records) = Drops::records(len, |_| ());
             let result = unwind::catch(|| {
                 let mut buffers = Buffers::new();
                 let input = records.as_mut_ptr();
                 // SAFETY: the shard borrows all records from their ancestor.
                 let records = unsafe { core::slice::from_raw_parts_mut(input, len) };
                 let mut sorter = Partition::new(records, 4, 3, &mut buffers);
-                let _ = sorter.step(|record: &Owned| record.id * 37 % 4);
+                let _ = sorter.step(|record: &Tracked| record.id * 37 % 4);
                 let mut shards = [sorter];
                 // SAFETY: one shard covers all records from their ancestor.
                 let mut completion =
@@ -1051,7 +988,7 @@ mod tests {
                 let run = |bucket: &mut Bucket| {
                     bucket.finish(
                         &completion.storage,
-                        None::<fn(usize, Range<usize>, &mut [Owned])>,
+                        None::<fn(usize, Range<usize>, &mut [Tracked])>,
                     );
                     assert_ne!(
                         completed.fetch_add(1, Ordering::Relaxed),
@@ -1066,12 +1003,8 @@ mod tests {
                 }
             });
             assert!(result.is_err());
-            let mut ids: Vec<_> = records.iter().map(|record| record.id).collect();
-            ids.sort_unstable();
-            assert_eq!(ids, (0..len).collect::<Vec<_>>());
-            assert!(drops.iter().all(|count| count.load(Ordering::Relaxed) == 0));
-            drop(records);
-            assert!(drops.iter().all(|count| count.load(Ordering::Relaxed) == 1));
+            drops.assert_live(&records);
+            drops.assert_dropped(records);
         }
     }
 }

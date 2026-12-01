@@ -4,8 +4,8 @@
 
 use super::*;
 use crate::engine::key::ByKey;
+use crate::engine::unwind::{Drops, Tracked};
 use std::cell::Cell;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn sort_group<T: Send, E: Extract<T> + Clone + Send>(records: &mut [T], extractor: E) {
@@ -269,38 +269,17 @@ fn partial_root_bands_keep_exclusive_records_and_recover() {
 
 #[test]
 fn owned_records_remain_stable() {
-    struct Row {
-        key: Cell<u64>,
-        id: String,
-        drops: Arc<AtomicUsize>,
-    }
-    impl Drop for Row {
-        fn drop(&mut self) {
-            self.drops.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    let drops = Arc::new(AtomicUsize::new(0));
-    let mut records: Vec<_> = [3_u64, 2, 3, 0, 7, 6, 7, 4]
-        .into_iter()
-        .enumerate()
-        .map(|(id, key)| Row {
-            key: Cell::new(key),
-            id: id.to_string(),
-            drops: drops.clone(),
-        })
-        .collect();
-    sort_group(&mut records, ByKey(&|row: &Row| row.key.get()));
-    assert_eq!(
-        records
-            .iter()
-            .map(|row| row.id.as_str())
-            .collect::<Vec<_>>(),
-        ["3", "1", "0", "2", "7", "5", "4", "6"]
+    let keys = [3_u64, 2, 3, 0, 7, 6, 7, 4];
+    let (drops, mut records) = Drops::records(keys.len(), |id| Cell::new(keys[id]));
+    sort_group(
+        &mut records,
+        ByKey(&|row: &Tracked<Cell<u64>>| row.value.get()),
     );
-    assert_eq!(drops.load(Ordering::Relaxed), 0);
-    drop(records);
-    assert_eq!(drops.load(Ordering::Relaxed), 8);
+    assert_eq!(
+        records.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [3, 1, 0, 2, 7, 5, 4, 6]
+    );
+    drops.assert_dropped(records);
 }
 
 #[test]
@@ -503,14 +482,13 @@ fn deferred_handoff_reuses_buffers_and_recovers() {
                 }
                 child.sort_by_key(|r| r.0);
             };
-            let ends = block::partition_for_test(
+            let ends = block::partition_sharded::<false, _, _>(
                 &mut records,
                 1,
                 KeyDigit::new(ext.clone(), 6),
                 &mut scratch.block,
                 2,
                 4,
-                false,
                 Some(&visit),
             );
             let deferred = &mut records[0..ends[0]];
@@ -525,14 +503,13 @@ fn deferred_handoff_reuses_buffers_and_recovers() {
                     );
                     child.sort_by_key(|r| r.0);
                 };
-            block::partition_for_test(
+            block::partition_sharded::<false, _, _>(
                 deferred,
                 2,
                 KeyDigit::new(ext, 2),
                 &mut scratch.block,
                 2,
                 4,
-                false,
                 Some(&child_visit),
             );
         }));

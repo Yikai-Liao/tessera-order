@@ -165,28 +165,6 @@ impl<T> Scratch<T> {
         }
     }
 
-    /// Distributes a tile by a validated category extractor in one cached pass.
-    /// No order/variation probe or recursive finishing evaluates it again.
-    pub(super) fn distribute<E: Extract<T>>(
-        &mut self,
-        records: &mut [T],
-        radix: usize,
-        extractor: &mut E,
-    ) {
-        assert!((1..=MAX_DIGIT_BUCKETS.ilog2() as usize).contains(&radix));
-        debug_assert!(records.len() <= MAX_TILE_RECORDS);
-        let mut counts = MaybeUninit::<[Cursor; MAX_DIGIT_BUCKETS]>::uninit();
-        self.counting_passes(
-            records,
-            &[Digit {
-                shift: 0,
-                width: radix,
-            }],
-            &mut counts,
-            extractor,
-        );
-    }
-
     /// Finishes a cursor-bounded child within `candidate`. Insertion-sized
     /// children skip the variation scan; node and tile partitions share this rule.
     pub(super) fn finish_child<E: Extract<T>>(
@@ -256,7 +234,7 @@ impl<T> Scratch<T> {
     // two-pass LSD retain their specialized control flow without extra spills.
     // Counter and placement evidence: docs/design/evidence.md#landed-with-open-losses.
     #[inline(always)]
-    fn counting_passes<E: Extract<T>>(
+    pub(super) fn counting_passes<E: Extract<T>>(
         &mut self,
         records: &mut [T],
         digits: &[Digit],

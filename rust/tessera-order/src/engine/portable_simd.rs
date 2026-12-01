@@ -33,11 +33,11 @@ const MSD_MIN_LANES: usize = 8;
 /// Native adjacent-pair comparison and encoded-order vector load/store for
 /// direct keys.
 ///
-/// `key::sealed::Sealed` seals [`RadixKey`] over this trait rather than
-/// exposing `SimdKey` directly as a supertrait. The kernels own traversal,
-/// mask aggregation and sorting networks. Each key owns only the backend's
-/// lane count and its total-order vector encoding. One lane denotes a scalar
-/// fallback, used by wide and tuple keys.
+/// Seals [`RadixKey`] as a hidden supertrait in this private module. The
+/// kernels own traversal, mask aggregation and sorting networks; each key
+/// owns only the backend's lane count and its total-order vector encoding.
+/// One lane denotes a scalar fallback, used by wide and tuple keys.
+#[doc(hidden)]
 pub trait SimdKey: Copy {
     /// Native integer vector holding encoded keys in total order; unused when
     /// [`Self::lanes`] is 1.
@@ -293,7 +293,7 @@ pub(crate) fn confirm_ascending<K: RadixKey>(values: &[K], previous: K::Encoded)
 }
 
 /// Offset of the first adjacent pair that descends in key order.
-pub(crate) fn first_inversion<K: RadixKey>(values: &[K]) -> Option<usize> {
+fn first_inversion<K: RadixKey>(values: &[K]) -> Option<usize> {
     dispatch!(Level::new(), simd => first_inversion_with(simd, values))
 }
 
@@ -460,35 +460,9 @@ macro_rules! float_key {
 }
 float_key!((f32, u32), (f64, u64));
 
-macro_rules! scalar_key {
-    (NonZero: $($ty:ty),* $(,)?) => { $(scalar_key!(core::num::NonZero<$ty>);)* };
-    (bytes: $($n:literal),* $(,)?) => { $(scalar_key!([u8; $n]);)* };
-    ($($ty:ty),* $(,)?) => {$(
-        impl SimdKey for $ty {
-            type Vec<S: Simd> = S::u64s;
-        }
-    )*};
+impl<const N: usize> SimdKey for [u8; N] {
+    type Vec<S: Simd> = S::u64s;
 }
-scalar_key!(bool, char, u128, i128);
-scalar_key!(NonZero: u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
-scalar_key!(bytes: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
-#[cfg(not(any(
-    target_pointer_width = "16",
-    target_pointer_width = "32",
-    target_pointer_width = "64"
-)))]
-scalar_key!(usize, isize);
-
-macro_rules! tuple_simd_key {
-    (@step [$($head:ident),+]; $last:ident $(, $rest:ident)*) => {
-        impl<$($head: SimdKey,)+ $last: SimdKey> SimdKey for ($($head,)+ $last) {
-            type Vec<S: Simd> = S::u64s;
-        }
-        tuple_simd_key!(@step [$($head,)+ $last]; $($rest),*);
-    };
-    (@step [$($head:ident),+];) => {};
-}
-tuple_simd_key!(@step [A]; B, C, D, E, F, G, H, I, J, K, L, M, N, O, P);
 
 impl<K: RadixKey> SimdKey for core::cmp::Reverse<K> {
     type Vec<S: Simd> = K::Vec<S>;
@@ -596,28 +570,20 @@ mod tests {
                         seed as $ty
                     }).collect();
                     values.sort();
-                    check_sorted_scans(values);
+                    check_sorted_scans(values.clone());
+                    check_sorted_scans(
+                        values.iter().rev().copied().map(core::cmp::Reverse).collect(),
+                    );
+                    check_sorted_scans(
+                        values
+                            .into_iter()
+                            .map(|key| core::cmp::Reverse(core::cmp::Reverse(key)))
+                            .collect(),
+                    );
                 }
             )*};
         }
         check!(
-            u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize
-        );
-        macro_rules! check_reverse {
-            ($($ty:ty),*) => {$(
-                for &length in lengths {
-                    let mut seed = 43u64;
-                    let mut values: Vec<$ty> = (0..length).map(|_| {
-                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                        seed as $ty
-                    }).collect();
-                    values.sort();
-                    check_sorted_scans(values.iter().rev().copied().map(core::cmp::Reverse).collect());
-                    check_sorted_scans(values.into_iter().map(|key| core::cmp::Reverse(core::cmp::Reverse(key))).collect());
-                }
-            )*};
-        }
-        check_reverse!(
             u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize
         );
     }

@@ -3,10 +3,9 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import { command } from "../../tools/process.ts";
-import { repositoryRoot, runTask } from "../../tools/tasks.ts";
 import { columnId } from "../catalog.ts";
-import { localImage, type TrackingBuild } from "./build.ts";
+import { command, repositoryRoot, runTask } from "../process.ts";
+import { actionsWorkflowUrl, localImage, type TrackingBuild } from "./build.ts";
 import { reportFailure } from "./failure.ts";
 import { columnSlug, trackingBranch, trackingColumn } from "./implementations.ts";
 import { JOB_TIMEOUT_S } from "./jobs.ts";
@@ -104,14 +103,14 @@ await reportFailure(`Track (${columnId(column)})`, `${out}.log`, () =>
       execution: column.execution,
       commit_time: build.commit_time,
       image,
-      workflow: `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}/attempts/${process.env.GITHUB_RUN_ATTEMPT}`,
+      workflow: actionsWorkflowUrl(),
       go: build.go,
       rustc: build.rustc,
       rustflags: build.rustflags,
       memory: build.memory,
       ...(build.native ? { native: build.native } : {}),
     });
-    await writeFile(join(out, run.time.slice(0, 7) + ".jsonl"), JSON.stringify(run) + "\n");
+    await writeFile(join(out, `${run.time.slice(0, 7)}.jsonl`), `${JSON.stringify(run)}\n`);
     return { column: columnId(column), hash: build.hash, jobs: jobs.length, image };
   }),
 );

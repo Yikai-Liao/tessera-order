@@ -2,16 +2,15 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { createTempDir } from "../test-git.ts";
 
 test("container cleanup finishes before failure or cancellation escapes", {
   skip: process.platform === "win32",
 }, async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "tessera-container-cleanup-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await createTempDir(t, "tessera-container-cleanup-");
   const calls = join(root, "calls");
   const removed = join(root, "removed");
   await writeFile(
@@ -36,7 +35,7 @@ if (args[0] === "run") {
   const script = `
     import { existsSync } from "node:fs";
     import { runCounterContainer } from ${JSON.stringify(new URL("./counters.ts", import.meta.url).href)};
-    import { CommandCancelledError } from ${JSON.stringify(new URL("../../tools/process.ts", import.meta.url).href)};
+    import { CommandCancelledError } from ${JSON.stringify(new URL("../process.ts", import.meta.url).href)};
     try { await runCounterContainer(["fixture-image"]); }
     catch (error) {
       console.error(error.message);

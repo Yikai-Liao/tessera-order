@@ -3,8 +3,6 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import { command } from "../../tools/process.ts";
-import { repositoryRoot, runTask } from "../../tools/tasks.ts";
 import {
   caseId,
   implementation,
@@ -15,6 +13,7 @@ import {
   SORT,
 } from "../catalog.ts";
 import { loadPlan, type Plan, parsePlan } from "../plan.ts";
+import { command, repositoryRoot, runTask } from "../process.ts";
 import { withComparisonWorkspace } from "../release.ts";
 import {
   benchmarkEnvironment,

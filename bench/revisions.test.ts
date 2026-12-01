@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parse } from "smol-toml";
-import { command } from "../tools/process.ts";
+import { command } from "./process.ts";
 import { prepareRevisions, verifyRevisionLock } from "./revisions.ts";
 import { sourceHash, withWorkspace } from "./workspace.ts";
 

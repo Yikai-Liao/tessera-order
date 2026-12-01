@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { copyFile, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { command } from "../../../tools/process.ts";
+import { command } from "../../process.ts";
 import { nativeSources, verifySources } from "./sources.ts";
 
 const root = dirname(fileURLToPath(import.meta.url));

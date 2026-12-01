@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { diffLines } from "diff";
-import { command } from "../tools/process.ts";
+import { command } from "./process.ts";
 import { copyLibraryRevision, copySnapshot, libraryDirectory, resolveCommit } from "./workspace.ts";
 
 export interface CodeChange {

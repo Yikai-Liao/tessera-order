@@ -3,8 +3,8 @@
 import { readFile } from "node:fs/promises";
 import { platform } from "node:os";
 import { basename, dirname } from "node:path";
-import { command, diagnostic } from "../../tools/process.ts";
 import { parseCriterionId, revisionSampling } from "../catalog.ts";
+import { command, diagnostic } from "../process.ts";
 import { type LocalRun, shardCases } from "./model.ts";
 
 /** Serial cases measured at once on a host reserved for four-thread cases. Each lane

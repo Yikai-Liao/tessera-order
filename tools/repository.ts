@@ -5,9 +5,9 @@ import { runTitleCheck } from "../.github/scripts/check_pr_title.ts";
 import { runDcoCheck } from "../.github/scripts/check-dco.ts";
 import { routeChanges } from "../.github/scripts/ci_changes.ts";
 import { readTagNotes, verifyGoRelease, verifyRustRelease } from "../.github/scripts/release.ts";
+import { repositoryRoot, resultDirectory, runTask } from "../bench/process.ts";
 import { checkImplementations } from "../bench/release.ts";
 import { fetchNative } from "../bench/rust/native/fetch.ts";
-import { repositoryRoot, resultDirectory, runTask } from "./tasks.ts";
 
 /** Register repository checks and native-source operations, not CI scheduling policy. */
 export function repositoryCommands(program: Command) {

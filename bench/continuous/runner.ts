@@ -2,8 +2,8 @@
 
 import { mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { command } from "../../tools/process.ts";
 import { continuous } from "../catalog.ts";
+import { command } from "../process.ts";
 import { type PairedSource, pairedBmf, readPaired, validateCloud } from "./paired.ts";
 
 export interface SubmissionOptions extends PairedSource {

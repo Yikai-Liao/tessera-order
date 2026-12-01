@@ -1,14 +1,22 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 import { resolve } from "node:path";
-import type { Command } from "commander";
+import { type Command, InvalidArgumentError } from "commander";
 import { CONTINUOUS_SHARDS, GO_CONTINUOUS_SHARDS } from "../bench/continuous/paired.ts";
 import { type SubmissionOptions, submitContinuous } from "../bench/continuous/runner.ts";
 import { readPrepared } from "../bench/local/model.ts";
 import { compareLocal, comparePrepared } from "../bench/local/runner.ts";
 import { loadPlan } from "../bench/plan.ts";
-import { parseLogicalCpu, parseShard } from "./options.ts";
-import { repositoryRoot, resultDirectory, runTask } from "./tasks.ts";
+import { repositoryRoot, resultDirectory, runTask } from "../bench/process.ts";
+import { parseLogicalCpu } from "./experiments.ts";
+
+/** Decode a complete-case partition; the runner owns inventory assignment. */
+export function parseShard(value: string) {
+  const match = /^([1-9]\d*)\/([1-9]\d*)$/.exec(value);
+  if (!match || Number(match[1]) > Number(match[2]) || Number(match[2]) > 64)
+    throw new InvalidArgumentError("expected index/count with 1 <= index <= count <= 64");
+  return { index: Number(match[1]), count: Number(match[2]) };
+}
 
 export function hostedMatrix(cases: number, cap: number) {
   const count = Math.min(cases, cap);

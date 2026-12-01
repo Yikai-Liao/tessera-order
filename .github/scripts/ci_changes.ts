@@ -2,12 +2,12 @@
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, appendFile } from "node:fs/promises";
+import { appendFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
-const LANES = ["rust", "cpp", "go", "comparison", "benchmark", "benchmark_go", "docs"] as const;
+const LANES = ["rust", "go", "comparison", "benchmark", "benchmark_go", "docs"] as const;
 type Lane = (typeof LANES)[number];
 
 const PLAN_THRESHOLDS = /^rust\/tessera-order\/src\/engine\/thresholds\.rs$/;
@@ -20,7 +20,10 @@ const PLAN_THRESHOLDS = /^rust\/tessera-order\/src\/engine\/thresholds\.rs$/;
  */
 const ROUTES: [RegExp, Lane[]][] = [
   // Repository metadata that no automatic lane reads. `fuzz/` is outside the Cargo workspace.
-  [/^(\.github\/(ISSUE_TEMPLATE\/|pull_request_template\.md$|dependabot\.yml$)|fuzz\/)/, []],
+  [
+    /^(\.editorconfig$|\.github\/(ISSUE_TEMPLATE\/|pull_request_template\.md$|dependabot\.yml$)|fuzz\/)/,
+    [],
+  ],
   [PLAN_THRESHOLDS, ["rust", "benchmark", "benchmark_go", "docs"]],
   // The comparison worker imports this module through its local replace directive.
   [/^go\/tessera\//, ["go", "comparison", "benchmark_go"]],
@@ -33,12 +36,12 @@ const ROUTES: [RegExp, Lane[]][] = [
   [/^(docs\/|assets\/)|\.md$/, ["docs"]],
   // These workflows run independently of the automatic build/test pipeline.
   [
-    /^\.github\/workflows\/(dco|pr-title|release|rust-release|cpp-release|go-release|bench-diagnostics|main-benchmarks)\.yml$/,
+    /^(\.github\/workflows\/(dco|pr-title|release|rust-release|go-release|bench-diagnostics|main-benchmarks)\.yml$|\.github\/actions\/push-benchmark-data\/)/,
     [],
   ],
-  // Tests exercise the engine but are not the code that PR measurements compare.
+  // Tests and package metadata exercise Rust checks without changing PR measurements.
   [
-    /^rust\/[^/]+\/(tests\/|LICENSE$)|^(rustfmt\.toml|\.github\/workflows\/rust-ci\.yml|\.github\/actions\/rust-test\/|\.github\/miri-nextest\.toml$)/,
+    /^rust\/[^/]+\/(tests\/|LICENSE$)|^(LICENSE$|rustfmt\.toml$|\.github\/(workflows\/rust-ci\.yml$|actions\/rust-test\/|miri-nextest\.toml$))/,
     ["rust"],
   ],
   // The figures replay the library through this WebAssembly crate.
@@ -49,10 +52,6 @@ const ROUTES: [RegExp, Lane[]][] = [
   [
     /^\.cargo\/|^(Cargo\.toml|Cargo\.lock|rust-toolchain(\.toml)?)$/,
     ["rust", "comparison", "benchmark", "benchmark_go"],
-  ],
-  [
-    /^(cpp\/|bench\/cpp\/)|^(CMakeLists\.txt|CMakePresets\.json|\.github\/workflows\/cpp-ci\.yml)$/,
-    ["cpp"],
   ],
   [/^\.github\/scripts\/install_native_tools\.sh$/, ["comparison"]],
   [/^bench\/plot\//, ["docs"]],
@@ -99,7 +98,6 @@ const lanesOf = (path: string) => ROUTES.find(([pattern]) => pattern.test(path))
 export function select(paths: string[]) {
   const selected = {
     rust: false,
-    cpp: false,
     go: false,
     comparison: false,
     benchmark: false,
@@ -266,14 +264,6 @@ export async function routeChanges(
   },
 ) {
   const paths = changedPaths(base, head);
-  const present = async (path: string) => {
-    try {
-      await access(path);
-      return true;
-    } catch {
-      return false;
-    }
-  };
   const selected = paths === null ? select(["unknown"]) : select(paths);
   const reused =
     reuseFrom && base && paths !== null
@@ -282,7 +272,6 @@ export async function routeChanges(
   const result = {
     ...selected,
     ...reused?.lanes,
-    cpp_present: await present("cpp/CMakeLists.txt"),
     record: reused?.record ?? "[]",
     benchmark_reused: reused?.benchmark_reused ?? "",
     benchmark_go_reused: reused?.benchmark_go_reused ?? "",

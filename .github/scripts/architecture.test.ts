@@ -2,12 +2,19 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { checkRepository, checkRustSource } from "./check-architecture.ts";
+import {
+  checkGoSource,
+  checkLicenseHeader,
+  checkRepository,
+  checkRustSource,
+  checkSymlinks,
+  checkTypeScriptGraph,
+} from "./check-architecture.ts";
 
 const src = "rust/tessera-order/src";
 const engine = `${src}/engine`;
@@ -15,18 +22,19 @@ const facade = `${engine}/mod.rs`;
 const workspace = `${engine}/workspace.rs`;
 
 function rejects(path: string, rule: string, sources: string[]) {
-  for (const source of sources) {
-    const diagnostics = checkRustSource(path, source);
+  for (const source of sources)
     assert.ok(
-      diagnostics.some(
-        (message) => message.startsWith(`${path}:`) && message.includes(`[${rule}]`),
+      checkRustSource(path, source).some(
+        (m) => m.startsWith(`${path}:`) && m.includes(`[${rule}]`),
       ),
       source,
     );
-  }
 }
 
-test("the repository satisfies the Rust architecture policies", async () => {
+const accepts = (path: string, source: string) =>
+  assert.deepEqual(checkRustSource(path, source), []);
+
+test("the repository satisfies the architecture policies", async () => {
   assert.deepEqual(await checkRepository(), []);
 });
 
@@ -57,18 +65,18 @@ test("the CLI checks untracked Rust source and skips deleted and ignored files",
 
 test("the facade keeps modules private and names each export", () => {
   rejects(`${src}/lib.rs`, "engine-boundary", ["pub mod engine;", "pub(crate) mod r#engine;"]);
-  const alternateFacade = `${src}/engine.rs`;
-  rejects(alternateFacade, "engine-boundary", ["pub(crate) mod block;", "use super::algorithms;"]);
+  rejects(`${src}/engine.rs`, "engine-boundary", [
+    "pub(crate) mod block;",
+    "use super::algorithms;",
+  ]);
   rejects(facade, "engine-boundary", [
     "pub(crate) mod block;",
     "pub(crate) use self::tile::*;",
     "pub(crate) fn storage() {}",
   ]);
-  assert.deepEqual(
-    checkRustSource(
-      facade,
-      `
-    pub(in crate::engine) mod block;
+  accepts(
+    facade,
+    `pub(in crate::engine) mod block;
     pub(self) mod tile;
     pub mod thresholds;
     pub use key::RadixKey;
@@ -76,10 +84,7 @@ test("the facade keeps modules private and names each export", () => {
     #[cfg(feature = "rayon")]
     pub(crate) use refine::parallel::sort as par_sort;
     #[cfg(feature = "trace")]
-    pub use trace::{Event, partition as trace_partition};
-  `,
-    ),
-    [],
+    pub use trace::{Event, partition as trace_partition};`,
   );
 });
 
@@ -104,19 +109,14 @@ test("engine code cannot refer to adapters or import the crate root", () => {
     "use super::super::{self as root};",
     "use crate::*;",
   ]);
-  assert.deepEqual(
-    checkRustSource(
-      `${engine}/tile/plan.rs`,
-      `
-    use ::std::ops;
+  accepts(
+    `${engine}/tile/plan.rs`,
+    `use ::std::ops;
     use super::super::key::Direct;
     use crate::engine::{Direct as Extractor, key};
     mod nested { use super::super::*; }
     // use crate::algorithms::sort;
-    const NOTE: &str = "crate::algorithms::sort()";
-  `,
-    ),
-    [],
+    const NOTE: &str = "crate::algorithms::sort()";`,
   );
 });
 
@@ -125,44 +125,23 @@ test("only the engine's top-level Workspace declaration is checked", () => {
     "pub(crate) struct Workspace<T> { block: T }",
     "pub struct r#Workspace<T>(T);",
   ]);
-  const localWorkspace = `
-    mod nested {
-      pub(crate) struct Workspace;
-      impl Workspace {
-        pub(crate) fn unrelated() {}
-      }
-    }
-  `;
-  assert.deepEqual(checkRustSource(`${engine}/refine.rs`, localWorkspace), []);
-  assert.deepEqual(
-    checkRustSource(
-      workspace,
-      `
-      pub(in crate::engine) struct Workspace<T> { pub(super) block: T }
-      ${localWorkspace}
-    `,
-    ),
-    [],
-  );
+  const local =
+    "mod nested { pub(crate) struct Workspace; impl Workspace { pub(crate) fn f() {} } }";
+  accepts(`${engine}/refine.rs`, local);
+  accepts(workspace, `pub(in crate::engine) struct Workspace<T> { pub(super) block: T }\n${local}`);
 });
 
 test("safety-lint exceptions can attach to a block's direct tail expression", () => {
   const path = `${engine}/block.rs`;
-  for (const reason of ["reason", "r#reason"]) {
-    assert.deepEqual(
-      checkRustSource(
-        path,
-        `
-      unsafe fn read_tail(p: *const u32) -> u32 {
+  for (const reason of ["reason", "r#reason"])
+    accepts(
+      path,
+      `unsafe fn read_tail(p: *const u32) -> u32 {
         #[allow(unsafe_op_in_unsafe_fn, ${reason} = "caller guarantees readability")]
         p.read()
         // The comment does not change the tail expression.
-      }
-    `,
-      ),
-      [],
+      }`,
     );
-  }
   rejects(path, "safety-lint-scope", [
     "unsafe fn f(p: *const u32) -> u32 { #[allow(unsafe_op_in_unsafe_fn)] p.read() }",
     'fn f() { #[allow(unsafe_op_in_unsafe_fn, reason = "local")] const VALUE: u32 = 1; }',
@@ -184,11 +163,9 @@ test("safety-lint exceptions need a reason and a function or statement scope", (
     '#[allow(clippy::undocumented_unsafe_blocks, reason = r#" "#)] fn f() {}',
     "#[expect(clippy::missing_safety_doc)] unsafe fn f() {}",
   ]);
-  assert.deepEqual(
-    checkRustSource(
-      path,
-      `
-    #![cfg_attr(not(feature = "trace"), allow(dead_code, unreachable_pub))]
+  accepts(
+    path,
+    `#![cfg_attr(not(feature = "trace"), allow(dead_code, unreachable_pub))]
     #[allow(missing_docs, reason = "the variants are documented")]
     enum Event { Done }
     #[cfg_attr(unix, expect(clippy::missing_safety_doc, reason = r#"private fixture"#))]
@@ -200,9 +177,80 @@ test("safety-lint exceptions need a reason and a function or statement scope", (
     #[allow(dead_code, reason = "contains warnings and allow(clippy::all)")]
     fn f() {}
     // #![allow(warnings)]
-    const NOTE: &str = "#[allow(clippy::all)]";
-  `,
-    ),
-    [],
+    const NOTE: &str = "#[allow(clippy::all)]";`,
   );
+});
+
+test("Go policies enforce stdlib/engine imports, portable SIMD and unsafe.Sizeof", () => {
+  const goPkg = "github.com/Yikai-Liao/tessera-order/go/tessera";
+  const goEng = `${goPkg}/internal/engine`;
+  const goBad = (p: string, r: string, c: string) =>
+    assert.ok(checkGoSource(p, `package p\n${c}`).some((d) => d.includes(`[${r}]`)));
+  const goOk = (p: string, c: string) => assert.deepEqual(checkGoSource(p, c), []);
+  goBad("go/tessera/tessera.go", "go-boundary", 'import "github.com/x/y"');
+  goBad("go/tessera/tessera.go", "go-boundary", 'import "./local"');
+  goBad("go/tessera/internal/engine/order.go", "go-boundary", `import "${goPkg}"`);
+  goBad("go/tessera/internal/engine/order_test.go", "go-boundary", `import "${goPkg}"`);
+  goBad("go/tessera/internal/engine/simd.go", "go-simd", 'import "simd/archsimd"');
+  goBad("go/tessera/simd_test.go", "go-simd", 'import "simd/archsimd"');
+  goBad("go/tessera/keys.go", "go-unsafe", 'import "unsafe"\nvar _ = unsafe.Pointer(nil)');
+  goBad("go/tessera/keys_test.go", "go-unsafe", 'import u "unsafe"\nvar _ = u.Sizeof(0)');
+  goBad("go/tessera/keys.go", "go-unsafe", "//go:linkname f runtime.f\nfunc f()");
+  goOk(
+    "go/tessera/keys.go",
+    `package tessera\nimport ("slices"; "${goEng}"; "unsafe")\n// unsafe.Pointer //go:linkname\nconst s = "unsafe.Slice"\nvar n = unsafe.Sizeof(0)\n`,
+  );
+  goOk("go/tessera/keys_test.go", `package t\nimport "${goPkg}"`);
+  goOk("bench/go/adapters.go", `package m\nimport ("${goPkg}"; "github.com/x/y")`);
+});
+
+test("TypeScript policies enforce cycle-free runtime imports, plot isolation and bootstrap bounds", () => {
+  const tsMap = (f: Record<string, string>) => checkTypeScriptGraph(new Map(Object.entries(f)));
+  const tsBad = (r: string, f: Record<string, string>) =>
+    assert.ok(tsMap(f).some((d) => d.includes(`[${r}]`)));
+  const tsOk = (f: Record<string, string>) => assert.deepEqual(tsMap(f), []);
+  tsBad("ts-cycle", { "bench/a.ts": 'import "./b.ts";', "bench/b.ts": 'export * from "./a.ts";' });
+  tsOk({
+    "bench/a.ts": 'import type { B } from "./b.ts"; export const a = 1;',
+    "bench/b.ts": 'import { a } from "./a.ts"; export type B = typeof a;',
+  });
+  for (const bad of ["node:fs", "fs/promises", "../catalog.ts", "../../tools/x.ts", ".github/x"])
+    tsBad("plot-boundary", { "bench/plot/curves.ts": `import "${bad}";` });
+  tsOk({
+    "bench/plot/curves.ts": 'import * as Plot from "@observablehq/plot"; import "./theme.ts";',
+    "bench/plot/theme.ts": "export const t = 1;",
+    "bench/plot/curves.test.ts": 'import "node:test"; import "../catalog.ts";',
+  });
+  for (const script of ["ci_changes", "check-dco", "verify_dependabot", "check_pr_title"])
+    for (const bad of ["@actions/github", "fs", "../../tools/index.ts", "../other.ts"])
+      tsBad("bootstrap-boundary", { [`.github/scripts/${script}.ts`]: `import "${bad}";` });
+  tsOk({ ".github/scripts/check-dco.ts": 'import "node:path"; import "./verify_dependabot.ts";' });
+});
+
+test("license headers, Clausecker notices and canonical symlinks are enforced", async (t) => {
+  const spdx = "// SPDX-License-Identifier: BSD-2-Clause\n";
+  assert.equal(checkLicenseHeader("tools/x.ts", "export const x = 1;\n").length, 1);
+  assert.equal(checkLicenseHeader("tools/x.ts", `export const x = 1;\n${spdx}`).length, 1);
+  assert.deepEqual(checkLicenseHeader("tools/x.ts", `#!/usr/bin/env bun\n${spdx}`), []);
+  for (const block of [`${engine}/block.rs`, "go/tessera/internal/engine/block.go"]) {
+    const fake = `${spdx}const s = "Copyright (c) Clausecker";`;
+    assert.equal(checkLicenseHeader(block, fake).length, 1);
+    assert.deepEqual(checkLicenseHeader(block, `${spdx}// Copyright (c) 2026 Clausecker\n`), []);
+  }
+  const root = await mkdtemp(join(tmpdir(), "tessera-symlinks-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, "go"), { recursive: true });
+  await mkdir(join(root, "rust/tessera-order"), { recursive: true });
+  assert.equal((await checkSymlinks(root)).length, 4);
+  await symlink("AGENTS.md", join(root, "CLAUDE.md"));
+  await symlink("AGENTS.md", join(root, "go/CLAUDE.md"));
+  await symlink("../../README.md", join(root, "rust/tessera-order/README.md"));
+  await symlink("../../LICENSE", join(root, "rust/tessera-order/LICENSE"));
+  assert.deepEqual(await checkSymlinks(root), []);
+  await rm(join(root, "CLAUDE.md"));
+  await writeFile(join(root, "CLAUDE.md"), "regular file");
+  assert.equal((await checkSymlinks(root)).length, 1);
+  await rm(join(root, "CLAUDE.md"));
+  await symlink("README.md", join(root, "CLAUDE.md"));
+  assert.equal((await checkSymlinks(root)).length, 1);
 });

@@ -9,10 +9,6 @@ on:
 permissions:
   contents: read
 
-env:
-  # Whether the benchmark report publishes its check; reuse of measurement depends on it.
-  PUBLISH: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
-
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -27,14 +23,13 @@ jobs:
       actions: read
     outputs:
       rust: ${{ steps.changes.outputs.rust }}
-      cpp: ${{ steps.changes.outputs.cpp }}
-      cpp_present: ${{ steps.changes.outputs.cpp_present }}
       go: ${{ steps.changes.outputs.go }}
       comparison: ${{ steps.changes.outputs.comparison }}
       benchmark: ${{ steps.changes.outputs.benchmark }}
       benchmark_go: ${{ steps.changes.outputs.benchmark_go }}
       benchmark_go_reused: ${{ steps.changes.outputs.benchmark_go_reused }}
       docs: ${{ steps.changes.outputs.docs }}
+      publish: ${{ steps.changes.outputs.publish }}
       record: ${{ steps.changes.outputs.record }}
       benchmark_reused: ${{ steps.changes.outputs.benchmark_reused }}
     steps:
@@ -48,18 +43,17 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Whether the benchmark report publishes its check; reuse of measurement depends on it.
+          PUBLISH: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
           # A PR run tests its merge commit and may reuse lanes verified on identical inputs.
           TESTED: ${{ github.event_name == 'pull_request' && github.sha || '' }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
+          echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
           bun .github/scripts/ci_changes.ts --base "$BASE" --head "$HEAD" --out "$GITHUB_OUTPUT" \
             ${TESTED:+--reuse "$TESTED"}
-      - name: Explain deferred C++ checks
-        if: steps.changes.outputs.cpp == 'true' && steps.changes.outputs.cpp_present != 'true'
-        run: echo 'C++ is planned; checks activate when cpp/CMakeLists.txt is added.' >> "$GITHUB_STEP_SUMMARY"
 
-
-  # Repository-wide formatting, tooling checks and Rust source policies.
+  # Repository-wide formatting, tooling checks and source policies.
   # The lint and language jobs run in parallel.
   lint:
     runs-on: ubuntu-latest
@@ -77,11 +71,6 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     uses: ./.github/workflows/rust-ci.yml
-
-  cpp:
-    needs: changes
-    if: needs.changes.outputs.cpp == 'true' && needs.changes.outputs.cpp_present == 'true'
-    uses: ./.github/workflows/cpp-ci.yml
 
   go:
     needs: changes
@@ -102,7 +91,7 @@ jobs:
   # on any failure or cancellation.
   ci-ok:
     if: always()
-    needs: [changes, lint, rust, cpp, go, docs, comparison, registry-msvc, benchmark-rust, benchmark-go]
+    needs: [changes, lint, rust, go, docs, comparison, registry-msvc, benchmark-rust, benchmark-go]
     runs-on: ubuntu-latest
     steps:
       - env:
@@ -225,7 +214,7 @@ jobs:
     uses: ./.github/workflows/pr-benchmarks.yml
     with:
       language: rust
-      publish: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
+      publish: ${{ needs.changes.outputs.publish == 'true' }}
       reused-from: ${{ needs.changes.outputs.benchmark_reused }}
     permissions:
       contents: write
@@ -240,7 +229,7 @@ jobs:
     uses: ./.github/workflows/pr-benchmarks.yml
     with:
       language: go
-      publish: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
+      publish: ${{ needs.changes.outputs.publish == 'true' }}
       reused-from: ${{ needs.changes.outputs.benchmark_go_reused }}
     permissions:
       contents: write

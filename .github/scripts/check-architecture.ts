@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 import { execFileSync } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { lstat, readFile, readlink } from "node:fs/promises";
+import { builtinModules } from "node:module";
+import { dirname, join, posix } from "node:path";
 import rust from "@ast-grep/lang-rust";
-import { parse, registerDynamicLanguage, type SgNode } from "@ast-grep/napi";
+import { Lang, parse, registerDynamicLanguage, type SgNode } from "@ast-grep/napi";
 
 registerDynamicLanguage({ rust });
 
 const sourceRoot = "rust/tessera-order/src";
 const engineRoot = `${sourceRoot}/engine`;
+const goModule = "github.com/Yikai-Liao/tessera-order/go/tessera";
+const goEngine = `${goModule}/internal/engine`;
 
 const safetyLints = new Set([
   "clippy::missing_safety_doc",
@@ -29,10 +33,23 @@ const localLintScopes = new Set([
   "function_signature_item",
   "let_declaration",
 ]);
+const bootstrapNames = ["ci_changes", "check-dco", "verify_dependabot", "check_pr_title"];
+const bootstrapScripts = new Set(bootstrapNames.map((name) => `.github/scripts/${name}.ts`));
+const nodeBuiltins = new Set(builtinModules.map((name) => name.replace(/^node:/, "")));
+const leadingComments =
+  /^(?:\uFEFF)?(?:#![^\n]*\n)?(?:\s*(?:\/\/[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/))*/;
+const clauseckerFiles = new Set([`${engineRoot}/block.rs`, "go/tessera/internal/engine/block.go"]);
+const clauseckerComment =
+  /\/\/[^\n]*Copyright \(c\)[^\n]*Clausecker|\/\*[\s\S]*?Copyright \(c\)[\s\S]*?Clausecker[\s\S]*?\*\//;
+const canonicalSymlinks: [string, string][] = [
+  ["CLAUDE.md", "AGENTS.md"],
+  ["go/CLAUDE.md", "AGENTS.md"],
+  ["rust/tessera-order/README.md", "../../README.md"],
+  ["rust/tessera-order/LICENSE", "../../LICENSE"],
+];
 
-function isComment(node: SgNode): boolean {
-  return node.kind() === "line_comment" || node.kind() === "block_comment";
-}
+const isComment = (node: SgNode) =>
+  node.kind() === "line_comment" || node.kind() === "block_comment";
 
 function syntaxText(node: SgNode): string {
   if (isComment(node)) return "";
@@ -52,22 +69,16 @@ function usePaths(node: SgNode): string[] {
         .flatMap(usePaths);
     case "scoped_use_list": {
       const prefix = node.field("path");
-      return usePaths(node.field("list")!).map(
-        (path) => `${prefix ? syntaxText(prefix) : ""}::${path}`,
-      );
+      return usePaths(node.field("list")!).map((p) => `${prefix ? syntaxText(prefix) : ""}::${p}`);
     }
     default:
       return [syntaxText(node)];
   }
 }
 
-function inlineModuleDepth(node: SgNode): number {
-  return node.ancestors().filter((parent) => parent.kind() === "mod_item").length;
-}
-
 function usesAdapters(node: SgNode, path: string, moduleDepth: number): boolean {
   const parts = path.split("::");
-  if (parts.at(-1) === "self" && parts.length > 1) parts.pop(); // grouped self import
+  if (parts.at(-1) === "self" && parts.length > 1) parts.pop();
   const anchor = parts[0];
   let rootIndex = 1;
   if (anchor !== "crate") {
@@ -75,7 +86,8 @@ function usesAdapters(node: SgNode, path: string, moduleDepth: number): boolean 
     rootIndex = anchor === "self" ? 1 : 0;
     const firstParent = rootIndex;
     while (parts[rootIndex] === "super") rootIndex += 1;
-    if (rootIndex - firstParent !== moduleDepth + inlineModuleDepth(node)) return false;
+    const inlineDepth = node.ancestors().filter((parent) => parent.kind() === "mod_item").length;
+    if (rootIndex - firstParent !== moduleDepth + inlineDepth) return false;
   }
   const fromRoot = parts[rootIndex];
   return fromRoot === undefined || fromRoot === "*" || fromRoot === "algorithms";
@@ -98,20 +110,13 @@ function attributeArguments(tree: SgNode): SgNode[][] {
   return args;
 }
 
-// cfg_attr's first argument is its predicate. The rest are attributes,
-// including further cfg_attr lists. Strings and unrelated attributes stay opaque.
+// cfg_attr's first argument is its predicate; the rest are attributes, including nested cfg_attr.
 function lintSuppressions(tokens: SgNode[]): SgNode[][][] {
   const [name, tree] = tokens;
   if (tree?.kind() !== "token_tree") return [];
-  switch (syntaxText(name)) {
-    case "allow":
-    case "expect":
-      return [attributeArguments(tree)];
-    case "cfg_attr":
-      return attributeArguments(tree).slice(1).flatMap(lintSuppressions);
-    default:
-      return [];
-  }
+  const head = syntaxText(name);
+  if (head === "allow" || head === "expect") return [attributeArguments(tree)];
+  return head === "cfg_attr" ? attributeArguments(tree).slice(1).flatMap(lintSuppressions) : [];
 }
 
 function hasReason(args: SgNode[][]): boolean {
@@ -121,9 +126,7 @@ function hasReason(args: SgNode[][]): boolean {
       syntaxText(name) === "reason" &&
       equals?.kind() === "=" &&
       (value?.kind() === "string_literal" || value?.kind() === "raw_string_literal") &&
-      value
-        .namedChildren()
-        .some((child) => child.kind() === "string_content" && child.text().trim()),
+      value.namedChildren().some((c) => c.kind() === "string_content" && c.text().trim()),
   );
 }
 
@@ -134,15 +137,13 @@ function hasLocalLintScope(attribute: SgNode): boolean {
     .filter((node) => node.isNamed() && !isComment(node) && node.kind() !== "attribute_item");
   if (!target) return false;
   const kind = String(target.kind());
-  if (localLintScopes.has(kind)) return true;
-
-  // The parser represents a block tail as a bare expression sibling.
-  // A final declaration is still an item, even without a semicolon.
+  // A block tail is a bare expression sibling; a final declaration remains an item.
   return (
-    attribute.parent()?.kind() === "block" &&
-    !following &&
-    kind !== "ERROR" &&
-    !/_(item|declaration|definition|statement)$/.test(kind)
+    localLintScopes.has(kind) ||
+    (attribute.parent()?.kind() === "block" &&
+      !following &&
+      kind !== "ERROR" &&
+      !/_(item|declaration|definition|statement)$/.test(kind))
   );
 }
 
@@ -158,63 +159,45 @@ export function checkRustSource(path: string, source: string): string[] {
   };
 
   if (path === `${sourceRoot}/lib.rs`) {
-    for (const item of root.namedChildren()) {
+    for (const item of root.namedChildren())
       if (
         item.kind() === "mod_item" &&
         syntaxText(item.field("name")!) === "engine" &&
         !privateVisibility.has(visibility(item))
-      ) {
+      )
         report(item, "engine-boundary", "Keep the engine module private to the library.");
-      }
-    }
   }
 
   if (facade) {
     for (const item of root.namedChildren()) {
       if (facadePrivateVisibility.has(visibility(item))) continue;
       if (item.kind() === "use_declaration") {
-        for (const origin of usePaths(item.field("argument")!)) {
-          if (origin.endsWith("*")) {
+        for (const origin of usePaths(item.field("argument")!))
+          if (origin.endsWith("*"))
             report(item, "engine-boundary", `Name each engine export instead of ${origin}.`);
-          }
-        }
       } else if (item.kind() !== "mod_item" || syntaxText(item.field("name")!) !== "thresholds") {
-        report(
-          item,
-          "engine-boundary",
-          "Keep engine modules private and expose reviewed operations through the facade.",
-        );
+        report(item, "engine-boundary", "Keep engine modules private and expose via the facade.");
       }
     }
   }
 
   if (path === `${engineRoot}/workspace.rs`) {
-    for (const item of root.namedChildren()) {
+    for (const item of root.namedChildren())
       if (
         item.kind() === "struct_item" &&
         syntaxText(item.field("name")!) === "Workspace" &&
         visibility(item) !== "pub(incrate::engine)"
-      ) {
+      )
         report(item, "engine-boundary", "Scope the Workspace type to crate::engine.");
-      }
-    }
   }
 
   if (engine) {
-    const moduleDepth = path
+    const depth = path
       .slice(sourceRoot.length + 1)
       .replace(/\/mod\.rs$/, "")
       .split("/").length;
-    const paths = root.findAll({
-      rule: {
-        any: [
-          { kind: "use_declaration" },
-          { kind: "scoped_identifier" },
-          { kind: "scoped_type_identifier" },
-        ],
-      },
-    });
-    for (const node of paths) {
+    const kinds = ["use_declaration", "scoped_identifier", "scoped_type_identifier"];
+    for (const node of root.findAll({ rule: { any: kinds.map((kind) => ({ kind })) } })) {
       const isUse = node.kind() === "use_declaration";
       const parentKind = node.parent()?.kind();
       if (
@@ -224,69 +207,244 @@ export function checkRustSource(path: string, source: string): string[] {
           node.ancestors().some((parent) => parent.kind() === "use_declaration"))
       )
         continue;
-      const references = isUse ? usePaths(node.field("argument")!) : [syntaxText(node)];
-      if (references.some((reference) => usesAdapters(node, reference, moduleDepth))) {
-        report(
-          node,
-          "engine-boundary",
-          "Do not depend on the algorithm adapters or import the whole crate.",
-        );
-      }
+      const refs = isUse ? usePaths(node.field("argument")!) : [syntaxText(node)];
+      if (refs.some((ref) => usesAdapters(node, ref, depth)))
+        report(node, "engine-boundary", "Do not use algorithm adapters or import the crate root.");
     }
   }
 
-  const attributes = root.findAll({
-    rule: { any: [{ kind: "attribute_item" }, { kind: "inner_attribute_item" }] },
-  });
-  for (const node of attributes) {
+  const attrKinds = [{ kind: "attribute_item" }, { kind: "inner_attribute_item" }];
+  for (const node of root.findAll({ rule: { any: attrKinds } })) {
     const attribute = node.namedChildren().find((child) => child.kind() === "attribute")!;
-    const suppressions = lintSuppressions(
-      attribute.children().filter((child) => !isComment(child)),
-    );
-    for (const args of suppressions) {
+    for (const args of lintSuppressions(attribute.children().filter((c) => !isComment(c)))) {
       const names = args.map((arg) => arg.map(syntaxText).join(""));
       const group = names.find((name) => broadLintGroups.has(name));
-      if (group) {
-        report(
-          node,
-          "safety-lint-scope",
-          `Name the individual lint instead of suppressing ${group}.`,
-        );
-      }
-      if (
-        names.some((name) => safetyLints.has(name)) &&
-        (!hasLocalLintScope(node) || !hasReason(args))
-      ) {
-        report(
-          node,
-          "safety-lint-scope",
-          "Safety-lint exceptions require a specific function, statement or block tail expression and a nonempty reason.",
-        );
-      }
+      if (group)
+        report(node, "safety-lint-scope", `Name individual lints instead of suppressing ${group}.`);
+      if (names.some((n) => safetyLints.has(n)) && (!hasLocalLintScope(node) || !hasReason(args)))
+        report(node, "safety-lint-scope", "Safety-lint exceptions need local scope and a reason.");
     }
   }
   return [...diagnostics];
 }
 
-export async function checkRepository(): Promise<string[]> {
-  const paths = execFileSync(
-    "git",
-    ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", `${sourceRoot}/*.rs`],
-    { encoding: "utf8" },
+/** Check Go module dependencies, portable SIMD rules and unsafe restrictions. */
+export function checkGoSource(path: string, source: string): string[] {
+  const diagnostics = new Set<string>();
+  const inGo = path.startsWith("go/");
+  const inTessera = path.startsWith("go/tessera/");
+  const inEngine = path.startsWith("go/tessera/internal/engine/");
+  const at = (index: number) => {
+    const lines = source.slice(0, index).split("\n");
+    return `${path}:${lines.length}:${lines.at(-1)!.length + 1}`;
+  };
+  const uncommented = source.replace(
+    /\/\/[^\n]*|\/\*[\s\S]*?\*\/|`[^`]*`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g,
+    (m, offset: number) => {
+      if (inTessera && /^\/\/go:linkname(?:\s|$)/.test(m))
+        diagnostics.add(`${at(offset)} [go-unsafe] Do not use //go:linkname.`);
+      return m.startsWith("//") || m.startsWith("/*") ? m.replace(/[^\n]/g, " ") : m;
+    },
+  );
+  const code = uncommented.replace(
+    /`[^`]*`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\bimport\s*(?:\(([^)]*)\)|([^\n;]+))/g,
+    (m, group: string | undefined, single: string | undefined, offset: number) => {
+      const body = group ?? single;
+      if (body !== undefined) {
+        const base = offset + m.indexOf(body);
+        for (const spec of body.matchAll(/(?:^|[;\n])\s*([^\s"`]+)?\s*("([^"]*)"|`([^`]*)`)/g)) {
+          const [, alias, , quoted, raw] = spec;
+          const target = raw ?? (JSON.parse(`"${quoted}"`) as string);
+          const pos = at(base + spec.index!);
+          if (inGo && (target === "simd/archsimd" || target.startsWith("simd/archsimd/")))
+            diagnostics.add(`${pos} [go-simd] Use portable simd instead of simd/archsimd.`);
+          const badEngineImport =
+            target === goModule ||
+            (target.startsWith(`${goModule}/`) &&
+              target !== goEngine &&
+              !target.startsWith(`${goEngine}/`));
+          if (inEngine && badEngineImport)
+            diagnostics.add(`${pos} [go-boundary] Engine packages must not import ${goModule}.`);
+          else if (
+            inTessera &&
+            !path.endsWith("_test.go") &&
+            target.split("/")[0].includes(".") &&
+            target !== goEngine
+          )
+            diagnostics.add(`${pos} [go-boundary] Import only Go stdlib or ${goEngine}.`);
+          if (inTessera && target === "unsafe" && alias)
+            diagnostics.add(`${pos} [go-unsafe] Do not alias or dot-import unsafe.`);
+        }
+      }
+      return m.replace(/[^\n]/g, " ");
+    },
+  );
+  if (inTessera) {
+    for (const m of code.matchAll(/(?<!\.\s*)\bunsafe\s*\.\s*([A-Za-z_]\w*)/g))
+      if (m[1] !== "Sizeof")
+        diagnostics.add(`${at(m.index!)} [go-unsafe] Only unsafe.Sizeof is permitted.`);
+  }
+  return [...diagnostics];
+}
+
+function isTypeOnlyImport(node: SgNode): boolean {
+  if (node.children().some((c) => c.kind() === "type")) return true;
+  const clause = node.children().find((c) => /^(import|export)_clause$/.test(String(c.kind())));
+  if (
+    !clause ||
+    clause.children().some((c) => c.kind() === "identifier" || c.kind() === "namespace_import")
   )
+    return false;
+  const specs = clause.findAll({
+    rule: { any: [{ kind: "import_specifier" }, { kind: "export_specifier" }] },
+  });
+  return specs.length > 0 && specs.every((s) => s.children().some((c) => c.kind() === "type"));
+}
+
+function tsImports(source: string) {
+  const any = [
+    { kind: "import_statement" },
+    { kind: "export_statement" },
+    { kind: "call_expression" },
+  ];
+  const out: { specifier: string; runtime: boolean; loc: string }[] = [];
+  for (const node of parse(Lang.TypeScript, source).root().findAll({ rule: { any } })) {
+    const { line, column } = node.range().start;
+    const loc = `${line + 1}:${column + 1}`;
+    if (node.kind() === "call_expression") {
+      const fn = node.field("function");
+      const arg = node.field("arguments")?.namedChildren()[0];
+      if ((fn?.kind() !== "import" && fn?.text() !== "require") || arg?.kind() !== "string")
+        continue;
+      const inType = node
+        .ancestors()
+        .some((a) => /type_alias|interface|type_annotation/.test(String(a.kind())));
+      out.push({ specifier: arg.text().slice(1, -1), runtime: !inType, loc });
+    } else {
+      const str = node.field("source");
+      if (str)
+        out.push({ specifier: str.text().slice(1, -1), runtime: !isTypeOnlyImport(node), loc });
+    }
+  }
+  return out;
+}
+
+/** Check TypeScript boundaries (plot isolation, bootstrap scripts) and runtime import cycles. */
+export function checkTypeScriptGraph(files: ReadonlyMap<string, string>): string[] {
+  const diagnostics = new Set<string>();
+  const parsed = new Map(
+    [...files].sort(([a], [b]) => a.localeCompare(b)).map(([p, src]) => [p, tsImports(src)]),
+  );
+  const bootstrap = new Set([...bootstrapScripts].filter((p) => parsed.has(p)));
+  for (const path of bootstrap)
+    for (const { specifier } of parsed.get(path) ?? []) {
+      const resolved = posix.normalize(posix.join(posix.dirname(path), specifier));
+      if (specifier.startsWith("./") && parsed.has(resolved)) bootstrap.add(resolved);
+    }
+  const edges = new Map<string, { target: string; loc: string }[]>();
+  for (const [path, imports] of parsed) {
+    const dir = posix.dirname(path);
+    const local: { target: string; loc: string }[] = [];
+    for (const { specifier, runtime, loc } of imports) {
+      if (path.startsWith("bench/plot/") && !path.endsWith(".test.ts")) {
+        const ok = specifier.startsWith("./")
+          ? posix.normalize(posix.join(dir, specifier)).startsWith("bench/plot/")
+          : !/^([./]|node:|bun:|(bench|tools|\.github)(\/|$))/.test(specifier) &&
+            !nodeBuiltins.has(specifier.split("/")[0]);
+        if (!ok) diagnostics.add(`${path}:${loc} [plot-boundary] Disallowed import ${specifier}.`);
+      }
+      if (bootstrap.has(path)) {
+        const sibling =
+          specifier.startsWith("./") &&
+          /^\.github\/scripts\/[^/]+\.ts$/.test(posix.normalize(posix.join(dir, specifier)));
+        if (!specifier.startsWith("node:") && !sibling)
+          diagnostics.add(`${path}:${loc} [bootstrap-boundary] Disallowed import ${specifier}.`);
+      }
+      // Type-only imports are erased before evaluation; check runtime edges for cycles.
+      if (runtime && specifier.startsWith(".")) {
+        const base = posix.normalize(posix.join(dir, specifier));
+        const target = [base, `${base}.ts`, `${base}/index.ts`].find((c) => files.has(c));
+        if (target) local.push({ target, loc });
+      }
+    }
+    edges.set(path, local);
+  }
+  const state = new Map<string, 1 | 2>();
+  const seen = new Set<string>();
+  const visit = (node: string, stack: string[]) => {
+    state.set(node, 1);
+    for (const { target, loc } of edges.get(node) ?? []) {
+      if (state.get(target) === 1) {
+        const ring = stack.slice(stack.indexOf(target));
+        const i = ring.indexOf([...ring].sort()[0]);
+        const key = [...ring.slice(i), ...ring.slice(0, i)].join(" -> ");
+        if (!seen.has(key)) {
+          seen.add(key);
+          diagnostics.add(
+            `${node}:${loc} [ts-cycle] Circular import ${ring.join(" -> ")} -> ${target}.`,
+          );
+        }
+      } else if (!state.has(target)) visit(target, [...stack, target]);
+    }
+    state.set(node, 2);
+  };
+  for (const path of edges.keys()) if (!state.has(path)) visit(path, [path]);
+  return [...diagnostics];
+}
+
+/** Check leading SPDX headers and upstream Clausecker copyright notices. */
+export function checkLicenseHeader(path: string, source: string): string[] {
+  const out: string[] = [];
+  if (!leadingComments.exec(source)![0].includes("SPDX-License-Identifier: BSD-2-Clause"))
+    out.push(`${path}:1:1 [license-header] Missing leading SPDX-License-Identifier: BSD-2-Clause.`);
+  if (clauseckerFiles.has(path) && !clauseckerComment.test(source))
+    out.push(`${path}:1:1 [license-header] Retain Clausecker's copyright notice.`);
+  return out;
+}
+
+/** Check canonical repository symlinks and their exact relative targets. */
+export async function checkSymlinks(root = ".", requireAll = true): Promise<string[]> {
+  const out: string[] = [];
+  for (const [link, expected] of canonicalSymlinks) {
+    const full = join(root, link);
+    const stat = await lstat(full).catch(() => null);
+    const ok = stat
+      ? stat.isSymbolicLink() && (await readlink(full)) === expected
+      : !requireAll && !(await lstat(join(dirname(full), expected)).catch(() => null));
+    if (!ok) out.push(`${link}:1:1 [symlink] Expected symbolic link to ${expected}.`);
+  }
+  return out;
+}
+
+const gitList = (...args: string[]) =>
+  execFileSync("git", ["ls-files", "-z", ...args], { encoding: "utf8" })
     .split("\0")
     .filter(Boolean);
-  const diagnostics = await Promise.all(
-    [...new Set(paths)].map(async (path) => {
-      try {
-        return checkRustSource(path, await readFile(path, "utf8"));
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; // deleted in the worktree
-        throw error;
-      }
+
+export async function checkRepository(): Promise<string[]> {
+  const tracked = new Set(gitList("--cached"));
+  const codeRe = /^(rust|go|bench|tools|\.github\/scripts)\/.*\.(rs|go|ts|c|cpp|h)$/;
+  const paths = [...new Set(gitList("--cached", "--others", "--exclude-standard"))].filter((p) =>
+    codeRe.test(p),
+  );
+  const tsFiles = new Map<string, string>();
+  const diagnostics: string[] = [];
+  await Promise.all(
+    paths.map(async (path) => {
+      const source = await readFile(path, "utf8").catch((err: NodeJS.ErrnoException) => {
+        if (err.code === "ENOENT") return null; // deleted in the worktree
+        throw err;
+      });
+      if (source === null) return;
+      if (tracked.has(path)) diagnostics.push(...checkLicenseHeader(path, source));
+      if (path.startsWith(`${sourceRoot}/`) && path.endsWith(".rs"))
+        diagnostics.push(...checkRustSource(path, source));
+      if (/^(go|bench\/go)\/.*\.go$/.test(path)) diagnostics.push(...checkGoSource(path, source));
+      if (/^(bench|tools|\.github\/scripts)\/.*\.ts$/.test(path)) tsFiles.set(path, source);
     }),
   );
-  return diagnostics.flat().sort();
+  diagnostics.push(...checkTypeScriptGraph(tsFiles), ...(await checkSymlinks(".", false)));
+  return [...new Set(diagnostics)].sort();
 }
 
 if (import.meta.main) {
@@ -294,7 +452,5 @@ if (import.meta.main) {
   if (diagnostics.length) {
     console.error(diagnostics.join("\n"));
     process.exitCode = 1;
-  } else {
-    console.log("Rust architecture policies passed.");
-  }
+  } else console.log("Architecture policies passed.");
 }

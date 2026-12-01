@@ -14,7 +14,6 @@
 | Revision execution or shard validation | PR revision measurement |
 | Reports, status or publication tooling | Repository tooling checks only |
 | Markdown, site inputs, shared figure templates or the figure engine (`rust/tessera-trace/`) | Docs |
-| C++ library inputs | C++ validation, when its manifest exists |
 | Go module (`go/tessera/`) | Go validation, implementation comparison checks and [Go PR revision measurement](continuous-benchmarks.md#go-pull-requests) |
 | Go rules or the Go CI workflow | Go validation |
 | Shared golden vectors (`conformance/vectors/`) | Rust and Go validation |
@@ -47,15 +46,16 @@ Keep lanes bounded: the account's 20 concurrent slots are shared by benchmarks, 
 
 Cargo caches are saved from `main` only. Pull requests, including those into long-lived branches, restore `main`'s copies and save nothing, so each key keeps one copy within GitHub's 10 GB repository limit, and PR copies cannot evict the caches every PR restores. A PR that changes a cache key builds that cache cold until it merges. PR benchmark preparation shares the [aligned-build dependency cache](continuous-benchmarks.md#capacity-and-recovery) with main static Rust tracking, saving from PRs only while automatic main tracking is disabled.
 
-### Rust architecture policies
+### Architecture and repository policies
 
-`bun run lint:architecture` runs the [source checker](../../.github/scripts/check-architecture.ts) in the repository-wide lint job. It checks the library's Rust source, including non-ignored new files in the worktree.
+`bun run lint:architecture` runs the [source checker](../../.github/scripts/check-architecture.ts) in the repository-wide lint job across tracked sources, non-ignored worktree additions and canonical repository symlinks.
 
-- Keep the engine private. The checker rejects visible modules other than `thresholds` and glob re-exports in the [engine facade](../design/engine.md#knowledge-boundaries), so `engine/mod.rs` alone lists what adapters can reach; Rust privacy blocks paths to the private submodules. The checker keeps no copy of that list. It flags direct paths from the engine to the crate-root `algorithms` module, including relative paths and grouped or renamed imports, as well as imports of the whole crate. Indirect references through crate-root re-exports fall outside this path check.
-- The checker requires the top-level `Workspace` declaration in `engine/workspace.rs` to use `pub(in crate::engine)`. Rust privacy enforces use of the type within the engine.
-- Use individual lint names in `allow` and `expect` instead of `warnings` or lint groups that cover the protected safety lints. The same rule applies inside `cfg_attr`. Exceptions to `unsafe_op_in_unsafe_fn`, `clippy::missing_safety_doc` and `clippy::undocumented_unsafe_blocks` must attach to a function, statement or direct block tail expression and include a nonempty `reason`.
+- Keep the Rust engine private. The checker rejects visible modules other than `thresholds` and glob re-exports in the [engine facade](../design/engine.md#knowledge-boundaries), so `engine/mod.rs` alone lists what adapters can reach; it requires `pub(in crate::engine)` on the top-level `Workspace` in `engine/workspace.rs` and flags direct paths from the engine to `algorithms` or imports of the crate root.
+- Scope Rust safety-lint exceptions locally. `allow` and `expect` (including inside `cfg_attr`) must name individual lints rather than `warnings` or lint groups covering protected safety lints, and exceptions to `unsafe_op_in_unsafe_fn`, `clippy::missing_safety_doc` and `clippy::undocumented_unsafe_blocks` require a function, statement or direct block tail expression and a nonempty `reason`.
+- Keep the Go module self-contained and portable. Non-test files in `go/tessera/` import only the Go standard library or `go/tessera/internal/engine`, `internal/engine` never imports `go/tessera`, no file under `go/` imports `simd/archsimd`, and `go/tessera/` rejects `//go:linkname` and every `unsafe` symbol except `unsafe.Sizeof`.
+- Keep tooling boundaries, headers and pins synchronized. TypeScript sources in `bench/`, `tools/` and `.github/scripts/` allow no circular runtime imports, non-test `bench/plot/` modules import only sibling plot files or browser-safe packages, dependency-free bootstrap scripts (`ci_changes.ts`, `check-dco.ts`, `verify_dependabot.ts`, `check_pr_title.ts`) import only `node:*` built-ins or sibling scripts, tracked sources keep leading `BSD-2-Clause` headers (plus Clausecker's notice in `block.rs` and `block.go`) and canonical `CLAUDE.md`/`README.md`/`LICENSE` symlinks, and [`policy.test.ts`](../../.github/scripts/policy.test.ts) verifies toolchain pins and path classification.
 
-The checker works on parsed source before macro expansion and name resolution. Rust and Clippy still check privacy, lint settings and unsafe code.
+The checker works on parsed source before macro expansion and name resolution; Rust, Clippy, Go vet and TypeScript still check language-level privacy, types and lints.
 
 ### Rust tests
 

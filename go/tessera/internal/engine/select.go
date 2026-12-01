@@ -10,7 +10,7 @@ import (
 // A valid cut needs no movement, even when the outer regions are unordered.
 // Absolute key bounds certify one side without reading it.
 func finishCut[T any](records []T, rank int, e *extractor[T]) bool {
-	if rank == allRanks {
+	if rank == AllRanks {
 		return false
 	}
 	if rank == 0 || rank == len(records)-1 {
@@ -77,7 +77,7 @@ func finishEndpoint[T any](records []T, rank int, e *extractor[T]) bool {
 // outside peers, only end and selected source slots need movement; otherwise
 // ordinary stable refinement owns the operation.
 func finishShortEnd[T any](records []T, rank int, e *extractor[T]) bool {
-	if rank == allRanks || recordBytes[T]() <= recordBytes[sourceEntry]() {
+	if rank == AllRanks || recordBytes[T]() <= recordBytes[sourceEntry]() {
 		return false
 	}
 	count := min(rank+1, len(records)-rank)

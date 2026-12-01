@@ -11,7 +11,7 @@ const (
 )
 
 type tilePlan struct {
-	digits [2]Digit
+	digits [2]digit
 	passes int
 	msd    bool
 }
@@ -23,11 +23,11 @@ func trailingBits(value Uint128) uint {
 	return 64 + uint(bits.TrailingZeros64(value.Hi))
 }
 
-func topWindow(remaining Uint128, width uint) (Digit, Uint128) {
+func topWindow(remaining Uint128, width uint) (digit, Uint128) {
 	high := uint(remaining.bitLen() - 1)
 	window := lowMask(128).lsh(uint(max(0, int(high+1)-int(width))))
 	low := trailingBits(remaining.and(window))
-	return Digit{Shift: low, Width: high - low + 1}, window
+	return digit{shift: low, width: high - low + 1}, window
 }
 
 // One or two flat passes minimize table slots. Longer plans inspect actual
@@ -36,21 +36,21 @@ func planDigits(varying Uint128, width uint) tilePlan {
 	high, window := topWindow(varying, width)
 	remaining := varying.andNot(window)
 	if remaining == (Uint128{}) {
-		return tilePlan{digits: [2]Digit{high}, passes: 1}
+		return tilePlan{digits: [2]digit{high}, passes: 1}
 	}
 	low, _ := topWindow(remaining, 128)
-	if low.Width > width {
-		return tilePlan{digits: [2]Digit{high}, passes: 1, msd: true}
+	if low.width > width {
+		return tilePlan{digits: [2]digit{high}, passes: 1, msd: true}
 	}
-	digits := [2]Digit{high, low}
-	slots := (1 << high.Width) + (1 << low.Width)
-	for highWidth := uint(1); highWidth < high.Width; highWidth++ {
+	digits := [2]digit{high, low}
+	slots := (1 << high.width) + (1 << low.width)
+	for highWidth := uint(1); highWidth < high.width; highWidth++ {
 		upper, window := topWindow(varying, highWidth)
 		lower, _ := topWindow(varying.andNot(window), 128)
-		if lower.Width <= width {
-			cost := (1 << upper.Width) + (1 << lower.Width)
+		if lower.width <= width {
+			cost := (1 << upper.width) + (1 << lower.width)
 			if cost < slots {
-				digits = [2]Digit{upper, lower}
+				digits = [2]digit{upper, lower}
 				slots = cost
 			}
 		}

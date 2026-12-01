@@ -17,16 +17,15 @@ const (
 func DirectParallel[K any](records []K, op Serial) []int {
 	workers := runtime.GOMAXPROCS(0)
 	if op != Indices && useSerial(len(records), recordBytes[K](), workers) {
-		return Direct(records, op, allRanks)
+		return Direct(records, op, AllRanks)
 	}
-	codec := BindKey[K]()
-	return runParallel(records, extractor[K]{get: func(record *K) Uint128 { return codec.Encode(*record) }, direct: true, mask: codec.VaryingMask, bulk: codec.bulk}, op, workers)
+	return runParallel(records, directExtractor(BindKey[K]()), op, workers)
 }
 
 func KeyedParallel[T, K any](records []T, key func(*T) K, op Serial) []int {
 	workers := runtime.GOMAXPROCS(0)
 	if op != Indices && useSerial(len(records), recordBytes[T](), workers) {
-		return Keyed(records, key, op, allRanks)
+		return Keyed(records, key, op, AllRanks)
 	}
 	codec := BindKey[K]()
 	return runParallel(records, extractor[T]{get: func(record *T) Uint128 { return codec.Encode(key(record)) }, mask: codec.VaryingMask}, op, workers)
@@ -112,6 +111,18 @@ func runTasks(workers, tasks int, run func(worker, task int)) {
 	if exited {
 		runtime.Goexit()
 	}
+}
+
+func runSlices[T any](records []T, workers int, fn func(task int, shard []T, start int)) {
+	if len(records) == 0 {
+		return
+	}
+	chunk := ceilDiv(len(records), max(workers, 1))
+	tasks := ceilDiv(len(records), chunk)
+	runTasks(workers, tasks, func(_, task int) {
+		start := task * chunk
+		fn(task, records[start:min(start+chunk, len(records))], start)
+	})
 }
 
 func ceilDiv(length, parts int) int {

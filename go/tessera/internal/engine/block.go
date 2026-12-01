@@ -116,14 +116,14 @@ func (p *partition[T]) write(bucket int, record T) {
 }
 
 type blockClassifier struct {
-	digit        Digit
+	digit        digit
 	equal, split Uint128
 	rank         bool
 }
 
 func (c blockClassifier) bucket(key Uint128) int {
 	if !c.rank {
-		return keyDigit(key, c.digit)
+		return c.digit.bucket(key)
 	}
 	bucket := 0
 	if !less(key, c.equal) {
@@ -142,22 +142,12 @@ func (c blockClassifier) bucket(key Uint128) int {
 //
 //go:noinline
 func scatterBlocks[T any](p *partition[T], classifier blockClassifier, e *extractor[T]) {
-	// Four records per bucket-cursor reload, scaled down for wide records.
-	group := max(1, min(4, 4*(wordBits/8)/max(recordBytes[T](), 1)))
 	mask := len(p.buffers.writers) - 1
 	for p.inputBlock*p.blockSize < len(p.input) {
 		start := p.inputBlock * p.blockSize
 		source := p.input[start:min(start+p.blockSize, len(p.input))]
-		complete := len(source) / group * group
-		for start := 0; start < complete; start += group {
-			for i := start; i < start+group; i++ {
-				bucket := classifier.bucket(e.get(&source[i])) & mask
-				p.write(bucket, source[i])
-			}
-		}
-		for i := complete; i < len(source); i++ {
-			bucket := classifier.bucket(e.get(&source[i])) & mask
-			p.write(bucket, source[i])
+		for i := range source {
+			p.write(classifier.bucket(e.get(&source[i]))&mask, source[i])
 		}
 		p.inputBlock++
 	}
@@ -165,8 +155,10 @@ func scatterBlocks[T any](p *partition[T], classifier blockClassifier, e *extrac
 
 type visitBand[T any] func(bucket, start, end int, band []T)
 
-func partitionBlocks[T any](input []T, radix uint, size int, buffers *blockBuffers[T], classifier blockClassifier, e *extractor[T], visit visitBand[T]) []int {
-	p := newPartition(input, 1<<radix, size, buffers)
+func partitionBlocks[T any](input []T, radix uint, buffers *blockBuffers[T], classifier blockClassifier, e *extractor[T], visit visitBand[T]) []int {
+	buckets := 1 << radix
+	size := blockSize(len(input), recordBytes[T](), buckets, serialDescriptorBytes())
+	p := newPartition(input, buckets, size, buffers)
 	scatterBlocks(&p, classifier, e)
 	return completeSerial(&p, visit)
 }

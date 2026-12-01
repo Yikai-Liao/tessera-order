@@ -12,6 +12,7 @@ import {
   columnId,
   compareCases,
   criterionId,
+  decodeConfig,
   type Execution,
   operationSchema,
   parseCaseId,
@@ -24,7 +25,6 @@ import {
   routeStable,
   SORT,
 } from "./catalog.ts";
-import { decodeConfig } from "./config.ts";
 
 interface Fixture {
   identities: {

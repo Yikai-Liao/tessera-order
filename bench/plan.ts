@@ -6,15 +6,15 @@ import { z } from "zod";
 import {
   catalog,
   compareExecutions,
+  decodeConfig,
   type Execution,
   type Operation,
   operationKey,
   operationSchema,
-  parseExecution,
   SORT,
   validateOperation,
 } from "./catalog.ts";
-import { decodeConfig } from "./config.ts";
+import { executionSchema } from "./execution.ts";
 
 const ids = (entries: { id: string }[]) => z.enum(entries.map((entry) => entry.id));
 const choices = <T extends z.ZodType>(schema: T) =>
@@ -22,15 +22,6 @@ const choices = <T extends z.ZodType>(schema: T) =>
     .array(schema)
     .min(1)
     .refine((values) => new Set(values).size === values.length, "duplicate choices");
-const execution = z
-  .union([z.literal("serial"), z.templateLiteral(["t", z.number().int().positive()])])
-  .refine((text) => {
-    try {
-      return parseExecution(text) === text;
-    } catch {
-      return false;
-    }
-  }, "expected serial or tN with N >= 1");
 /** A product of case and execution axes. Absent include axes use the catalog,
  * `sort` and `serial`; absent exclude axes match every value. */
 const ruleSchema = z.strictObject({
@@ -43,7 +34,7 @@ const ruleSchema = z.strictObject({
     ]),
   ).optional(),
   operation: operationSchema.optional(),
-  executions: choices(execution).optional(),
+  executions: choices(executionSchema).optional(),
 });
 const schema = z.strictObject({
   $comment: z.string().optional(),
@@ -91,6 +82,20 @@ function isExcluded(
   );
 }
 
+function ruleHasCase(
+  exclude: Rule[],
+  rule: Rule,
+  len: NonNullable<Rule["lengths"]>[number],
+  execution: Execution,
+) {
+  const operation = rule.operation ?? SORT;
+  return (rule.types ?? catalog.types.map((t) => t.id)).some((ty) =>
+    (rule.distributions ?? catalog.distributions.map((d) => d.id)).some(
+      (distribution) => !isExcluded(exclude, ty, distribution, len, operation, execution),
+    ),
+  );
+}
+
 /** Check operation parameters on every surviving literal count, as Rust does on its
  * expanded cases; engine-relative boundaries resolve only in Rust, for sorting. */
 function validateOperations(plan: Plan) {
@@ -98,18 +103,10 @@ function validateOperations(plan: Plan) {
   if (nonSort.some((rule) => rule.lengths?.some((n) => typeof n !== "number")))
     throw new Error("Non-sort rules require literal record counts");
   for (const rule of nonSort) {
-    const operation = rule.operation!;
     const executions = rule.executions ?? ["serial"];
-    for (const len of (rule.lengths ?? catalog.inputs.lengths) as number[]) {
-      const survives = (rule.types ?? catalog.types.map((t) => t.id)).some((ty) =>
-        (rule.distributions ?? catalog.distributions.map((d) => d.id)).some((distribution) =>
-          executions.some(
-            (execution) => !isExcluded(plan.exclude, ty, distribution, len, operation, execution),
-          ),
-        ),
-      );
-      if (survives) validateOperation(operation, len);
-    }
+    for (const len of (rule.lengths ?? catalog.inputs.lengths) as number[])
+      if (executions.some((execution) => ruleHasCase(plan.exclude, rule, len, execution)))
+        validateOperation(rule.operation!, len);
   }
 }
 
@@ -121,24 +118,13 @@ export function planFeatures(plan: Plan): string[] {
   let operations = false;
   let parallelOperations = false;
   for (const rule of plan.include) {
-    const operation = rule.operation ?? SORT;
-    const isOp = operation.kind !== "sort";
-    const executions = rule.executions ?? ["serial"];
-    const types = rule.types ?? catalog.types.map((t) => t.id);
-    const distributions = rule.distributions ?? catalog.distributions.map((d) => d.id);
+    const isOp = (rule.operation ?? SORT).kind !== "sort";
     const lengths = rule.lengths ?? catalog.inputs.lengths;
-    for (const execution of executions) {
+    for (const execution of rule.executions ?? ["serial"]) {
       const isPar = execution !== "serial";
       if ((!isPar || rayon) && (!isOp || operations) && (!(isPar && isOp) || parallelOperations))
         continue;
-      const survives = types.some((ty) =>
-        distributions.some((distribution) =>
-          lengths.some(
-            (len) => !isExcluded(plan.exclude, ty, distribution, len, operation, execution),
-          ),
-        ),
-      );
-      if (!survives) continue;
+      if (!lengths.some((len) => ruleHasCase(plan.exclude, rule, len, execution))) continue;
       if (isPar) rayon = true;
       if (isOp) operations = true;
       if (isPar && isOp) parallelOperations = true;

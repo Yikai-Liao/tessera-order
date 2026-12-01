@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   caseLabel,
@@ -11,7 +11,7 @@ import {
   compareCases,
   parseCriterionId,
 } from "../catalog.ts";
-import { GROWTH_FILE, writeComparison } from "./comparison.ts";
+import { GROWTH_FILE, readDirectoryRuns, writeComparison } from "./comparison.ts";
 import { growthSchema } from "./growth.ts";
 import { renderMainOverview } from "./history.ts";
 import { trackingImplementation } from "./implementations.ts";
@@ -76,12 +76,7 @@ export function trackingFacets(cases: TrackingCase[]) {
 export async function appendRun(directory: string, input: TrackingRun) {
   const run = runSchema.parse(input);
   await mkdir(directory, { recursive: true });
-  const files = (await readdir(directory)).filter((file) => file.endsWith(".jsonl"));
-  const runs = (
-    await Promise.all(
-      files.map(async (file) => parseRuns(await readFile(join(directory, file), "utf8"))),
-    )
-  ).flat();
+  const runs = await readDirectoryRuns(directory);
   const previous = runs.find((entry) => entry.id === run.id);
   if (previous) {
     if (JSON.stringify(previous) !== JSON.stringify(run))
@@ -91,8 +86,8 @@ export async function appendRun(directory: string, input: TrackingRun) {
   const months = Map.groupBy(runs, (entry) => entry.time.slice(0, 7));
   for (const [month, entries] of months)
     await writeFile(
-      join(directory, month + ".jsonl"),
-      entries.map((entry) => JSON.stringify(entry) + "\n").join(""),
+      join(directory, `${month}.jsonl`),
+      entries.map((entry) => `${JSON.stringify(entry)}\n`).join(""),
     );
   const cases = trackingCases([...new Set(runs.flatMap((entry) => Object.keys(entry.values)))]);
   // Validate what the browser will parse, so a bad index fails publication instead of the page.
@@ -101,7 +96,7 @@ export async function appendRun(directory: string, input: TrackingRun) {
     cases,
     facets: trackingFacets(cases),
   });
-  await writeFile(join(directory, "index.json"), JSON.stringify(index) + "\n");
+  await writeFile(join(directory, "index.json"), `${JSON.stringify(index)}\n`);
   await writeFile(join(directory, "preview.svg"), renderMainOverview(runs, index.cases));
 }
 

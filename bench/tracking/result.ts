@@ -1,10 +1,27 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 import { z } from "zod";
-import { parseExecution, timedExecution } from "../execution.ts";
+import { executionSchema, timedExecution } from "../execution.ts";
 import { goBuildSchema } from "../go-build.ts";
 import type { CurveChart } from "../plot/curves.ts";
-import type { RowChart } from "../plot/rows.ts";
+import type { ComparisonHeadline, FigureSelection, RowChart } from "../plot/rows.ts";
+
+export type { ComparisonHeadline, FigureSelection };
+
+const figureSelectionSchema: z.ZodType<FigureSelection> = z.record(
+  z.string(),
+  z.object({ rows: z.array(z.tuple([z.string(), z.string()])) }),
+);
+
+const comparisonHeadlineSchema: z.ZodType<ComparisonHeadline> = z.object({
+  operation: z.string().min(1),
+  speed: z.number().finite().positive(),
+  rank: z.number().int().positive(),
+  of: z.number().int().positive(),
+  memoryBytes: z.number().int().nonnegative().nullable(),
+  referenceMemoryBytes: z.number().int().nonnegative().nullable(),
+  noun: z.string().min(1),
+});
 
 /** The Bencher hardware every tracking job runs on; the site reads this module, so it stays browser-safe. */
 export const TRACKING_SPEC = { slug: "intel-v1", cpus: 4 } as const;
@@ -50,15 +67,13 @@ const reportSchema = z.object({
   ]),
 });
 
-const commitHash = z.string().regex(/^[a-f0-9]{40}$/);
+export const commitHashSchema = z.string().regex(/^[a-f0-9]{40}$/);
+export const nativeProvenanceSchema = z.object({
+  cc: z.string(),
+  cxx: z.string(),
+  build: z.json(),
+});
 const journalMonth = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/);
-const executionName = z.string().refine((text) => {
-  try {
-    return parseExecution(text) === text;
-  } catch {
-    return false;
-  }
-}, "expected serial or tN with N >= 1");
 
 export const runSchema = z
   .object({
@@ -66,7 +81,7 @@ export const runSchema = z
     time: z.iso.datetime(),
     // Git committer time, normalized to UTC.
     commit_time: z.iso.datetime(),
-    hash: commitHash,
+    hash: commitHashSchema,
     spec: z.uuid(),
     image: z.string().regex(/^registry\.bencher\.dev\/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$/),
     workflow: z
@@ -77,9 +92,9 @@ export const runSchema = z
     go: goBuildSchema.optional(),
     // The run measures one column: its implementation is the data directory, and every value's
     // Criterion ID ends in this execution.
-    execution: executionName,
+    execution: executionSchema,
     // C++ adapters only: the compilers and flags that built the measured code.
-    native: z.object({ cc: z.string(), cxx: z.string(), build: z.json() }).optional(),
+    native: nativeProvenanceSchema.optional(),
     values: z.record(
       z.string().min(1),
       z.tuple([positive, positive, positive]).refine(([v, lo, hi]) => lo <= v && v <= hi),
@@ -158,7 +173,7 @@ export function summarizeReport(
   const values: TrackingRun["values"] = {};
   for (const entry of report.results[0]) {
     const id = entry.benchmark.name;
-    if (!expected.delete(id)) throw new Error("Unexpected or duplicate case: " + id);
+    if (!expected.delete(id)) throw new Error(`Unexpected or duplicate case: ${id}`);
     const m = entry.measures[0].metric;
     values[id] = [m.value, m.lower_value, m.upper_value];
   }
@@ -186,13 +201,6 @@ export function parseRuns(text: string): TrackingRun[] {
     : [];
 }
 
-// Each implementation's Speed/Rank cells by row; the catalog owns its label and colour.
-const figureSelectionSchema = z.record(
-  z.string(),
-  z.object({ rows: z.array(z.tuple([z.string(), z.string()])) }),
-);
-export type FigureSelection = z.infer<typeof figureSelectionSchema>;
-
 const figureSchema = z.object({
   name: z.string().min(1),
   // Optional while comparisons published before section headings remain the latest.
@@ -208,21 +216,6 @@ const figureSchema = z.object({
   /** Markdown table of every plotted value, naming each sort, including values beyond the axis. */
   table: z.string(),
 });
-const comparisonHeadlineSchema = z.object({
-  /** The operation's name without parameters, such as `Stable selection`. */
-  operation: z.string().min(1),
-  /** Tessera's speed relative to the standard library's stable call, in the ranking's case. */
-  speed: positive,
-  /** Tessera's rank among the ranking's stable implementations, and how many there are. */
-  rank: z.number().int().positive(),
-  of: z.number().int().positive(),
-  memoryBytes: z.number().int().nonnegative().nullable(),
-  /** The standard library stable call's extra memory. */
-  referenceMemoryBytes: z.number().int().nonnegative().nullable(),
-  /** The ranking's plural noun, such as `selections`. */
-  noun: z.string().min(1),
-});
-export type ComparisonHeadline = z.infer<typeof comparisonHeadlineSchema>;
 /**
  * Cross-implementation figures from each implementation's latest run, published as
  * `comparison.json`: one section per operation with figures, in catalog order.
@@ -246,7 +239,7 @@ export const comparisonSchema = z.object({
         z.object({
           implementation: z.string().min(1),
           label: z.string().min(1),
-          hash: z.string().regex(/^[a-f0-9]{40}$/),
+          hash: commitHashSchema,
           time: z.iso.datetime(),
           workflow: z.url(),
           memory: z.boolean(),

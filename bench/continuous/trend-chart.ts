@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-import { caseName, caseSection, type Execution, executionSection, SORT } from "../catalog.ts";
-import { renderTrends, type TrendChart } from "../plot/trends.ts";
-import { MIN_SWING, type TrendSummary } from "./history.ts";
-import { BUILD, caseParts, formatChange, MAJOR, short } from "./report.ts";
+import {
+  caseName,
+  caseParts,
+  caseSection,
+  type Execution,
+  executionSection,
+  SORT,
+} from "../catalog.ts";
+import { formatChange } from "../plot/annotations.ts";
+import { describeTrendGroups, renderTrends, type TrendChart } from "../plot/trends.ts";
+import { geomean } from "../statistics.ts";
+import { MIN_SWING, seriesSwing, type TrendSummary } from "./history.ts";
+import { BUILD, MAJOR, short } from "./report.ts";
 
-const swing = (changes: number[]) => (1 + Math.max(...changes)) / (1 + Math.min(...changes)) - 1;
 const cell = (changes: number[] | undefined) =>
   changes
     ? {
@@ -21,7 +29,9 @@ export function trendSvg(trend: TrendSummary, base = "main") {
   const selected = trend.focus
     .map((entry) => entry.name)
     .sort(
-      (a, b) => swing(series.get(b)!.changes) - swing(series.get(a)!.changes) || a.localeCompare(b),
+      (a, b) =>
+        seriesSwing(series.get(b)!.changes) - seriesSwing(series.get(a)!.changes) ||
+        a.localeCompare(b),
     );
   const aggregate = (execution: Execution) => {
     // Operations have their own sections, so an execution's aggregate covers full sorting only.
@@ -30,13 +40,7 @@ export function trendSvg(trend: TrendSummary, base = "main") {
       return parts.execution === execution && !parts.operation;
     });
     if (!inExecution.length) return undefined;
-    return trend.runs.map(
-      (_, i) =>
-        Math.exp(
-          inExecution.reduce((sum, entry) => sum + Math.log1p(entry.changes[i]), 0) /
-            inExecution.length,
-        ) - 1,
-    );
+    return trend.runs.map((_, i) => geomean(inExecution.map((entry) => 1 + entry.changes[i])) - 1);
   };
   const row = (name: string) => {
     const changes = series.get(name)!.changes;
@@ -75,17 +79,10 @@ export function trendSvg(trend: TrendSummary, base = "main") {
   return renderTrends({
     title: { input: "Run time during this PR", sub: "first to latest run", tag: "", strong: true },
     headline: `PR benchmark history: ${BUILD} ${formatChange(progress)} run time over ${trend.runs.length} runs`,
-    description: groups
-      .flatMap((group) =>
-        group.rows.map((row) => {
-          const name = [group.title, row.name.input, row.name.sub, row.name.tag]
-            .filter(Boolean)
-            .join(" · ");
-          const history = row.cells[0]?.changes.map(formatChange).join(", ") ?? "—";
-          return `${name}: ${BUILD} ${history}`;
-        }),
-      )
-      .join(" | "),
+    description: describeTrendGroups(
+      groups,
+      (row) => `${BUILD} ${row.cells[0]?.changes.map(formatChange).join(", ") ?? "—"}`,
+    ),
     columns: [
       {
         name: BUILD,

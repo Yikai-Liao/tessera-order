@@ -5,8 +5,15 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { decodeConfig } from "./config.ts";
+import { decodeConfig } from "./catalog.ts";
 import { loadPlan, parsePlan, planSchema, plansByOperation, selectCaseIds } from "./plan.ts";
+
+const cli = (...args: string[]) =>
+  spawnSync(
+    process.execPath,
+    [fileURLToPath(new URL("../tools/index.ts", import.meta.url)), "plan", "local", ...args],
+    { encoding: "utf8" },
+  );
 
 const fixture = decodeConfig(
   readFileSync(new URL("./plans/selection.fixture.toml", import.meta.url), "utf8"),
@@ -87,33 +94,13 @@ test("operation overrides retain exact parameters and reject unrelated flags", a
     { operation: "partition-buckets" as const, bucketCount: 0 },
   ])
     await assert.rejects(loadPlan("local", invalid));
-  const result = spawnSync(
-    process.execPath,
-    [
-      fileURLToPath(new URL("../tools/index.ts", import.meta.url)),
-      "plan",
-      "local",
-      "--operation",
-      "partition-buckets",
-      "--bucket-count",
-      "7",
-      "--lengths",
-      "100",
-    ],
-    { encoding: "utf8" },
-  );
+  const result = cli("--operation", "partition-buckets", "--bucket-count", "7", "--lengths", "100");
   assert.equal(result.status, 0, result.stderr);
   for (const rule of parsePlan(JSON.parse(result.stdout)).include)
     assert.deepEqual(rule.operation, { kind: "partition-buckets", bucket_count: 7 });
 });
 
 test("plans, the editor schema and the CLI admit only current operations", () => {
-  const cli = (...args: string[]) =>
-    spawnSync(
-      process.execPath,
-      [fileURLToPath(new URL("../tools/index.ts", import.meta.url)), "plan", "local", ...args],
-      { encoding: "utf8" },
-    );
   const schema = JSON.stringify(planSchema());
   const help = cli("--help");
   assert.equal(help.status, 0, help.stderr);
@@ -184,16 +171,7 @@ test("plans place operations on rules; an override replaces them", async () => {
 test("plan CLI defaults to JSON and retains explicit TOML export", async () => {
   const expected = await loadPlan("local");
   for (const format of ["json", "toml"]) {
-    const result = spawnSync(
-      process.execPath,
-      [
-        fileURLToPath(new URL("../tools/index.ts", import.meta.url)),
-        "plan",
-        "local",
-        ...(format === "toml" ? ["--format", format] : []),
-      ],
-      { encoding: "utf8" },
-    );
+    const result = cli(...(format === "toml" ? ["--format", format] : []));
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(parsePlan(decodeConfig(result.stdout, `plan.${format}`)), expected);
   }

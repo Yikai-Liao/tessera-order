@@ -3,7 +3,8 @@
 import * as Plot from "@observablehq/plot";
 import { compositionDot, compositionLegend, ink, label, textWidth } from "./annotations.ts";
 import { implementationAttributes, markAttributes, renderFigure } from "./figure.ts";
-import type { Tone } from "./rows.ts";
+import { panelHeader } from "./layout.ts";
+import { type Tone, toneDepth } from "./rows.ts";
 import { theme } from "./theme.ts";
 
 export interface Axis {
@@ -135,9 +136,7 @@ export function renderCurves(spec: CurveChart) {
   const height = legendY + 18 + noteLines.length * 18;
 
   const marks: Plot.Markish[] = [
-    label(spec.title, pad, 40, { size: theme.font.title, strong: true }),
-    label(spec.guide, pad, 60, { size: 11, tone: ink.muted }),
-    Plot.ruleY([headerRule], { x1: pad, x2: width - pad, stroke: ink.rule }),
+    ...panelHeader(spec.title, spec.guide, width),
     Plot.ruleY(
       spec.y.ticks.map((tick) => py(tick.value)),
       { x1: left, x2: right, stroke: ink.rule },
@@ -160,8 +159,7 @@ export function renderCurves(spec: CurveChart) {
     label(spec.y.label, left - 8, top - 10, { size: 11, tone: ink.muted }),
   ];
 
-  const depth: Record<Tone, number> = { comparison: 0, radix: 1, composition: 1.5, primary: 2 };
-  const curves = spec.curves.toSorted((a, b) => depth[a.tone] - depth[b.tone]);
+  const curves = spec.curves.toSorted((a, b) => toneDepth[a.tone] - toneDepth[b.tone]);
   for (const curve of curves) {
     const points = curve.points.map(([x, y]) => [px(x), py(y)]);
     const attributes = markAttributes(() => implementationAttributes(curve.implementation));

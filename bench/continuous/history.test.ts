@@ -2,11 +2,10 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { continuous } from "../catalog.ts";
 import { pairedRun } from "./fixtures/paired.ts";
-import { fixture } from "./fixtures/report.ts";
+import { cloudReportFor } from "./fixtures/report.ts";
 import { summarizePairedTrend } from "./history.ts";
-import { CONTINUOUS_SHARDS, pairedBmf, pairedSummary } from "./paired.ts";
+import { CONTINUOUS_SHARDS, pairedSummary } from "./paired.ts";
 
 function measured(
   ratio: number,
@@ -19,23 +18,7 @@ function measured(
   const runs = Array.from({ length: CONTINUOUS_SHARDS }, (_, index) =>
     pairedRun(index + 1, ratio, cases),
   );
-  const report = fixture();
-  report.uuid = uuid;
-  report.start_time = time;
-  report.branch.head.uuid = head;
-  report.branch.head.start_point = null;
-  report.testbed.name = continuous.testbed;
-  report.results = [
-    Object.entries(pairedBmf(runs)).map(([name, values]) => ({
-      benchmark: { uuid: name, name },
-      measures: [
-        {
-          measure: { uuid: "ratio", name: "paired-time-ratio" },
-          metric: { uuid: name, value: values["paired-time-ratio"].value },
-        },
-      ],
-    })),
-  ];
+  const report = cloudReportFor(runs, { uuid, startTime: time, head });
   return { report, summary: pairedSummary(runs, report) };
 }
 

@@ -2,6 +2,7 @@
 
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { parse } from "smol-toml";
 import {
   catalog,
   columnId,
@@ -11,7 +12,7 @@ import {
   referenceColumn,
 } from "../catalog.ts";
 import { median, pairedBudget } from "../statistics.ts";
-import { resultSummary } from "../summary.ts";
+import { markdownCell, markdownTable, resultSummary } from "../summary.ts";
 import { renderFigures } from "./charts.ts";
 import { loadRun } from "./load.ts";
 import {
@@ -30,14 +31,7 @@ function measuresParallel(dataset: Dataset) {
   return dataset.manifest.columns.some((column) => executionThreads(column.execution));
 }
 
-function formatCell(value: unknown) {
-  return String(value ?? "unavailable")
-    .replaceAll("|", "\\|")
-    .replaceAll("\n", " ");
-}
-function renderTable(headers: string[], rows: unknown[][]) {
-  return `| ${headers.map(formatCell).join(" | ")} |\n| ${headers.map(() => "---").join(" | ")} |\n${rows.map((r) => `| ${r.map(formatCell).join(" | ")} |`).join("\n")}\n`;
-}
+const renderTable = (headers: string[], rows: unknown[][]) => `${markdownTable(headers, rows)}\n`;
 export function collectWarnings(dataset: Dataset): string[] {
   const warnings: string[] = [];
   for (const [field, expected] of [
@@ -46,16 +40,16 @@ export function collectWarnings(dataset: Dataset): string[] {
     ["smt", "0"],
   ]) {
     if (dataset.host[field] !== expected)
-      warnings.push(`${field}: ${formatCell(dataset.host[field])}; recommended ${expected}`);
+      warnings.push(`${field}: ${markdownCell(dataset.host[field])}; recommended ${expected}`);
   }
   const parallel = measuresParallel(dataset);
   if (!parallel && !/^\d+$/.test(String(dataset.host.affinity)))
     warnings.push(
-      `CPU affinity: ${formatCell(dataset.host.affinity)}; recommended one logical CPU`,
+      `CPU affinity: ${markdownCell(dataset.host.affinity)}; recommended one logical CPU`,
     );
   if (parallel)
     warnings.push(
-      `Parallel run: affinity ${formatCell(dataset.host.affinity)} is shared by caller-owned pools; verify it covers the requested physical cores. Worker count is not physical-core count.`,
+      `Parallel run: affinity ${markdownCell(dataset.host.affinity)} is shared by caller-owned pools; verify it covers the requested physical cores. Worker count is not physical-core count.`,
     );
   const observations = dataset.observations;
   const signals: [string, (o: Dataset["observations"][number]) => number | null, number][] = [
@@ -198,14 +192,10 @@ function renderCapabilities(dataset: Dataset) {
     for (const [column, route] of Object.entries(c.routes)) add(column, route, c.ty);
     for (const omitted of c.omitted) add(omitted.column, `omitted: ${omitted.reason}`, c.ty);
   }
-  return (
-    out +
-    renderTable(
-      ["Column", "Complete call / omission", "Input types"],
-      [...routes.values()].map((row) => [row.column, row.call, [...row.types].join(", ")]),
-    ) +
-    "\n"
-  );
+  return `${out}${renderTable(
+    ["Column", "Complete call / omission", "Input types"],
+    [...routes.values()].map((row) => [row.column, row.call, [...row.types].join(", ")]),
+  )}\n`;
 }
 function renderProvenance(dataset: Dataset) {
   let out = `## Measurement environment\n\n${renderTable(["Condition", "Recorded value"], Object.entries(dataset.host))}\n`;
@@ -216,28 +206,22 @@ function renderProvenance(dataset: Dataset) {
   for (const compiler of ["cc", "cxx"] as const) {
     if (manifest[compiler]) out += `${compiler}:\n\n\`\`\`text\n${manifest[compiler]}\n\`\`\`\n\n`;
   }
-  out += `Features: ${manifest.features.map(formatCell).join(", ")}. Rust flags: \`${formatCell(manifest.cargo_encoded_rustflags).replaceAll("\u001f", " ")}\`.\n\n`;
+  out += `Features: ${manifest.features.map(markdownCell).join(", ")}. Rust flags: \`${markdownCell(manifest.cargo_encoded_rustflags).replaceAll("\u001f", " ")}\`.\n\n`;
   if (manifest.dispatch)
     out += `${renderTable(["SIMD sort", "Dispatch target"], Object.entries(manifest.dispatch))}\n`;
   if (manifest.native_sources)
     out += `<details>\n<summary>Native sources, commits and licenses</summary>\n\n\`\`\`toml\n${manifest.native_sources}\n\`\`\`\n\n</details>\n\n`;
-  const packages = manifest.cargo_lock.split("[[package]]").flatMap((block) => {
-    const name = block.match(/^name = "(.+)"$/m)?.[1],
-      version = block.match(/^version = "(.+)"$/m)?.[1];
-    return name &&
-      version &&
-      // `tessera-sort` names the crate in reports measured before the rename.
-      [
-        "radsort",
-        "rdst",
-        "glidesort",
-        "voracious_radix_sort",
-        "tessera-order",
-        "tessera-sort",
-      ].includes(name)
-      ? [[name, version]]
-      : [];
-  });
+  const lock = parse(manifest.cargo_lock) as { package?: { name: string; version: string }[] };
+  const trackedCrates = new Set([
+    "radsort",
+    "rdst",
+    "glidesort",
+    "voracious_radix_sort",
+    "tessera-order",
+  ]);
+  const packages = (lock.package ?? [])
+    .filter((entry) => trackedCrates.has(entry.name))
+    .map((entry) => [entry.name, entry.version]);
   out += `${renderTable(["Rust crate", "Version"], packages)}\n`;
   if (manifest.go_build) {
     const go = manifest.go_build;
@@ -283,7 +267,7 @@ export async function writeReport(directories: string[], partial = false) {
   if (revisions) {
     markdown +=
       "## Linked revision controls\n\nTwo named crates represent each revision, alongside the repeated primary-current A/A call. Ratios divide each placement by the current A/A mean: a slower baseline row indicates a current improvement. Compare both baseline copies and the second current copy, not only one favorable placement. Adapter entry offsets prove distinct call boundaries, not distinct internal sort bodies; inspect the retained executable before source attribution. This is a serial comparison; parallel revision screens measure Tessera's planned thread-count columns in the shared worker.\n\n";
-    markdown += "```json\n" + JSON.stringify(revisions, null, 2) + "\n```\n\n";
+    markdown += `\`\`\`json\n${JSON.stringify(revisions, null, 2)}\n\`\`\`\n\n`;
   }
   const conditions = collectWarnings(dataset);
   if (conditions.length)

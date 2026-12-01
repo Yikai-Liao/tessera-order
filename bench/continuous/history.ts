@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 import { compareExecutions, type Execution } from "../catalog.ts";
-import {
-  type BencherReport,
-  type ComparedRow,
-  cloudRows,
-  type ReportSummary,
-  type Row,
-} from "./report.ts";
+import { geomean } from "../statistics.ts";
+import { type BencherReport, cloudRows, type ReportSummary, type Row } from "./report.ts";
 
 const API = "https://api.bencher.dev/v0/projects";
 const PAGE_SIZE = 100;
@@ -17,6 +12,8 @@ const PAGE_SIZE = 100;
 // so a regression later fixed in the same PR disappears there and must stay
 // here.
 export const MIN_SWING = 0.05;
+export const seriesSwing = (changes: number[]) =>
+  (1 + Math.max(...changes)) / (1 + Math.min(...changes)) - 1;
 
 export interface TrendSeries {
   name: string;
@@ -63,10 +60,10 @@ export async function loadHistory(current: BencherReport, request: typeof fetch 
     }).toString();
     const response = await request(url, { signal: AbortSignal.timeout(10_000) });
     if (!response.ok) throw new Error(`Bencher history returned HTTP ${response.status}`);
-    const batch: BencherReport[] = await response.json();
+    const batch = await response.json();
     if (!Array.isArray(batch)) throw new Error("Bencher history is not a report list");
     const before = reports.size;
-    for (const report of batch) reports.set(report.uuid, report);
+    for (const report of batch as BencherReport[]) reports.set(report.uuid, report);
     if (batch.length < PAGE_SIZE) break;
     if (reports.size === before) throw new Error("Bencher history pagination did not advance");
   }
@@ -163,23 +160,14 @@ function summarizeRuns(
   language: string,
 ): TrendSummary | null {
   const shared = summary.rows.filter(
-    (row): row is ComparedRow =>
-      row.baseline !== null &&
-      row.name.startsWith(`${language}/`) &&
-      runs.every((run) => run.values.has(caseKey(row))),
+    (row) =>
+      row.name.startsWith(`${language}/`) && runs.every((run) => run.values.has(caseKey(row))),
   );
   if (!shared.length) return null;
   // Every shared key is present and positive in every run above.
-  const changes = (row: ComparedRow) =>
-    runs.map((run) => run.values.get(caseKey(row))! / row.baseline - 1);
-  const swings = new Map(
-    shared.map((row) => {
-      const series = changes(row);
-      // A ratio of the PR's own values, so a case far from main does not
-      // magnify its rerun noise.
-      return [caseKey(row), (1 + Math.max(...series)) / (1 + Math.min(...series)) - 1];
-    }),
-  );
+  const changes = (row: Row) => runs.map((run) => run.values.get(caseKey(row))! - 1);
+  // A ratio of the PR's own values, so a case far from main does not magnify rerun noise.
+  const swings = new Map(shared.map((row) => [caseKey(row), seriesSwing(changes(row))]));
   // The swing is measured between PR runs, not from main, so it catches a
   // regression fixed later in the PR and leaves steady gaps to main to the
   // comparison chart. Current regressions stay visible in a quiet history.
@@ -189,10 +177,7 @@ function summarizeRuns(
     .sort(
       (a, b) => swings.get(caseKey(b))! - swings.get(caseKey(a))! || a.name.localeCompare(b.name),
     );
-  const series = (row: ComparedRow): TrendSeries => ({
-    name: row.name,
-    changes: changes(row),
-  });
+  const series = (row: Row): TrendSeries => ({ name: row.name, changes: changes(row) });
   return {
     base: summary.baseHash,
     executions: [
@@ -206,15 +191,7 @@ function summarizeRuns(
       ),
     ].toSorted(compareExecutions),
     runs: runs.map(({ uuid, hash }) => ({ uuid, hash })),
-    overall: runs.map(
-      (run) =>
-        Math.exp(
-          shared.reduce(
-            (sum, row) => sum + Math.log(run.values.get(caseKey(row))! / row.baseline),
-            0,
-          ) / shared.length,
-        ) - 1,
-    ),
+    overall: runs.map((run) => geomean(shared.map((row) => run.values.get(caseKey(row))!)) - 1),
     focus: selected.map(series),
     series: shared.map(series),
   };

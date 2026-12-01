@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 import { continuous } from "../../catalog.ts";
+import type { LocalRun } from "../../local/model.ts";
+import { pairedBmf } from "../paired.ts";
 import type { BencherReport } from "../report.ts";
 
 export const hash = "a".repeat(40);
@@ -25,4 +27,29 @@ export function fixture(): BencherReport {
     },
     results: [[]],
   };
+}
+
+/** Construct a Bencher Cloud report populated from `runs`'s paired ratios. */
+export function cloudReportFor(
+  runs: LocalRun[],
+  overrides: { uuid?: string; startTime?: string; branch?: string; head?: string } = {},
+): BencherReport {
+  const report = fixture();
+  if (overrides.uuid) report.uuid = overrides.uuid;
+  if (overrides.startTime) report.start_time = overrides.startTime;
+  if (overrides.branch) report.branch.name = overrides.branch;
+  if (overrides.head) report.branch.head.uuid = overrides.head;
+  report.branch.head.start_point = null;
+  report.results = [
+    Object.entries(pairedBmf(runs)).map(([name, metric]) => ({
+      benchmark: { name, uuid: name },
+      measures: [
+        {
+          measure: { name: "paired-time-ratio", uuid: "ratio" },
+          metric: { uuid: name, value: metric["paired-time-ratio"].value },
+        },
+      ],
+    })),
+  ];
+  return report;
 }

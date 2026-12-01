@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 import { readFileSync } from "node:fs";
+import { extname } from "node:path";
+import { parse as parseToml } from "smol-toml";
 import { z } from "zod";
-import { decodeConfig } from "./config.ts";
 import type { Execution } from "./execution.ts";
 import { executionThreads, parseExecution, timedExecution } from "./execution.ts";
 
@@ -12,6 +13,20 @@ export {
   executionThreads,
   parseExecution,
 } from "./execution.ts";
+
+/** Decode a JSON or TOML configuration document by filename without interpreting domain fields. */
+export function decodeConfig(text: string, filename: string): unknown {
+  const extension = extname(filename).toLowerCase();
+  if (extension !== ".json" && extension !== ".toml")
+    throw new Error(`Unsupported configuration format: ${filename}; expected .json or .toml`);
+  try {
+    return extension === ".json" ? JSON.parse(text) : parseToml(text);
+  } catch (cause) {
+    throw new Error(`Cannot parse ${filename}: ${cause instanceof Error ? cause.message : cause}`, {
+      cause,
+    });
+  }
+}
 
 const identity = z.object({ id: z.string(), label: z.string() });
 const blockBudget = z.object({

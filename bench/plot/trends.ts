@@ -3,8 +3,14 @@
 import * as Plot from "@observablehq/plot";
 import { ink, label, rowName } from "./annotations.ts";
 import { renderFigure } from "./figure.ts";
-import { matrixLayout, type NameCell, nameWidth } from "./layout.ts";
-import { type Headline, matrixHeader } from "./matrix.ts";
+import {
+  type Headline,
+  matrixLayout,
+  matrixPanelHeader,
+  type NameCell,
+  nameWidth,
+  placeGroups,
+} from "./layout.ts";
 import { theme } from "./theme.ts";
 
 export interface TrendCell {
@@ -35,6 +41,21 @@ export interface TrendChart {
   reference: string;
   guide: string;
 }
+
+export const describeTrendGroups = <R extends { name: NameCell }>(
+  groups: { title: string; rows: R[] }[],
+  detail: (row: R) => string,
+) =>
+  groups
+    .flatMap((group) =>
+      group.rows.map((row) => {
+        const name = [group.title, row.name.input, row.name.sub, row.name.tag]
+          .filter(Boolean)
+          .join(" · ");
+        return `${name}: ${detail(row)}`;
+      }),
+    )
+    .join(" | ");
 const color = (value: number) => (value < 0 ? ink.primary : value > 0 ? ink.radix : ink.axis);
 const present = (values: TrendCell["changes"]) =>
   values.filter((value) => typeof value === "number");
@@ -77,28 +98,12 @@ export function renderTrends(spec: TrendChart) {
     nameWidth([spec.title, ...rows.map((row) => row.name)]),
     spec.minimumWidth,
   );
-  const { pad, headerRule } = theme.layout;
+  const { pad } = theme.layout;
   const rowHeight = 46;
-  let y = headerRule + 14;
-  const groups = spec.groups.map((group, index) => {
-    y += index ? 10 : 0;
-    const titleY = y + 12;
-    y += 22;
-    const placed = group.rows.map((row) => {
-      const cy = y + rowHeight / 2;
-      y += rowHeight;
-      return { row, cy };
-    });
-    return { title: group.title, titleY, placed };
-  });
+  const { y, groups } = placeGroups(spec.groups, rowHeight);
   const bottom = y + 4,
     height = bottom + 52;
-  const annotations: Plot.Markish[] = [
-    label(spec.title.input, pad, 36, { strong: true }),
-    label(spec.title.sub, pad, 51, { size: 11, tone: ink.muted }),
-    Plot.ruleY([headerRule], { x1: pad, x2: width - pad, stroke: ink.rule }),
-    ...spec.columns.flatMap((column, index) => matrixHeader(column, cols[index].left)),
-  ];
+  const annotations = matrixPanelHeader(spec.title, spec.columns, cols, width);
   const layers: Plot.PlotOptions[] = [];
   const links: { x1: number; x2: number; y1: number; y2: number; href: string; title: string }[] =
     [];

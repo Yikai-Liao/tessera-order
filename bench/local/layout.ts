@@ -57,15 +57,13 @@ export function validateLayoutBuilds(result: LayoutRun) {
   parseLayoutSeeds(result.layouts.map(({ seed }) => seed).join(","));
   const first = result.layouts[0].run;
   for (const { run } of result.layouts) {
-    for (const field of [
-      "baseline",
-      "head",
-      "configuration",
-      "rustc",
-      "flags",
-      "protocol",
-    ] as const)
+    for (const field of ["baseline", "head", "protocol"] as const)
       if (run[field] !== first[field]) throw new Error(`Layout runs differ: ${field}`);
+    if (
+      run.builds?.current.rustc !== first.builds?.current.rustc ||
+      run.builds?.current.cargo_encoded_rustflags !== first.builds?.current.cargo_encoded_rustflags
+    )
+      throw new Error("Layout runs differ: build settings");
     if (JSON.stringify(run.source) !== JSON.stringify(first.source))
       throw new Error("Layout runs differ: sources");
     if (run.cases.join("\n") !== first.cases.join("\n"))

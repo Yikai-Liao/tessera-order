@@ -4,7 +4,12 @@ import * as Plot from "@observablehq/plot";
 import { formatChange, ink, textWidth } from "../plot/annotations.ts";
 import { renderFigure } from "../plot/figure.ts";
 import { theme } from "../plot/theme.ts";
-import { renderTrends, type TrendCell, type TrendChart } from "../plot/trends.ts";
+import {
+  describeTrendGroups,
+  renderTrends,
+  type TrendCell,
+  type TrendChart,
+} from "../plot/trends.ts";
 
 import { caseUsesExecution, type TrackingCase, type TrackingRun } from "./result.ts";
 
@@ -17,7 +22,7 @@ const MAJOR = 0.2;
 const seriesOf = (run: TrackingRun) => run.spec;
 const short = (hash: string) => hash.slice(0, 7);
 const day = (time: string) => time.slice(0, 10);
-const commit = (hash: string) => "https://github.com/Yikai-Liao/tessera-order/commit/" + hash;
+const commit = (hash: string) => `https://github.com/Yikai-Liao/tessera-order/commit/${hash}`;
 const estimate = (run: TrackingRun, id: string) => run.values[id]?.[0];
 
 /** UTC readout shared by inline figures and their host, including time of day. */
@@ -189,16 +194,7 @@ function mainTrend(
       strong: true,
     },
     headline: `Main performance: Tessera ${formatChange(overall)} run time over ${runs.length} runs`,
-    description: groups
-      .flatMap((group) =>
-        group.rows.map((row) => {
-          const name = [group.title, row.name.input, row.name.sub, row.name.tag]
-            .filter(Boolean)
-            .join(" · ");
-          return `${name}: ${row.cells[0].value}`;
-        }),
-      )
-      .join(" | "),
+    description: describeTrendGroups(groups, (row) => row.cells[0]!.value),
     columns: [
       {
         name: "Tessera",

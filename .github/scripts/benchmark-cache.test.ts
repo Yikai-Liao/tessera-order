@@ -58,7 +58,8 @@ console.log(JSON.stringify([
   assert.equal(pr.environment.CC, "clang");
   assert.equal(pr.environment.CXX, "clang++");
   assert.match(pr.environment.RUSTFLAGS, /target-feature=\+crt-static/);
-  assert.deepEqual(goPr.environment, { ...pr.environment, RUSTFLAGS: "" });
+  assert.deepEqual(goPr.environment, pr.environment);
+  assert.equal(goPr.key, pr.key);
   assert.equal(
     pr.saveIf,
     // biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub Actions expression

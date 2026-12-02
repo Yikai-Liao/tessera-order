@@ -2,7 +2,6 @@
 
 import { execFileSync } from "node:child_process";
 import { lstat, readFile, readlink } from "node:fs/promises";
-import { builtinModules } from "node:module";
 import { dirname, join, posix } from "node:path";
 import rust from "@ast-grep/lang-rust";
 import { Lang, parse, registerDynamicLanguage, type SgNode } from "@ast-grep/napi";
@@ -35,7 +34,11 @@ const localLintScopes = new Set([
 ]);
 const bootstrapNames = ["ci_changes", "check-dco", "verify_dependabot", "check_pr_title"];
 const bootstrapScripts = new Set(bootstrapNames.map((name) => `.github/scripts/${name}.ts`));
-const nodeBuiltins = new Set(builtinModules.map((name) => name.replace(/^node:/, "")));
+const plotBrowserPackages = new Set([
+  "@observablehq/plot",
+  "linkedom/worker",
+  "string-pixel-width",
+]);
 const cLeadingComments =
   /^(?:\uFEFF)?(?:#!\/[^\n]*\n)?(?:\s*(?:\/\/[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/))*/;
 const cssLeadingComments = /^(?:\uFEFF)?(?:\s*\/\*[\s\S]*?\*\/)*/;
@@ -428,8 +431,7 @@ export function checkTypeScriptGraph(files: ReadonlyMap<string, string>): string
       if (path.startsWith("bench/plot/") && !path.endsWith(".test.ts")) {
         const ok = isRelative(specifier)
           ? posix.normalize(posix.join(dir, specifier)).startsWith("bench/plot/")
-          : !/^([./]|node:|bun:|(bench|tools|\.github)(\/|$))/.test(specifier) &&
-            !nodeBuiltins.has(specifier.split("/")[0]);
+          : plotBrowserPackages.has(specifier);
         if (!ok) diagnostics.add(`${path}:${loc} [plot-boundary] Disallowed import ${specifier}.`);
       }
       if (bootstrap.has(path)) {

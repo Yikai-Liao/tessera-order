@@ -244,10 +244,19 @@ test("TypeScript policies enforce cycle-free runtime imports, plot isolation and
       'import type { a } from "./a\\u002ejs"; export const b = 1; export type A = typeof a;',
   });
   tsBad("plot-boundary", { "bench/plot/curves.ts": 'import "node\\u003afs";' });
-  for (const bad of ["node:fs", "fs/promises", "../catalog.ts", "../../tools/x.ts", ".github/x"])
+  for (const bad of [
+    "node:fs",
+    "fs/promises",
+    "@actions/github",
+    "linkedom",
+    "../catalog.ts",
+    "../../tools/x.ts",
+    ".github/x",
+  ])
     tsBad("plot-boundary", { "bench/plot/curves.ts": `import "${bad}";` });
   tsOk({
-    "bench/plot/curves.ts": 'import * as Plot from "@observablehq/plot"; import "./theme.ts";',
+    "bench/plot/curves.ts":
+      'import * as Plot from "@observablehq/plot"; import { parseHTML } from "linkedom/worker"; import measure from "string-pixel-width"; import "./theme.ts";',
     "bench/plot/theme.ts": "export const t = 1;",
     "bench/plot/curves.test.ts": 'import "node:test"; import "../catalog.ts";',
   });

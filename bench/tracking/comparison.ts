@@ -57,7 +57,7 @@ export function latestRuns(runs: Map<string, TrackingRun[]>) {
   const chosen = new Map<string, TrackingRun>();
   for (const [id, list] of runs)
     for (const run of byTime(list.filter((entry) => entry.spec === tessera.spec)))
-      chosen.set(columnId({ implementation: id, execution: run.execution as Execution }), run);
+      chosen.set(columnId({ implementation: id, execution: run.execution }), run);
   return { spec: tessera.spec, runs: chosen };
 }
 
@@ -380,18 +380,23 @@ export function comparisonData(
 /** The growth sweep's file at the data root, written by `publish.ts growth`. */
 export const GROWTH_FILE = "growth.json";
 
+/** Read every monthly `.jsonl` run journal in an implementation directory. */
+export async function readDirectoryRuns(directory: string): Promise<TrackingRun[]> {
+  const files = (await readdir(directory)).filter((file) => file.endsWith(".jsonl"));
+  return (
+    await Promise.all(
+      files.map(async (file) => parseRuns(await readFile(join(directory, file), "utf8"))),
+    )
+  ).flat();
+}
+
 /** Regenerate `comparison.json` at the data root from every implementation directory present. */
 export async function writeComparison(root: string) {
   const present = new Set(await readdir(root));
   const runs = new Map<string, TrackingRun[]>();
   for (const { id } of trackingImplementations) {
     if (!present.has(id)) continue;
-    const files = (await readdir(join(root, id))).filter((file) => file.endsWith(".jsonl"));
-    const list = (
-      await Promise.all(
-        files.map(async (file) => parseRuns(await readFile(join(root, id, file), "utf8"))),
-      )
-    ).flat();
+    const list = await readDirectoryRuns(join(root, id));
     if (list.length) runs.set(id, list);
   }
   const growth = present.has(GROWTH_FILE)

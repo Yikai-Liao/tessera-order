@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 import type { context, getOctokit } from "@actions/github";
-import { benchmarkCheck, MARKER, marker } from "./marker.ts";
 
 export type GitHub = ReturnType<typeof getOctokit>;
 export type ActionContext = Pick<typeof context, "repo" | "serverUrl" | "runId" | "payload">;
@@ -10,6 +9,17 @@ type Repository = ActionContext["repo"];
 export interface ActionsCore {
   notice(message: string): void;
   summary: { addRaw(text: string): { write(): Promise<unknown> } };
+}
+
+export function benchmarkCheck(language: "rust" | "go") {
+  return `Benchmarks (${language})`;
+}
+
+export const MARKER = "tessera-bench-report";
+
+/** Identify a benchmark report for one language and exact source revision. */
+export function marker(language: string, hash: string) {
+  return `<!-- ${MARKER} language=${language} sha=${hash} -->`;
 }
 
 /** Start the single-backend check on the measured PR head. */
@@ -99,8 +109,7 @@ interface Comment {
 function ownComment(comment: Comment, language: string) {
   return (
     comment.user?.login === "github-actions[bot]" &&
-    (comment.body?.includes(`<!-- ${MARKER} language=${language} `) ||
-      (language === "rust" && comment.body?.includes("Bencher Report</a></h2>")))
+    Boolean(comment.body?.includes(`<!-- ${MARKER} language=${language} `))
   );
 }
 

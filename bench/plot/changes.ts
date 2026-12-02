@@ -3,14 +3,20 @@
 import * as Plot from "@observablehq/plot";
 import { ink, label, rowName } from "./annotations.ts";
 import { renderFigure } from "./figure.ts";
-import { matrixLayout, type NameCell, nameWidth } from "./layout.ts";
-import { type Headline, matrixHeader } from "./matrix.ts";
+import {
+  type Headline,
+  matrixLayout,
+  matrixPanelHeader,
+  type NameCell,
+  nameWidth,
+  placeGroups,
+} from "./layout.ts";
 import { theme } from "./theme.ts";
 
 export interface ChangeCell {
-  change: number | null;
+  change: number;
   value: string;
-  status: "slower" | "faster" | "within" | "missing";
+  status: "slower" | "faster" | "within";
   major: boolean;
 }
 export interface ChangeChart {
@@ -40,7 +46,7 @@ export function renderChanges(spec: ChangeChart) {
     rows.some(
       (row) =>
         row.cells.length !== spec.columns.length ||
-        row.cells.some((cell) => cell?.change != null && !Number.isFinite(cell.change)),
+        row.cells.some((cell) => cell !== null && !Number.isFinite(cell.change)),
     )
   )
     throw new Error("Change rows require matching cells and finite changes");
@@ -48,34 +54,16 @@ export function renderChanges(spec: ChangeChart) {
     spec.columns.length,
     nameWidth([spec.title, ...rows.map((row) => row.name)]),
   );
-  const { pad, headerRule, row: rowHeight } = theme.layout;
-  const top = headerRule + 14;
-  let y = top;
-  const groups = spec.groups.map((group, index) => {
-    y += index ? 10 : 0;
-    const titleY = y + 12;
-    y += 22;
-    const placed = group.rows.map((row) => {
-      const cy = y + rowHeight / 2;
-      y += rowHeight;
-      return { row, cy };
-    });
-    return { title: group.title, titleY, placed };
-  });
-  if (spec.folded) y += 22;
-  const bottom = y + 4,
+  const { pad, row: rowHeight } = theme.layout;
+  const { top, y, groups } = placeGroups(spec.groups, rowHeight);
+  const bottom = y + (spec.folded ? 22 : 0) + 4,
     height = bottom + 52;
   const values = rows.flatMap((row) =>
-    row.cells.flatMap((cell) => (cell?.change == null ? [] : [cell.change])),
+    row.cells.flatMap((cell) => (cell === null ? [] : [cell.change])),
   );
   const low = Math.min(0, ...values),
     high = Math.max(0, ...values);
-  const annotations: Plot.Markish[] = [
-    label(spec.title.input, pad, 36, { strong: true }),
-    label(spec.title.sub, pad, 51, { size: 11, tone: ink.muted }),
-    Plot.ruleY([headerRule], { x1: pad, x2: width - pad, stroke: ink.rule }),
-    ...spec.columns.flatMap((column, index) => matrixHeader(column, cols[index].left)),
-  ];
+  const annotations = matrixPanelHeader(spec.title, spec.columns, cols, width);
   for (const group of groups) {
     annotations.push(
       label(group.title, pad, group.titleY, { size: 10.5, caps: true, tone: ink.muted }),
@@ -86,9 +74,9 @@ export function renderChanges(spec: ChangeChart) {
         if (cell)
           annotations.push(
             label(cell.value, cols[index].right, cy + 4, {
-              size: cell.change === null ? 11 : 12,
-              tone: cell.status === "within" || cell.change === null ? ink.muted : ink.text,
-              strong: cell.change !== null && cell.status !== "within",
+              size: 12,
+              tone: cell.status === "within" ? ink.muted : ink.text,
+              strong: cell.status !== "within",
               anchor: "end",
             }),
           );
@@ -101,7 +89,7 @@ export function renderChanges(spec: ChangeChart) {
     const cells = groups.flatMap((group) =>
       group.placed.flatMap(({ row, cy }) => {
         const cell = row.cells[index];
-        return cell?.change == null ? [] : [{ ...cell, cy }];
+        return cell === null ? [] : [{ ...cell, cy }];
       }),
     );
     const alert = cells.filter((cell) => cell.status !== "within");

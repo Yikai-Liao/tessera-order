@@ -3,9 +3,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseHTML } from "linkedom/worker";
-import { type Execution, executionSection, SORT } from "../catalog.ts";
+import { caseParts, type Execution, executionSection, SORT } from "../catalog.ts";
+import { formatChange } from "../plot/annotations.ts";
 import type { TrendSeries, TrendSummary } from "./history.ts";
-import { caseParts, formatChange } from "./report.ts";
 import { trendSvg } from "./trend-chart.ts";
 
 const heading = (execution: Execution) => executionSection(SORT, execution).title;

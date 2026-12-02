@@ -2,7 +2,9 @@
 
 import { caseSection } from "../catalog.ts";
 import { type CodeChange, codeTable } from "../code-change.ts";
-import { formatChange, type ReportSummary, type Row, short } from "./report.ts";
+import { formatChange } from "../plot/annotations.ts";
+import { markdownTable } from "../summary.ts";
+import { type ReportSummary, type Row, short } from "./report.ts";
 
 interface RenderOptions {
   language: string;
@@ -25,33 +27,35 @@ export function headline(summary: ReportSummary) {
   );
 }
 
-function cell(text: string) {
-  return text.replaceAll("|", "\\|").replace(/[\r\n]/g, " ");
-}
-
 const ratio = (value: number | null) => (value === null ? "—" : `${value.toFixed(4)}×`);
-const status = { regression: "slower", improvement: "faster", within: "", missing: "new" };
+const status = { regression: "slower", improvement: "faster", within: "" };
 
 function table(rows: Row[]) {
-  return [
-    "| Call | Input | Type | N | Median interval | Current / baseline | Change | Alert | ID |",
-    "|---|---|---|---:|---:|---:|---:|---|---|",
-    ...rows.map((r) =>
-      [
-        "",
-        cell(caseSection(r.name).title),
-        cell(r.parts.input),
-        cell(r.parts.type),
-        r.parts.n,
-        `${ratio(r.lower)} – ${ratio(r.upper)}`,
-        ratio(r.value),
-        formatChange(r.change),
-        status[r.verdict],
-        `\`${r.name}\``,
-        "",
-      ].join(" | "),
-    ),
-  ].join("\n");
+  return markdownTable(
+    [
+      "Call",
+      "Input",
+      "Type",
+      "N",
+      "Median interval",
+      "Current / baseline",
+      "Change",
+      "Alert",
+      "ID",
+    ],
+    rows.map((r) => [
+      caseSection(r.name).title,
+      r.parts.input,
+      r.parts.type,
+      r.parts.n,
+      `${ratio(r.lower)} – ${ratio(r.upper)}`,
+      ratio(r.value),
+      formatChange(r.change),
+      status[r.verdict],
+      `\`${r.name}\``,
+    ]),
+    [3, 4, 5, 6],
+  );
 }
 
 /** Render one paired report for checks, the PR comment and the job summary. */
@@ -76,13 +80,7 @@ export function render(summary: ReportSummary, options: RenderOptions) {
     out.push(
       "",
       "> [!TIP]",
-      "> **" +
-        summary.improvements +
-        " cases faster**. Best: " +
-        summary.best.label +
-        ", **" +
-        formatChange(summary.best.change) +
-        "**.",
+      `> **${summary.improvements} cases faster**. Best: ${summary.best.label}, **${formatChange(summary.best.change)}**.`,
     );
   if (chartRef) out.push("", `![Changes against ${baseRef}](${chartRef})`);
   if (trendRef) out.push("", `![PR benchmark history](${trendRef})`);
@@ -111,11 +109,7 @@ export function render(summary: ReportSummary, options: RenderOptions) {
   if (summary.project && summary.uuid)
     links.push(
       `[Report](https://bencher.dev/perf/${summary.project}/reports/${summary.uuid})`,
-      "[JSON](https://api.bencher.dev/v0/projects/" +
-        summary.project +
-        "/reports/" +
-        summary.uuid +
-        ")",
+      `[JSON](https://api.bencher.dev/v0/projects/${summary.project}/reports/${summary.uuid})`,
     );
   if (options.imagesUnavailable) links.push(`[Images unavailable](${runUrl})`);
   out.push("", `<sub>${links.join(" · ")}</sub>`);
@@ -124,15 +118,5 @@ export function render(summary: ReportSummary, options: RenderOptions) {
 
 /** Keep failed measurement evidence explicit without manufacturing a verdict. */
 export function renderFailure(options: RenderOptions & { reason: string }) {
-  return (
-    "### Benchmarks · " +
-    options.language +
-    " · results unavailable\n\n**" +
-    short(options.hash) +
-    "** results could not be validated: " +
-    options.reason +
-    ". See the [workflow run](" +
-    options.runUrl +
-    ")."
-  );
+  return `### Benchmarks · ${options.language} · results unavailable\n\n**${short(options.hash)}** results could not be validated: ${options.reason}. See the [workflow run](${options.runUrl}).`;
 }

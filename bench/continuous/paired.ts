@@ -174,7 +174,6 @@ export function pairedSummary(runs: LocalRun[], cloud?: BencherReport) {
     benchmark: result.id,
     measure: "paired-time-ratio",
     value: result.ratio,
-    baseline: 1,
     lower: result.low,
     upper: result.high,
     change: result.ratio - 1,

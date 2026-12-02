@@ -2,6 +2,27 @@
 
 import type { PairedVerdict } from "./statistics.ts";
 
+/** Escape pipes and line breaks so arbitrary text stays inside one Markdown table cell. */
+export function markdownCell(value: unknown) {
+  return String(value ?? "unavailable")
+    .replaceAll("|", "\\|")
+    .replace(/[\r\n]+/g, " ");
+}
+
+/** Render a GitHub-flavored Markdown table with optional right-aligned column indices. */
+export function markdownTable(
+  headers: string[],
+  rows: unknown[][],
+  rightAligned: readonly number[] = [],
+) {
+  const rule = headers.map((_, index) => (rightAligned.includes(index) ? "---:" : "---"));
+  return [
+    `| ${headers.map(markdownCell).join(" | ")} |`,
+    `| ${rule.join(" | ")} |`,
+    ...rows.map((row) => `| ${row.map(markdownCell).join(" | ")} |`),
+  ].join("\n");
+}
+
 /** A measured comparison; the enclosing report names its denominator and interval kind. */
 export interface ResultRow {
   id: string;
@@ -23,12 +44,13 @@ export function resultSummary(rows: ResultRow[], priority: "slower" | "faster" =
         Math.abs(Math.log(b.ratio)) - Math.abs(Math.log(a.ratio)) ||
         a.id.localeCompare(b.id),
     );
+  const count = (verdict: PairedVerdict) => rows.filter((row) => row.verdict === verdict).length;
   return {
     measured: rows.length,
-    slower: rows.filter((row) => row.verdict === "slower").length,
-    faster: rows.filter((row) => row.verdict === "faster").length,
-    withinNoise: rows.filter((row) => row.verdict === "within noise").length,
-    inconclusive: rows.filter((row) => row.verdict === "inconclusive").length,
+    slower: count("slower"),
+    faster: count("faster"),
+    withinNoise: count("within noise"),
+    inconclusive: count("inconclusive"),
     focus: changes.slice(0, 5).map(({ id, ratio, low, high, verdict, aaLow, aaHigh }) => ({
       id,
       ratio,

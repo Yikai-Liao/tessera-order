@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 import { caseName, caseSection } from "../catalog.ts";
+import { formatChange } from "../plot/annotations.ts";
 import { type ChangeChart, renderChanges } from "../plot/changes.ts";
 import type { NameCell } from "../plot/layout.ts";
 import {
   BUILD,
-  type ComparedRow,
-  formatChange,
   geomean,
   isMajor,
   MAJOR,
   type ReportSummary,
+  type Row,
   sections,
 } from "./report.ts";
 
@@ -18,7 +18,7 @@ import {
 // are never hidden, and the full report table still includes every case.
 const FOLD_FASTER_BELOW = 0.05;
 
-function nameCell(row: ComparedRow, strong: boolean): NameCell {
+function nameCell(row: Row, strong: boolean): NameCell {
   return { ...caseName(row.name), strong };
 }
 
@@ -28,12 +28,9 @@ export function chartSvg(summary: ReportSummary, base = "main") {
   // Rows arrive worst slowdown first, then best speedup; a stable sort by
   // section keeps that order within each operation and execution.
   const changed = summary.rows
-    .filter(
-      (row): row is ComparedRow => row.verdict === "regression" || row.verdict === "improvement",
-    )
+    .filter((row) => row.verdict !== "within")
     .sort((a, b) => caseSection(a.name).order - caseSection(b.name).order);
-  const small = (row: ComparedRow) =>
-    row.verdict === "improvement" && -row.change < FOLD_FASTER_BELOW;
+  const small = (row: Row) => row.verdict === "improvement" && -row.change < FOLD_FASTER_BELOW;
   const shown = changed.some((row) => !small(row)) ? changed.filter((row) => !small(row)) : changed;
   const folded = changed.length - shown.length;
   const groups: ChangeChart["groups"] = [

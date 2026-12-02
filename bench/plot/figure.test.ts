@@ -4,6 +4,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseHTML } from "linkedom/worker";
 import { label } from "./annotations.ts";
+
+type DomDocument = ReturnType<typeof parseHTML>["document"];
+const queryAll = (doc: DomDocument, selector: string) =>
+  [...doc.querySelectorAll(selector)] as NonNullable<ReturnType<DomDocument["querySelector"]>>[];
+
 import { type CurveChart, renderCurves } from "./curves.ts";
 import { renderFigure } from "./figure.ts";
 import { type RowChart, renderRows } from "./rows.ts";
@@ -69,9 +74,7 @@ test("row SVG tags implementation dots, off-scale marks and selectable cells", (
   });
   const { document } = parseHTML(renderRows(chart));
   // The swarm includes circular paths. The legend's triangle is in a separate mark group.
-  const triangles = Array.from(
-    document.querySelectorAll('[aria-label="dot"]:has(path[d*="A"]) path'),
-  ).filter(
+  const triangles = queryAll(document, '[aria-label="dot"]:has(path[d*="A"]) path').filter(
     (path) =>
       path
         .getAttribute("d")
@@ -89,7 +92,7 @@ test("row SVG tags implementation dots, off-scale marks and selectable cells", (
     );
   assert.equal(document.querySelector('[data-comparison-heading="Speed"]')?.textContent, "SPEED");
   assert.deepEqual(
-    Array.from(document.querySelectorAll("[data-comparison-row-name]"), (name) => [
+    queryAll(document, "[data-comparison-row-name]").map((name) => [
       name.getAttribute("data-comparison-row-name"),
       name.getAttribute("data-comparison-row-group"),
       name.textContent,
@@ -100,7 +103,7 @@ test("row SVG tags implementation dots, off-scale marks and selectable cells", (
     ],
   );
   assert.deepEqual(
-    Array.from(document.querySelectorAll('[data-comparison-cell="0"]'), (cell) => [
+    queryAll(document, '[data-comparison-cell="0"]').map((cell) => [
       cell.getAttribute("data-comparison-row"),
       cell.textContent,
     ]),
@@ -196,7 +199,7 @@ test("curves ending together share a label, and only a clipped curve adds the ed
   const svg = renderCurves(chart(1));
   const { document } = parseHTML(svg);
   assert.deepEqual(
-    Array.from(document.querySelectorAll('[aria-label="line"] path[data-implementation]'), (path) =>
+    queryAll(document, '[aria-label="line"] path[data-implementation]').map((path) =>
       path.getAttribute("data-implementation"),
     ),
     ["std-stable", "rdst", "tessera"],

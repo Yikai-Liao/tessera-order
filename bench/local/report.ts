@@ -4,7 +4,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { caseLabel } from "../catalog.ts";
 import { renderRows } from "../plot/rows.ts";
-import { resultSummary } from "../summary.ts";
+import { markdownTable, resultSummary } from "../summary.ts";
 import { type LayoutRun, summarizeLayouts } from "./layout.ts";
 import { type LocalRun, summarizeLocal } from "./model.ts";
 
@@ -17,22 +17,15 @@ async function writeLayoutFigures(
   for (const [index, summary] of summaries.entries()) {
     const unit = summary.layouts[0].baselineNs >= 1000 ? 1000 : 1;
     const label = unit === 1000 ? "µs" : "ns";
-    const rows = summary.layouts.flatMap((layout) => [
-      {
+    const rows = summary.layouts.flatMap((layout) =>
+      (["baseline", "current"] as const).map((role) => ({
         seed: layout.seed,
-        role: "baseline",
-        value: layout.baselineNs / unit,
-        low: layout.baselineLowNs / unit,
-        high: layout.baselineHighNs / unit,
-      },
-      {
-        seed: layout.seed,
-        role: "current",
-        value: layout.currentNs / unit,
-        low: layout.currentLowNs / unit,
-        high: layout.currentHighNs / unit,
-      },
-    ]);
+        role,
+        value: layout[`${role}Ns`] / unit,
+        low: layout[`${role}LowNs`] / unit,
+        high: layout[`${role}HighNs`] / unit,
+      })),
+    );
     const low = Math.min(...rows.map((row) => row.low)) * 0.97;
     const high = Math.max(...rows.map((row) => row.high)) * 1.03;
     const filename = `layout-${index + 1}.svg`;
@@ -82,12 +75,11 @@ export async function renderLocalReport(directory: string, input?: LocalRun | La
   const layoutFigures = layoutSummaries ? await writeLayoutFigures(directory, layoutSummaries) : "";
   const runs =
     result.schema === 2
-      ? result.layouts.map(({ seed, run }) => ({
-          title: `Layout seed ${seed} · ${run.configuration}`,
-          run,
-        }))
-      : [{ title: result.configuration, run: result }];
+      ? result.layouts.map(({ seed, run }) => ({ title: `Layout seed ${seed}`, run }))
+      : [{ title: "Default", run: result }];
   const run = runs[0].run;
+  const compiler = run.builds?.current.rustc;
+  const flags = run.builds?.current.cargo_encoded_rustflags.replaceAll("\u001f", " ");
   const range = (low: number | undefined, high: number | undefined) =>
     low === undefined || high === undefined ? "—" : `${low.toFixed(4)}–${high.toFixed(4)}`;
   const groups = runs.map(({ title, run }) => ({ title, summaries: summarizeLocal(run) }));
@@ -117,29 +109,42 @@ export async function renderLocalReport(directory: string, input?: LocalRun | La
     },
     axis: ["← less time", "more time →"],
   });
-  const table = [
-    `| Layout | Case | Current / baseline | Median interval | Screen |`,
-    "| --- | --- | --- | --- | --- |",
-    ...groups.flatMap(({ title, summaries }) =>
-      summaries.map(
-        (s) =>
-          `| ${title} | ${s.id} | ${s.ratio.toFixed(4)} | ${s.low.toFixed(4)}–${s.high.toFixed(4)} | ${s.verdict} |`,
-      ),
+  const table = markdownTable(
+    ["Layout", "Case", "Current / baseline", "Median interval", "Screen"],
+    groups.flatMap(({ title, summaries }) =>
+      summaries.map((s) => [
+        title,
+        s.id,
+        s.ratio.toFixed(4),
+        `${s.low.toFixed(4)}–${s.high.toFixed(4)}`,
+        s.verdict,
+      ]),
     ),
-  ].join("\n");
+  );
   const layoutTable = layoutSummaries
-    ? [
-        "| Case | Median ratio across layouts | Observed ratio range | Baseline spread | Current spread |",
-        "| --- | --- | --- | --- | --- |",
-        ...layoutSummaries.map(
-          (s) =>
-            `| ${s.id} | ${s.ratio.toFixed(4)} | ${s.low.toFixed(4)}–${s.high.toFixed(4)} | ${(s.baselineSpread * 100).toFixed(2)}% | ${(s.currentSpread * 100).toFixed(2)}% |`,
-        ),
-      ].join("\n")
+    ? markdownTable(
+        [
+          "Case",
+          "Median ratio across layouts",
+          "Observed ratio range",
+          "Baseline spread",
+          "Current spread",
+        ],
+        layoutSummaries.map((s) => [
+          s.id,
+          s.ratio.toFixed(4),
+          `${s.low.toFixed(4)}–${s.high.toFixed(4)}`,
+          `${(s.baselineSpread * 100).toFixed(2)}%`,
+          `${(s.currentSpread * 100).toFixed(2)}%`,
+        ]),
+      )
+    : "";
+  const buildNote = compiler
+    ? ` Compiler: \`${compiler.split("\n")[0]}\`${flags ? ` (\`${flags}\`)` : ""}.`
     : "";
   const markdown = `# Local comparison
 
-Baseline: \`${run.baseline}\`. Working-tree HEAD: \`${run.head}\` (${run.dirty ? "modified" : "clean"}).
+Baseline: \`${run.baseline}\`. Working-tree HEAD: \`${run.head}\` (${run.dirty ? "modified" : "clean"}).${buildNote}
 
 Adjacent A/B samples alternate AB/BA order. The median ratio and its distribution-free 99% interval describe the paired samples; an alert requires the entire interval outside 0.95–1.05. Coverage assumes independent samples and does not include code-placement effects. Input restoration, verification and IPC are outside the sort clock. Raw pairs are retained; this is a regression screen, not proof of source-change causality.
 

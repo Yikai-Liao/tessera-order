@@ -10,8 +10,26 @@ import {
   textWidth,
 } from "./annotations.ts";
 import { implementationAttributes, markAttributes, renderFigure } from "./figure.ts";
-import { type NameCell, nameWidth } from "./layout.ts";
+import { type NameCell, nameWidth, panelHeader, placeGroups } from "./layout.ts";
 import { theme } from "./theme.ts";
+
+/** Each implementation's Speed/Rank cells by row; the catalog owns its label and colour. */
+export type FigureSelection = Record<string, { rows: [string, string][] }>;
+
+export interface ComparisonHeadline {
+  /** The operation's name without parameters, such as `Stable selection`. */
+  operation: string;
+  /** Tessera's speed relative to the standard library's stable call, in the ranking's case. */
+  speed: number;
+  /** Tessera's rank among the ranking's stable implementations, and how many there are. */
+  rank: number;
+  of: number;
+  memoryBytes: number | null;
+  /** The standard library stable call's extra memory. */
+  referenceMemoryBytes: number | null;
+  /** The ranking's plural noun, such as `selections`. */
+  noun: string;
+}
 
 export type Tone = "primary" | "radix" | "comparison" | "composition";
 export interface Mark {
@@ -50,7 +68,12 @@ export interface RowChart {
   axis: [string, string];
 }
 
-const depth: Record<Tone, number> = { comparison: 0, radix: 1, composition: 1.5, primary: 2 };
+export const toneDepth: Record<Tone, number> = {
+  comparison: 0,
+  radix: 1,
+  composition: 1.5,
+  primary: 2,
+};
 const radius = (mark: Mark) => (mark.tone === "primary" ? (mark.hollow ? 5.5 : 6.5) : 4);
 const tickSize = theme.font.tiny;
 
@@ -113,8 +136,7 @@ export function renderRows(spec: RowChart) {
       throw new Error("Rows require matching value cells and positive finite plot values");
   }
 
-  const { pad, headerRule } = theme.layout;
-  const top = headerRule + 14;
+  const { pad } = theme.layout;
   const rowHeight = rows.some((row) => row.name.sub) ? theme.layout.row : theme.layout.singleRow;
   const columnWidths = spec.columns.map((heading, index) =>
     Math.max(
@@ -132,18 +154,7 @@ export function renderRows(spec: RowChart) {
   const left = pad + namesWidth + 28;
   const right = columns[0] - columnWidths[0] - 24;
 
-  let y = top;
-  const layout = groups.map((group, index) => {
-    y += index ? 10 : 0;
-    const titleY = y + 12;
-    y += 22;
-    const placed = group.rows.map((row) => {
-      const cy = y + rowHeight / 2;
-      y += rowHeight;
-      return { row, cy };
-    });
-    return { title: group.title, titleY, placed };
-  });
+  const { top, y, groups: layout } = placeGroups(groups, rowHeight);
   const bottom = y + 4,
     axisY = bottom + 18;
   const x: Plot.ScaleOptions = {
@@ -161,9 +172,7 @@ export function renderRows(spec: RowChart) {
   const swatchY = legendY + (!Array.isArray(spec.legend) && hasComposition ? 16 : 0);
   const height = swatchY + 18;
   const annotations: Plot.Markish[] = [
-    label(spec.title, pad, 40, { size: theme.font.title, strong: true }),
-    label(spec.guide, pad, 60, { size: 11, tone: ink.muted }),
-    Plot.ruleY([headerRule], { x1: pad, x2: width - pad, stroke: ink.rule }),
+    ...panelHeader(spec.title, spec.guide, width),
     label(spec.axis[0], left, directionY, { size: 11, tone: ink.muted }),
     label(spec.axis[1], right, directionY, { size: 11, tone: ink.muted, anchor: "end" }),
   ];
@@ -315,7 +324,8 @@ export function renderRows(spec: RowChart) {
         });
       }
       const ordered = [...row.marks].sort(
-        (a, b) => depth[a.tone] + Number(!!a.hollow) / 2 - depth[b.tone] - Number(!!b.hollow) / 2,
+        (a, b) =>
+          toneDepth[a.tone] + Number(!!a.hollow) / 2 - toneDepth[b.tone] - Number(!!b.hollow) / 2,
       );
       const primary = ordered.filter((mark) => mark.tone === "primary");
       const competitors = ordered.filter((mark) => mark.tone !== "primary");

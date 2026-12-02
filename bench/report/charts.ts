@@ -29,13 +29,15 @@ import {
 import type { NameCell } from "../plot/layout.ts";
 import {
   type RowChart as Chart,
+  type ComparisonHeadline,
+  type FigureSelection,
   type Mark,
   type PlotRow as Row,
   renderRows,
   type Swatch,
 } from "../plot/rows.ts";
 import { geomean, median } from "../statistics.ts";
-import type { ComparisonHeadline, FigureSelection } from "../tracking/result.ts";
+import { markdownTable as formatMarkdownTable } from "../summary.ts";
 import { formatBytes, ordinal, times } from "./format.ts";
 import { toneOf } from "./implementation-tone.ts";
 import {
@@ -191,9 +193,8 @@ const SHORT = 1000;
 
 const formatLength = (n: number) => n.toLocaleString("en-US");
 const formatNs = (v: number) => `${Number(v.toPrecision(3))} ns`;
-function markdownTable(headers: string[], rows: string[][]) {
-  return `| ${headers.join(" | ")} |\n| ${headers.map(() => "---").join(" | ")} |\n${rows.map((r) => `| ${r.join(" | ")} |`).join("\n")}\n`;
-}
+const markdownTable = (headers: string[], rows: string[][]) =>
+  `${formatMarkdownTable(headers, rows)}\n`;
 
 // A symmetric speed axis in doublings around the reference, wide enough for
 // the data. Left of the centre the labels are fractions, so a tick and a
@@ -463,6 +464,46 @@ function fieldTable(t: Terms, rows: [string, Standing][], nsPerKey?: number[]) {
   );
 }
 
+function buildFieldFigure(
+  t: Terms,
+  options: {
+    name: string;
+    subject: string;
+    summary: string;
+    guide: string;
+    unit: string;
+    title?: string;
+    groups: Chart["groups"];
+    plotted: [string, Standing][];
+    nsPerKey?: number[];
+  },
+): Figure {
+  const standings = options.plotted.map(([, s]) => s);
+  const title = options.title ?? fieldTitle(standings, options.unit);
+  return {
+    name: options.name,
+    subject: options.subject,
+    summary: options.summary,
+    title,
+    ...renderedField(
+      {
+        title,
+        guide: options.guide,
+        columns: ["Speed", "Rank"],
+        groups: options.groups,
+        scale: speedScale(
+          standings.flatMap((s) => [s.tessera, ...s.speeds.map((v) => v.speed)]),
+          t.referenceLabel,
+        ),
+        axis: SPEED_AXIS,
+        legend: kindLegend,
+      },
+      standings,
+    ),
+    table: fieldTable(t, options.plotted, options.nsPerKey),
+  };
+}
+
 const rankPosition = new Intl.NumberFormat("en-US", {
   style: "percent",
   maximumFractionDigits: 2,
@@ -523,33 +564,32 @@ export function parameterFigures(field: Field): Figure[] {
       ];
     });
     if (!plotted.length) return [];
-    const standings = plotted.map(([, s]) => s);
-    const title = fieldTitle(standings, "cases");
     return [
-      {
+      buildFieldFigure(t, {
         name: `parameter-${parameter.id}`,
         subject: `Speed by ${label}`,
         summary: `Each group holds one input and changes only its ${label}. Each dot is one ${t.one} relative to ${t.referenceLabel}. Record inputs rank only stable ${t.many}.`,
-        title,
-        ...renderedField(
-          {
-            title,
-            guide: `${isRank ? "Rank position (zero-based index) · " : ""}speed vs ${t.referenceLabel}`,
-            columns: ["Speed", "Rank"],
-            groups,
-            scale: speedScale(
-              standings.flatMap((s) => [s.tessera, ...s.speeds.map((v) => v.speed)]),
-              t.referenceLabel,
-            ),
-            axis: SPEED_AXIS,
-            legend: kindLegend,
-          },
-          standings,
-        ),
-        table: fieldTable(t, plotted),
-      },
+        guide: `${isRank ? "Rank position (zero-based index) · " : ""}speed vs ${t.referenceLabel}`,
+        unit: "cases",
+        groups,
+        plotted,
+      }),
     ];
   });
+}
+
+function timedCollector(field: Field, t: Terms) {
+  const plotted: [string, Standing][] = [];
+  const nsPerKey: number[] = [];
+  const row = (ty: string, id: string, input: string, tableLabel = input): Row[] => {
+    const s = standing(field, [id], recordType(ty).task === "records");
+    const ns = field.nsPerKey(id, "tessera");
+    if (!s || ns === null) return [];
+    plotted.push([tableLabel, s]);
+    nsPerKey.push(ns);
+    return [fieldRow(t, { input, sub: "", tag: "" }, s)];
+  };
+  return { plotted, nsPerKey, row };
 }
 
 // Each measured input pattern of one type. Records admit only stable implementations;
@@ -561,48 +601,25 @@ function renderInputs(field: Field, cohort: Cohort, name: string, ty = "u64"): F
     .filter((input) => input.ty === ty && input.len === n)
     .map((input) => input.distribution);
   const stableOnly = recordType(ty).task === "records";
-  const plotted: [string, Standing][] = [];
-  const nsPerKey: number[] = [];
+  const collected = timedCollector(field, t);
   const groups = DISTRIBUTION_GROUPS.map((g) => ({
     title: g.title,
     rows: g.distributions
       .filter(([distributionId]) => patterns.includes(distributionId))
-      .flatMap(([distributionId, label]) => {
-        const id = t.id(ty, distributionId, n);
-        const s = standing(field, [id], stableOnly);
-        const ns = field.nsPerKey(id, "tessera");
-        if (!s || ns === null) return [];
-        plotted.push([label, s]);
-        nsPerKey.push(ns);
-        return [fieldRow(t, { input: label, sub: "", tag: "" }, s)];
-      }),
+      .flatMap(([distributionId, label]) => collected.row(ty, t.id(ty, distributionId, n), label)),
   })).filter((g) => g.rows.length);
   // The element-type figure already shows a type's shared pattern; a panel needs a few more.
-  if (plotted.length < (ty === "u64" ? 1 : 3)) return null;
-  const standings = plotted.map(([, s]) => s);
-  const title = fieldTitle(standings, "inputs");
-  return {
+  if (collected.plotted.length < (ty === "u64" ? 1 : 3)) return null;
+  return buildFieldFigure(t, {
     name,
     subject: `${elements(ty)} by input pattern`,
     summary: `Each row is one input pattern. Each dot is one ${stableOnly ? `stable ${t.one} (records keep equal keys in order)` : t.one}, placed by its speed relative to ${t.referenceLabel}; the columns give Tessera's speed and rank.`,
-    title,
-    ...renderedField(
-      {
-        title,
-        guide: `${formatLength(n)} ${elements(ty)} · each dot is one ${stableOnly ? "stable " : ""}${t.one}, placed by its speed relative to ${t.referenceLabel}`,
-        columns: ["Speed", "Rank"],
-        groups,
-        scale: speedScale(
-          standings.flatMap((s) => [s.tessera, ...s.speeds.map((v) => v.speed)]),
-          t.referenceLabel,
-        ),
-        axis: SPEED_AXIS,
-        legend: kindLegend,
-      },
-      standings,
-    ),
-    table: fieldTable(t, plotted, nsPerKey),
-  };
+    guide: `${formatLength(n)} ${elements(ty)} · each dot is one ${stableOnly ? "stable " : ""}${t.one}, placed by its speed relative to ${t.referenceLabel}`,
+    unit: "inputs",
+    groups,
+    plotted: collected.plotted,
+    nsPerKey: collected.nsPerKey,
+  });
 }
 
 // One pattern at each sweep length, one group per type, so a reader follows how Tessera's
@@ -638,36 +655,22 @@ function renderLengths(field: Field, cohort: Cohort): Figure | null {
     )
     .filter((g) => g.rows.length);
   if (!plotted.length) return null;
-  const standings = plotted.map(([, s]) => s);
   // The shortest length from which Tessera leads at every longer measured length, if any.
   const from = lengths.find((len) => firsts.every(([at, first]) => at < len || first));
-  const title =
-    from === lengths[0] || from === undefined
-      ? fieldTitle(standings, "cases")
-      : `Fastest from ${formatLength(from)} elements up`;
   const input = distribution(distributionId).label;
-  return {
+  return buildFieldFigure(t, {
     name: "lengths",
     subject: "Speed by input length",
     summary: `Each row is one input length, on the ${input} input. Each dot is one ${t.one}, placed by its speed relative to ${t.referenceLabel}; records compare only stable ${t.many}.`,
-    title,
-    ...renderedField(
-      {
-        title,
-        guide: `${input} input · each dot is one ${t.one}, placed by its speed relative to ${t.referenceLabel}`,
-        columns: ["Speed", "Rank"],
-        groups,
-        scale: speedScale(
-          standings.flatMap((s) => [s.tessera, ...s.speeds.map((v) => v.speed)]),
-          t.referenceLabel,
-        ),
-        axis: SPEED_AXIS,
-        legend: kindLegend,
-      },
-      standings,
-    ),
-    table: fieldTable(t, plotted),
-  };
+    guide: `${input} input · each dot is one ${t.one}, placed by its speed relative to ${t.referenceLabel}`,
+    unit: "cases",
+    title:
+      from === lengths[0] || from === undefined
+        ? undefined
+        : `Fastest from ${formatLength(from)} elements up`,
+    groups,
+    plotted,
+  });
 }
 
 // Every pattern of the short-input types, grouped by length and type, where fixed per-call
@@ -675,53 +678,32 @@ function renderLengths(field: Field, cohort: Cohort): Figure | null {
 function renderShort(field: Field, cohort: Cohort): Figure | null {
   const t = terms(field.operation);
   const { lengths, types } = cohort.short;
-  const plotted: [string, Standing][] = [];
-  const nsPerKey: number[] = [];
+  const collected = timedCollector(field, t);
   const distributions = DISTRIBUTION_GROUPS.flatMap((g) => g.distributions);
   const groups = lengths
     .flatMap((len) =>
       types.map((ty) => {
-        const stableOnly = recordType(ty).task === "records";
+        const title = `${formatLength(len)} ${elements(ty)}`;
         return {
-          title: `${formatLength(len)} ${elements(ty)}`,
-          rows: distributions.flatMap(([distributionId, label]) => {
-            const id = t.id(ty, distributionId, len);
-            const s = standing(field, [id], stableOnly);
-            const ns = field.nsPerKey(id, "tessera");
-            if (!s || ns === null) return [];
-            plotted.push([`${label} · ${formatLength(len)} ${elements(ty)}`, s]);
-            nsPerKey.push(ns);
-            return [fieldRow(t, { input: label, sub: "", tag: "" }, s)];
-          }),
+          title,
+          rows: distributions.flatMap(([distributionId, label]) =>
+            collected.row(ty, t.id(ty, distributionId, len), label, `${label} · ${title}`),
+          ),
         };
       }),
     )
     .filter((g) => g.rows.length);
-  if (!plotted.length) return null;
-  const standings = plotted.map(([, s]) => s);
-  const title = fieldTitle(standings, "inputs");
-  return {
+  if (!collected.plotted.length) return null;
+  return buildFieldFigure(t, {
     name: "short",
     subject: "Short inputs",
     summary: `Each row is one input pattern, grouped by length and element type. Each dot is one ${t.one}, placed by its speed relative to ${t.referenceLabel}; records compare only stable ${t.many}.`,
-    title,
-    ...renderedField(
-      {
-        title,
-        guide: `${lengths.map(formatLength).join(" and ")} elements · each dot is one ${t.one}, placed by its speed relative to ${t.referenceLabel}`,
-        columns: ["Speed", "Rank"],
-        groups,
-        scale: speedScale(
-          standings.flatMap((s) => [s.tessera, ...s.speeds.map((v) => v.speed)]),
-          t.referenceLabel,
-        ),
-        axis: SPEED_AXIS,
-        legend: kindLegend,
-      },
-      standings,
-    ),
-    table: fieldTable(t, plotted, nsPerKey),
-  };
+    guide: `${lengths.map(formatLength).join(" and ")} elements · each dot is one ${t.one}, placed by its speed relative to ${t.referenceLabel}`,
+    unit: "inputs",
+    groups,
+    plotted: collected.plotted,
+    nsPerKey: collected.nsPerKey,
+  });
 }
 
 // Each element type over the cohort's type patterns. Records admit
@@ -745,30 +727,15 @@ function renderTypes(field: Field, cohort: Cohort): Figure | null {
     .filter((g) => g.rows.length);
   // A comparison of element types needs at least two of them.
   if (plotted.length < 2) return null;
-  const standings = plotted.map(([, s]) => s);
-  const title = fieldTitle(standings, "types");
-  return {
+  return buildFieldFigure(t, {
     name: "types",
     subject: "Element types",
     summary: `Each row is one key or record type. Each dot is one ${t.one}, placed by its speed relative to ${t.referenceLabel}; records compare only stable ${t.many}.`,
-    title,
-    ...renderedField(
-      {
-        title,
-        guide: `${formatLength(cohort.n)} elements · speed relative to ${t.referenceLabel}, ${cohort.typeDistributionsLabel}`,
-        columns: ["Speed", "Rank"],
-        groups,
-        scale: speedScale(
-          standings.flatMap((s) => [s.tessera, ...s.speeds.map((v) => v.speed)]),
-          t.referenceLabel,
-        ),
-        axis: SPEED_AXIS,
-        legend: kindLegend,
-      },
-      standings,
-    ),
-    table: fieldTable(t, plotted),
-  };
+    guide: `${formatLength(cohort.n)} elements · speed relative to ${t.referenceLabel}, ${cohort.typeDistributionsLabel}`,
+    unit: "types",
+    groups,
+    plotted,
+  });
 }
 
 /** Each implementation's peak extra memory for one operation on one input pattern at several lengths. */
@@ -1044,10 +1011,7 @@ export function renderParallel({
       ...rows.flatMap((row) => [row.tessera, row.rayon]),
       ...(serialSpeed === null ? [] : [serialSpeed]),
     ],
-    "",
-  );
-  scale.ticks = scale.ticks.map((tick) =>
-    tick.value === 1 ? { ...tick, label: "Rayon · 1" } : tick,
+    "Rayon · 1",
   );
   const cells = (values: number[]) => values.map(times);
   return {
@@ -1160,10 +1124,7 @@ function renderSelected(dataset: Dataset, summaries: Map<string, Summary>): Figu
       },
     ];
     const bounds = groups.flatMap((group) => group.rows.flatMap((row) => row.span!));
-    const scale = speedScale(bounds, "");
-    scale.ticks = scale.ticks.map((tick) =>
-      tick.value === 1 ? { ...tick, label: "Tessera" } : tick,
-    );
+    const scale = speedScale(bounds, "Tessera");
     const title = `${recordType(input.ty).label} · ${input.distribution} · ${formatLength(input.len)} records`;
     return [
       {
@@ -1210,7 +1171,6 @@ const RELEASE: Cohort = {
   typeDistributionsLabel: `geometric mean over the ${distributions.length} baseline input patterns`,
 };
 
-/** One figure for a first impression: the ranking with each sort's extra memory. */
 /**
  * Every comparison figure the field supports for one cohort, in reading order. With
  * `memory`, the ranking adds an extra-memory column and becomes the `overview` figure.

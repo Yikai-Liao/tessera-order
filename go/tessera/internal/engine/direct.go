@@ -13,8 +13,29 @@ type directOps[T any] struct {
 
 func integerVarying[K integer](records []K, candidate Uint128) Uint128 {
 	return scanVariationBatches(records, candidate, func(chunk []K) variationSummary {
-		union, intersection := chunk[0], chunk[0]
-		for _, key := range chunk[1:] {
+		u0, i0 := chunk[0], chunk[0]
+		u1, i1 := u0, i0
+		u2, i2 := u0, i0
+		u3, i3 := u0, i0
+		tail := chunk[1:]
+		// Unroll four elements per iteration to break the loop-carried OR/AND
+		// chain and avoid cache-line alignment cliffs on tight scalar loops.
+		n := len(tail) &^ 3
+		for j := 0; j < n; j += 4 {
+			s := tail[j : j+4 : j+4]
+			a, b, c, d := s[0], s[1], s[2], s[3]
+			u0 |= a
+			i0 &= a
+			u1 |= b
+			i1 &= b
+			u2 |= c
+			i2 &= c
+			u3 |= d
+			i3 &= d
+		}
+		union := (u0 | u1) | (u2 | u3)
+		intersection := (i0 & i1) & (i2 & i3)
+		for _, key := range tail[n:] {
 			union |= key
 			intersection &= key
 		}

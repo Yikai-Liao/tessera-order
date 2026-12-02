@@ -19,8 +19,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: bench-diagnostics-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: bench-diagnostics-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   evidence:
@@ -29,7 +29,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -42,7 +41,7 @@ jobs:
       - name: Fixed-work attribution signals
         if: inputs.mode == 'counters'
         env:
-          BASELINE: ${{ inputs.baseline || github.event.pull_request.base.sha || github.sha }}
+          BASELINE: ${{ inputs.baseline || github.sha }}
         run: >-
           bun run tools compare counters "$BASELINE"
           --plan bench/plans/diagnostics.toml

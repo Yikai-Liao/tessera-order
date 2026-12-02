@@ -146,26 +146,12 @@ jobs:
       - name: Measure extra memory across lengths
         run: bun bench/tracking/growth.ts
       - name: Publish the sweep with ordinary Git
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          gh auth setup-git
-          git init -q bench/results/history
-          cd bench/results/history
-          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          for attempt in 1 2 3; do
-            git fetch origin benchmark-data
-            git checkout -B benchmark-data FETCH_HEAD
-            bun "$GITHUB_WORKSPACE/bench/tracking/publish.ts" growth ../growth/growth.json
-            git add -- growth.json comparison.json
-            git diff --cached --quiet && break
-            git commit -s -m "chore(bench): record memory growth ${GITHUB_SHA:0:7}" -m 'Assisted-by: Claude'
-            git push origin HEAD:refs/heads/benchmark-data && break
-            [ "$attempt" != 3 ] || exit 1
-          done
+        uses: ./.github/actions/push-benchmark-data
+        with:
+          target: growth
+          input: ../growth/growth.json
+          summary: memory growth
+          allow-orphan: "true"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -195,8 +181,6 @@ jobs:
       contents: write
     env:
       TRACKING_COLUMN: ${{ matrix.column }}
-      # Every column of an implementation publishes into the implementation's data directory.
-      TRACKING_IMPLEMENTATION: ${{ matrix.implementation }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -222,31 +206,12 @@ jobs:
           trap 'docker logout registry.bencher.dev' EXIT
           bun bench/tracking/run.ts
       - name: Append monthly summary with ordinary Git
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          gh auth setup-git
-          git init -q bench/results/history
-          cd bench/results/history
-          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          for attempt in 1 2 3; do
-            remote=$(git ls-remote --heads origin benchmark-data)
-            if [ -n "$remote" ]; then
-              git fetch origin benchmark-data
-              git checkout -B benchmark-data FETCH_HEAD
-            else
-              git checkout --orphan "initial-$attempt"
-            fi
-            bun "$GITHUB_WORKSPACE/bench/tracking/publish.ts" "$TRACKING_IMPLEMENTATION" ../tracking/*.jsonl
-            git add -- "$TRACKING_IMPLEMENTATION" comparison.json
-            git diff --cached --quiet && break
-            git commit -s -m "chore(bench): record $TRACKING_COLUMN performance ${GITHUB_SHA:0:7}" -m 'Assisted-by: OpenAI'
-            git push origin HEAD:refs/heads/benchmark-data && break
-            [ "$attempt" != 3 ] || exit 1
-          done
+        uses: ./.github/actions/push-benchmark-data
+        with:
+          target: ${{ matrix.implementation }}
+          input: ../tracking/*.jsonl
+          summary: ${{ matrix.column }} performance
+          allow-orphan: "true"
       - uses: actions/upload-artifact@v7
         if: always()
         with:

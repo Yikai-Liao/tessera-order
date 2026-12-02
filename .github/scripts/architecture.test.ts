@@ -224,6 +224,14 @@ test("TypeScript policies enforce cycle-free runtime imports, plot isolation and
   const tsOk = (f: Record<string, string>) => assert.deepEqual(tsMap(f), []);
   tsBad("ts-cycle", { "bench/a.ts": 'import "./b.ts";', "bench/b.ts": 'export * from "./a.ts";' });
   tsBad("ts-cycle", { "bench/a.ts": 'import "./b.js";', "bench/b.ts": 'import "./a.js";' });
+  tsBad("ts-cycle", {
+    "bench/a.ts": 'import { b } from "./b\\u002ejs"; export const a = b;',
+    "bench/b.ts": "import { a } from './a\\x2ejs'; export const b = a;",
+  });
+  tsBad("ts-cycle", {
+    "bench/a.ts": "const b = await import(`./b\\u{2e}js`); export const a = b;",
+    "bench/b.ts": 'import "./a\\u002ets";',
+  });
   tsBad("ts-cycle", { "bench/a.mts": 'import "./b.mjs";', "bench/b.mts": 'import "./a.mjs";' });
   tsBad("ts-cycle", { "bench/a.cts": 'import "./b.cjs";', "bench/b.cts": 'import "./a.cjs";' });
   tsOk({
@@ -231,9 +239,11 @@ test("TypeScript policies enforce cycle-free runtime imports, plot isolation and
     "bench/b.ts": 'import { a } from "./a.ts"; export type B = typeof a;',
   });
   tsOk({
-    "bench/a.ts": 'import { b } from "./b.js"; export const a = b;',
-    "bench/b.ts": 'import type { a } from "./a.js"; export const b = 1; export type A = typeof a;',
+    "bench/a.ts": 'import { b } from "./b\\u002ejs"; export const a = b;',
+    "bench/b.ts":
+      'import type { a } from "./a\\u002ejs"; export const b = 1; export type A = typeof a;',
   });
+  tsBad("plot-boundary", { "bench/plot/curves.ts": 'import "node\\u003afs";' });
   for (const bad of ["node:fs", "fs/promises", "../catalog.ts", "../../tools/x.ts", ".github/x"])
     tsBad("plot-boundary", { "bench/plot/curves.ts": `import "${bad}";` });
   tsOk({

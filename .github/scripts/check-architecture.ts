@@ -260,9 +260,11 @@ export function checkGoSource(path: string, source: string): string[] {
       const body = group ?? single;
       if (body !== undefined) {
         const base = offset + m.indexOf(body);
-        for (const spec of body.matchAll(/(?:^|[;\n])\s*([^\s"`]+)?\s*("([^"]*)"|`([^`]*)`)/g)) {
+        for (const spec of body.matchAll(
+          /(?:^|[;\n])\s*([^\s"`]+)?\s*("((?:\\.|[^"\\])*)"|`([^`]*)`)/g,
+        )) {
           const [, alias, , quoted, raw] = spec;
-          const target = raw ?? (JSON.parse(`"${quoted}"`) as string);
+          const target = raw ?? decodeEscapes(quoted!);
           const pos = at(base + spec.index!);
           if (inGo && (target === "simd/archsimd" || target.startsWith("simd/archsimd/")))
             diagnostics.add(`${pos} [go-simd] Use portable simd instead of simd/archsimd.`);
@@ -295,6 +297,32 @@ export function checkGoSource(path: string, source: string): string[] {
   return [...diagnostics];
 }
 
+function decodeEscapes(body: string): string {
+  return body.replace(
+    /\\(?:\r\n|[\r\n\u2028\u2029]|x([0-9a-fA-F]{2})|u\{([0-9a-fA-F]+)\}|U([0-9a-fA-F]{8})|u([0-9a-fA-F]{4})|([0-7]{1,3})|([abfnrtv])|([\s\S]))/g,
+    (
+      _,
+      hex?: string,
+      brace?: string,
+      u32?: string,
+      u16?: string,
+      oct?: string,
+      ctrl?: string,
+      ch?: string,
+    ) => {
+      if (hex !== undefined) return String.fromCharCode(Number.parseInt(hex, 16));
+      if (brace !== undefined || u32 !== undefined) {
+        const cp = Number.parseInt((brace ?? u32)!, 16);
+        return cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+      }
+      if (u16 !== undefined) return String.fromCharCode(Number.parseInt(u16, 16));
+      if (oct !== undefined) return String.fromCharCode(Number.parseInt(oct, 8));
+      if (ctrl !== undefined)
+        return { a: "\x07", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v" }[ctrl]!;
+      return ch ?? "";
+    },
+  );
+}
 function isTypeOnlyImport(node: SgNode): boolean {
   if (node.children().some((c) => c.kind() === "type")) return true;
   const clause = node.children().find((c) => /^(import|export)_clause$/.test(String(c.kind())));
@@ -311,12 +339,12 @@ function isTypeOnlyImport(node: SgNode): boolean {
 
 function stringLiteralValue(node: SgNode | null | undefined): string | undefined {
   if (!node) return undefined;
-  if (node.kind() === "string") return node.text().slice(1, -1);
+  if (node.kind() === "string") return decodeEscapes(node.text().slice(1, -1));
   if (
     node.kind() === "template_string" &&
     !node.namedChildren().some((c) => c.kind() === "template_substitution")
   )
-    return node.text().slice(1, -1);
+    return decodeEscapes(node.text().slice(1, -1).replace(/\r\n/g, "\n"));
   return undefined;
 }
 

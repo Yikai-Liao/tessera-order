@@ -140,3 +140,24 @@ test("report uses the prepared plan from its own run instead of a publisher pres
     await writeFile(join(out, dir, "plan.json"), JSON.stringify(plan));
   assert.equal((await readPaired(out, source, prepared)).length, CONTINUOUS_SHARDS);
 });
+
+test("shardCases spreads wide parallel cases across shards instead of clustering them", () => {
+  const wideParallel = [
+    "go/argsort/rec128_u64/random/1000000/s1/t4",
+    "go/sort/rec128_u64/random/1000000/s1/t4",
+    "go/sort/rec128_u64/sparse_digits/1000000/s1/t4",
+    "go/sort/rec128_u64/far_swaps/1000000/s1/t4",
+  ];
+  const others = [
+    "go/sort/u64/random/1000000/s1/t4",
+    "go/sort/u64/sorted/1000000/s1/t4",
+    "go/sort/u64/random/1000000/s1/serial",
+    "go/sort/u64/sorted/1000000/s1/serial",
+  ];
+  const all = [...wideParallel, ...others];
+  for (let index = 1; index <= 4; index++) {
+    const shard = shardCases(all, index, 4);
+    const wideCount = shard.filter((id) => wideParallel.includes(id)).length;
+    assert.equal(wideCount, 1, `shard ${index} should carry one wide parallel case`);
+  }
+});

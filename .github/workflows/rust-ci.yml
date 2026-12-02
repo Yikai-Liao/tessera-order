@@ -105,6 +105,7 @@ jobs:
           components: miri, rust-src
       - uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ matrix.mode }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The sysroot depends on the compiler, not on the crate's feature set.
       # An exact key prevents reusing it across nightly compiler versions.
@@ -137,16 +138,24 @@ jobs:
         if: matrix.mode == 'serial'
 
   asan:
+    name: asan (${{ matrix.mode }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [serial, rayon]
+    env:
+      # opt-level=2 preserves optimized SIMD codegen under ASan without -O3 compile blowup.
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      RUSTFLAGS: -Zsanitizer=address
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ matrix.mode }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --release --target x86_64-unknown-linux-gnu -p tessera-order --all-targets
-        env:
-          RUSTFLAGS: -Zsanitizer=address
-      - run: cargo test --release --target x86_64-unknown-linux-gnu -p tessera-order --all-targets --features rayon
-        env:
-          RUSTFLAGS: -Zsanitizer=address
+      - if: matrix.mode == 'serial'
+        run: cargo test --release --target x86_64-unknown-linux-gnu -p tessera-order --all-targets
+      - if: matrix.mode == 'rayon'
+        run: cargo test --release --target x86_64-unknown-linux-gnu -p tessera-order --all-targets --features rayon

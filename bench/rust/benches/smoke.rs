@@ -26,6 +26,12 @@ fn measure(
             || std::thread::available_parallelism().unwrap().get() >= kernel.worker_threads(),
         "insufficient allowed CPUs"
     );
+    let settings = revision_sampling(case.len);
+    if std::env::var_os("TESSERA_BENCH_PAIRED").is_some() {
+        // Paired sessions verify every warm and sample batch inside `sampling::serve`.
+        tessera_bench::sampling::serve(id, kernel, case.len, settings);
+        return;
+    }
     kernel.restore(1);
     kernel.run_batch();
     kernel.check().expect("verified output");
@@ -40,11 +46,6 @@ fn measure(
         tessera_counted_sorts(&mut || kernel.run_batch());
         kernel.check().expect("verified output");
         println!("{}", serde_json::json!({ "id": id, "sorts": count }));
-        return;
-    }
-    let settings = revision_sampling(case.len);
-    if std::env::var_os("TESSERA_BENCH_PAIRED").is_some() {
-        tessera_bench::sampling::serve(id, kernel, case.len, settings);
         return;
     }
     let mut group = criterion.benchmark_group(id.rsplit_once('/').expect("timed case ID").0);
@@ -121,9 +122,11 @@ fn main() {
     } else {
         "rust"
     };
+    // Skip spawning a throwaway Go capability worker when the caller already picked
+    // specific case IDs; `prepare_kernel` still rejects unsupported cases.
     let mut go_capabilities = go_worker
         .as_deref()
-        .filter(|_| variant.adapter == "go")
+        .filter(|_| variant.adapter == "go" && (listing || selected.is_none()))
         .map(tessera_bench::go::capabilities)
         .transpose()
         .expect("start Go capability worker");
@@ -138,9 +141,10 @@ fn main() {
         .filter(|(case, e)| selected.as_ref().is_none_or(|ids| ids.lines().any(|id| id == case.worker_id(language, *e))))
         // The consumed filter drops its untimed worker before timing starts.
         .filter(move |(case, e)| {
-            if let Some(query) = go_capabilities.as_mut() {
-                query(variant.name, case, *e).expect("Go capability")["route"]
-                    .is_string()
+            if variant.adapter == "go" {
+                go_capabilities.as_mut().is_none_or(|query| {
+                    query(variant.name, case, *e).expect("Go capability")["route"].is_string()
+                })
             } else {
                 variant.supports(&CaseInput::new(&case.probe()), *e)
             }
@@ -203,6 +207,9 @@ fn main() {
             )
             .expect("prepare Go kernel")
         } else {
+            // Build Rust's stable reference before warm-up so lazy initialization
+            // never consumes the per-sample warm-up wall budget.
+            input.prepare_reference();
             variant
                 .prepare(&input, execution, bytes)
                 .expect("listed capability changed")

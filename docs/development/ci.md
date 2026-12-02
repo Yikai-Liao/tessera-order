@@ -38,7 +38,7 @@ Keep lanes bounded: the account's 20 concurrent slots are shared by benchmarks, 
 | Repository-wide formatting, lints, type checks and CI scripts | `lint` | the same |
 | Library tests | Linux stable and MSRV, macOS stable, Windows stable | all four platforms, stable and MSRV |
 | Miri: serial backend and Rayon ownership fixtures | two parallel jobs | the same |
-| AddressSanitizer | `asan` | the same |
+| AddressSanitizer | two parallel jobs (serial and Rayon) | the same |
 | `cargo package` | in `rust / lint` | the same |
 | Go tests, each with formatting and vet | Linux amd64 and macOS arm64 in scalar (`GOEXPERIMENT=nosimd`) and SIMD modes, Windows amd64 scalar; at most three cells run at once | the same |
 | Go race detector (both build modes), a 20-second run of each fuzz target | `go / Go race and fuzz` on Linux | the same |

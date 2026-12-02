@@ -51,7 +51,7 @@ func main() {
 
 // One process lists capabilities or prepares one slot. Stdout is protocol data.
 func serve(input io.Reader, output io.Writer) error {
-	reader := bufio.NewReader(input)
+	reader := bufio.NewReaderSize(input, 1<<20)
 	write := json.NewEncoder(output).Encode
 	var slot prepared
 	for {

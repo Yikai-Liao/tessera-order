@@ -56,18 +56,19 @@ export async function treeHash(root: string) {
 
 /** Return whether an extracted vendor directory's stamp and contents match `source`. */
 export async function verifySource(path: string, source: NativeSource) {
-  let stamp: Record<string, unknown>;
   try {
-    stamp = JSON.parse(await readFile(resolve(path, ".tessera-source.json"), "utf8"));
+    const stamp: Record<string, unknown> = JSON.parse(
+      await readFile(resolve(path, ".tessera-source.json"), "utf8"),
+    );
+    return (
+      Object.entries(source).every(
+        ([key, value]) => JSON.stringify(stamp[key]) === JSON.stringify(value),
+      ) && stamp.tree_sha256 === (await treeHash(path))
+    );
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw error;
   }
-  return (
-    Object.entries(source).every(
-      ([key, value]) => JSON.stringify(stamp[key]) === JSON.stringify(value),
-    ) && stamp.tree_sha256 === (await treeHash(path))
-  );
 }
 
 /** Verify pinned metadata and the extracted tree without contacting the network. */

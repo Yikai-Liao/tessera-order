@@ -82,6 +82,10 @@ test("shared code statistics exclude comments and tests and support commits and 
   );
   await rm(join(root, "rust/tessera-order"), { recursive: true });
   assert.equal((await codeChange("HEAD", undefined, root)).current, 0);
+
+  await write({ "rust/tessera-sort/src/refine.rs": "fn legacy() {}\n" });
+  const preRename = await commit("pre-rename layout");
+  await assert.rejects(codeChange(preRename, "HEAD^", root), /Unsupported pre-rename revision/);
 });
 
 test("figure trace instrumentation is not production code", async () => {

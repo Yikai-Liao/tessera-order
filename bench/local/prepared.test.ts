@@ -8,8 +8,9 @@ import { type TestContext, test } from "node:test";
 import { revisionSampling } from "../catalog.ts";
 import { parsePlan } from "../plan.ts";
 import { createTempDir } from "../test-git.ts";
+import { sourceHash } from "../workspace.ts";
 import type { LocalRun, PreparedPair } from "./model.ts";
-import { comparePrepared, revisionHarnessHash } from "./runner.ts";
+import { comparePrepared } from "./runner.ts";
 
 const id = "rust/sort/u64/random/48/s1/serial";
 const hash = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
@@ -70,7 +71,12 @@ require('node:readline').createInterface({input: process.stdin}).on('line', requ
     source: {
       baseline: "b".repeat(64),
       current: "a".repeat(64),
-      harness: await revisionHarnessHash(root, go),
+      harness: go
+        ? createHash("sha256")
+            .update(await sourceHash(join(root, "bench/rust")))
+            .update(await sourceHash(join(root, "bench/go")))
+            .digest("hex")
+        : await sourceHash(join(root, "bench/rust")),
       catalog: hash("fixture\n"),
     },
     binaries: { baseline: hash(worker), current: hash(worker) },
@@ -148,13 +154,15 @@ test("Go prepared pairs use the shared coordinator and verify frozen sidecars", 
   await comparePrepared(f);
   const measured: LocalRun = JSON.parse(await readFile(join(f.out, "local.json"), "utf8"));
   assert.equal(measured.samples[f.run.cases[0]].length, revisionSampling(48).samples);
-  for (const damage of ["contents", "source", "escape"] as const)
+  for (const damage of ["contents", "source", "coordinator", "escape"] as const)
     await t.test(damage, async (sub) => {
       const damaged = await fixture(sub, true);
       const path = join(damaged.prepared, damaged.run.go!.binaryPaths.current);
       if (damage === "contents") await writeFile(path, "changed worker");
       if (damage === "source")
         await writeFile(join(damaged.root, "bench/go/fixture.go"), "changed source");
+      if (damage === "coordinator")
+        await writeFile(join(damaged.root, "bench/rust/fixture.rs"), "changed coordinator");
       if (damage === "escape") {
         const outside = join(damaged.root, "outside");
         await writeFile(outside, "go sidecar");

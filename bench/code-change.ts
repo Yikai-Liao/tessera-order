@@ -48,7 +48,24 @@ export async function codeChange(
       .split("\0")
       .filter((path) => ENGINE.test(path) || MODULE_ROOT.test(path));
     const files = new Map<string, string>();
-    if (!paths.length) return files;
+    if (!paths.length) {
+      if (revision) {
+        const legacy = await git([
+          "ls-tree",
+          "-r",
+          "--name-only",
+          "-z",
+          revision,
+          "--",
+          "rust/tessera-sort/",
+        ]);
+        if (legacy.length)
+          throw new Error(
+            `Unsupported pre-rename revision ${revision.slice(0, 12)}: found rust/tessera-sort/ without ${SOURCE_DIR}`,
+          );
+      }
+      return files;
+    }
     const tree = join(temporary, revision ?? "working");
     if (revision) await copyLibraryRevision(root, revision, tree);
     else {

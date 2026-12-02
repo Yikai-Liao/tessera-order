@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -524,6 +524,14 @@ test("Clausecker full notice and tracked shell SPDX headers are enforced", async
   t.after(() => rm(root, { recursive: true, force: true }));
   const checker = resolve(".github/scripts/check-architecture.ts");
   execFileSync("git", ["init", "-q"], { cwd: root });
+  await mkdir(join(root, "go"), { recursive: true });
+  await mkdir(join(root, "rust/tessera-order"), { recursive: true });
+  for (const target of ["AGENTS.md", "go/AGENTS.md", "README.md", "LICENSE"])
+    await writeFile(join(root, target), "placeholder\n");
+  await symlink("AGENTS.md", join(root, "CLAUDE.md"));
+  await symlink("AGENTS.md", join(root, "go/CLAUDE.md"));
+  await symlink("../../README.md", join(root, "rust/tessera-order/README.md"));
+  await symlink("../../LICENSE", join(root, "rust/tessera-order/LICENSE"));
   const cases: [string, string, string][] = [
     [
       "bench/helper.sh",
@@ -564,6 +572,12 @@ test("Clausecker full notice and tracked shell SPDX headers are enforced", async
   for (const [rel, , validSrc] of cases) await writeFile(join(root, rel), validSrc);
   const valid = spawnSync(process.execPath, [checker], { cwd: root, encoding: "utf8" });
   assert.equal(valid.status, 0, valid.stderr);
+
+  await rm(join(root, "go/CLAUDE.md"));
+  await rm(join(root, "go/AGENTS.md"));
+  const missingBoth = spawnSync(process.execPath, [checker], { cwd: root, encoding: "utf8" });
+  assert.equal(missingBoth.status, 1, missingBoth.stderr);
+  assert.match(missingBoth.stderr, /go\/CLAUDE\.md:1:1 \[symlink\]/);
 });
 
 test("push-benchmark-data retries on latest remote history and fails on fetch errors", async (t) => {

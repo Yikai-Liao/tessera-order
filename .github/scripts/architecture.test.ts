@@ -39,12 +39,24 @@ test("the repository satisfies the architecture policies", async () => {
   assert.deepEqual(await checkRepository(), []);
 });
 
+async function seedCanonicalLinks(root: string) {
+  await mkdir(join(root, "go"), { recursive: true });
+  await mkdir(join(root, "rust/tessera-order"), { recursive: true });
+  for (const target of ["AGENTS.md", "go/AGENTS.md", "README.md", "LICENSE"])
+    await writeFile(join(root, target), "placeholder\n");
+  await symlink("AGENTS.md", join(root, "CLAUDE.md"));
+  await symlink("AGENTS.md", join(root, "go/CLAUDE.md"));
+  await symlink("../../README.md", join(root, "rust/tessera-order/README.md"));
+  await symlink("../../LICENSE", join(root, "rust/tessera-order/LICENSE"));
+}
+
 test("the CLI checks untracked Rust source and skips deleted and ignored files", async () => {
   const root = await mkdtemp(join(tmpdir(), "tessera-architecture-"));
   const script = fileURLToPath(new URL("./check-architecture.ts", import.meta.url));
   const run = () => spawnSync(process.execPath, [script], { cwd: root, encoding: "utf8" });
   try {
     execFileSync("git", ["init", "-q"], { cwd: root });
+    await seedCanonicalLinks(root);
     await mkdir(join(root, engine), { recursive: true });
     await writeFile(join(root, engine, "deleted.rs"), "#![allow(warnings)]");
     execFileSync("git", ["add", `${engine}/deleted.rs`], { cwd: root });
@@ -211,9 +223,16 @@ test("TypeScript policies enforce cycle-free runtime imports, plot isolation and
     assert.ok(tsMap(f).some((d) => d.includes(`[${r}]`)));
   const tsOk = (f: Record<string, string>) => assert.deepEqual(tsMap(f), []);
   tsBad("ts-cycle", { "bench/a.ts": 'import "./b.ts";', "bench/b.ts": 'export * from "./a.ts";' });
+  tsBad("ts-cycle", { "bench/a.ts": 'import "./b.js";', "bench/b.ts": 'import "./a.js";' });
+  tsBad("ts-cycle", { "bench/a.mts": 'import "./b.mjs";', "bench/b.mts": 'import "./a.mjs";' });
+  tsBad("ts-cycle", { "bench/a.cts": 'import "./b.cjs";', "bench/b.cts": 'import "./a.cjs";' });
   tsOk({
     "bench/a.ts": 'import type { B } from "./b.ts"; export const a = 1;',
     "bench/b.ts": 'import { a } from "./a.ts"; export type B = typeof a;',
+  });
+  tsOk({
+    "bench/a.ts": 'import { b } from "./b.js"; export const a = b;',
+    "bench/b.ts": 'import type { a } from "./a.js"; export const b = 1; export type A = typeof a;',
   });
   for (const bad of ["node:fs", "fs/promises", "../catalog.ts", "../../tools/x.ts", ".github/x"])
     tsBad("plot-boundary", { "bench/plot/curves.ts": `import "${bad}";` });
@@ -281,13 +300,15 @@ test("license headers, Clausecker notices and canonical symlinks are enforced", 
   }
   const root = await mkdtemp(join(tmpdir(), "tessera-symlinks-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  await mkdir(join(root, "go"), { recursive: true });
-  await mkdir(join(root, "rust/tessera-order"), { recursive: true });
   assert.equal((await checkSymlinks(root)).length, 4);
-  await symlink("AGENTS.md", join(root, "CLAUDE.md"));
+  await seedCanonicalLinks(root);
+  assert.deepEqual(await checkSymlinks(root), []);
+  await rm(join(root, "go/AGENTS.md"));
+  assert.equal((await checkSymlinks(root)).length, 1);
+  await rm(join(root, "go/CLAUDE.md"));
+  assert.equal((await checkSymlinks(root)).length, 1);
+  await writeFile(join(root, "go/AGENTS.md"), "placeholder\n");
   await symlink("AGENTS.md", join(root, "go/CLAUDE.md"));
-  await symlink("../../README.md", join(root, "rust/tessera-order/README.md"));
-  await symlink("../../LICENSE", join(root, "rust/tessera-order/LICENSE"));
   assert.deepEqual(await checkSymlinks(root), []);
   await rm(join(root, "CLAUDE.md"));
   await writeFile(join(root, "CLAUDE.md"), "regular file");

@@ -309,6 +309,17 @@ function isTypeOnlyImport(node: SgNode): boolean {
   return specs.length > 0 && specs.every((s) => s.children().some((c) => c.kind() === "type"));
 }
 
+function stringLiteralValue(node: SgNode | null | undefined): string | undefined {
+  if (!node) return undefined;
+  if (node.kind() === "string") return node.text().slice(1, -1);
+  if (
+    node.kind() === "template_string" &&
+    !node.namedChildren().some((c) => c.kind() === "template_substitution")
+  )
+    return node.text().slice(1, -1);
+  return undefined;
+}
+
 function tsImports(source: string) {
   const any = [
     { kind: "import_statement" },
@@ -321,21 +332,48 @@ function tsImports(source: string) {
     const loc = `${line + 1}:${column + 1}`;
     if (node.kind() === "call_expression") {
       const fn = node.field("function");
-      const arg = node.field("arguments")?.namedChildren()[0];
-      if ((fn?.kind() !== "import" && fn?.text() !== "require") || arg?.kind() !== "string")
+      const specifier = stringLiteralValue(node.field("arguments")?.namedChildren()[0]);
+      if ((fn?.kind() !== "import" && fn?.text() !== "require") || specifier === undefined)
         continue;
       const inType = node
         .ancestors()
         .some((a) => /type_alias|interface|type_annotation/.test(String(a.kind())));
-      out.push({ specifier: arg.text().slice(1, -1), runtime: !inType, loc });
+      out.push({ specifier, runtime: !inType, loc });
     } else {
-      const str = node.field("source");
-      if (str)
-        out.push({ specifier: str.text().slice(1, -1), runtime: !isTypeOnlyImport(node), loc });
+      const specifier = stringLiteralValue(node.field("source"));
+      if (specifier !== undefined) out.push({ specifier, runtime: !isTypeOnlyImport(node), loc });
     }
   }
   return out;
 }
+
+function resolveTsTarget(
+  dir: string,
+  specifier: string,
+  has: (path: string) => boolean,
+): string | undefined {
+  const base = posix.normalize(posix.join(dir, specifier));
+  const candidates = [base];
+  if (/\.[cm]?js$/.test(base)) {
+    const stem = base.slice(0, -2);
+    candidates.push(`${stem}ts`);
+    if (base.endsWith(".js")) candidates.push(`${stem}tsx`);
+  } else if (base.endsWith(".jsx")) {
+    candidates.push(`${base.slice(0, -3)}tsx`);
+  } else {
+    candidates.push(
+      `${base}.ts`,
+      `${base}.mts`,
+      `${base}.cts`,
+      `${base}/index.ts`,
+      `${base}/index.mts`,
+      `${base}/index.cts`,
+    );
+  }
+  return candidates.find(has);
+}
+
+const isRelative = (specifier: string) => /^\.\.?(?:\/|$)/.test(specifier);
 
 /** Check TypeScript boundaries (plot isolation, bootstrap scripts) and runtime import cycles. */
 export function checkTypeScriptGraph(files: ReadonlyMap<string, string>): string[] {
@@ -344,10 +382,15 @@ export function checkTypeScriptGraph(files: ReadonlyMap<string, string>): string
     [...files].sort(([a], [b]) => a.localeCompare(b)).map(([p, src]) => [p, tsImports(src)]),
   );
   const bootstrap = new Set([...bootstrapScripts].filter((p) => parsed.has(p)));
-  for (const path of bootstrap)
+  const queue = [...bootstrap];
+  for (const path of queue)
     for (const { specifier } of parsed.get(path) ?? []) {
-      const resolved = posix.normalize(posix.join(posix.dirname(path), specifier));
-      if (specifier.startsWith("./") && parsed.has(resolved)) bootstrap.add(resolved);
+      if (!isRelative(specifier)) continue;
+      const target = resolveTsTarget(posix.dirname(path), specifier, (p) => parsed.has(p));
+      if (target && !bootstrap.has(target)) {
+        bootstrap.add(target);
+        queue.push(target);
+      }
     }
   const edges = new Map<string, { target: string; loc: string }[]>();
   for (const [path, imports] of parsed) {
@@ -355,23 +398,22 @@ export function checkTypeScriptGraph(files: ReadonlyMap<string, string>): string
     const local: { target: string; loc: string }[] = [];
     for (const { specifier, runtime, loc } of imports) {
       if (path.startsWith("bench/plot/") && !path.endsWith(".test.ts")) {
-        const ok = specifier.startsWith("./")
+        const ok = isRelative(specifier)
           ? posix.normalize(posix.join(dir, specifier)).startsWith("bench/plot/")
           : !/^([./]|node:|bun:|(bench|tools|\.github)(\/|$))/.test(specifier) &&
             !nodeBuiltins.has(specifier.split("/")[0]);
         if (!ok) diagnostics.add(`${path}:${loc} [plot-boundary] Disallowed import ${specifier}.`);
       }
       if (bootstrap.has(path)) {
+        const resolved = posix.normalize(posix.join(dir, specifier));
         const sibling =
-          specifier.startsWith("./") &&
-          /^\.github\/scripts\/[^/]+\.ts$/.test(posix.normalize(posix.join(dir, specifier)));
+          isRelative(specifier) && /^\.github\/scripts\/[^/]+\.(?:[cm]?ts|[cm]?js)$/.test(resolved);
         if (!specifier.startsWith("node:") && !sibling)
           diagnostics.add(`${path}:${loc} [bootstrap-boundary] Disallowed import ${specifier}.`);
       }
       // Type-only imports are erased before evaluation; check runtime edges for cycles.
-      if (runtime && specifier.startsWith(".")) {
-        const base = posix.normalize(posix.join(dir, specifier));
-        const target = [base, `${base}.ts`, `${base}/index.ts`].find((c) => files.has(c));
+      if (runtime && isRelative(specifier)) {
+        const target = resolveTsTarget(dir, specifier, (c) => files.has(c));
         if (target) local.push({ target, loc });
       }
     }
@@ -431,14 +473,14 @@ export function checkLicenseHeader(path: string, source: string): string[] {
 }
 
 /** Check canonical repository symlinks and their exact relative targets. */
-export async function checkSymlinks(root = ".", requireAll = true): Promise<string[]> {
+export async function checkSymlinks(root = "."): Promise<string[]> {
   const out: string[] = [];
   for (const [link, expected] of canonicalSymlinks) {
     const full = join(root, link);
     const stat = await lstat(full).catch(() => null);
-    const ok = stat
-      ? stat.isSymbolicLink() && (await readlink(full)) === expected
-      : !requireAll && !(await lstat(join(dirname(full), expected)).catch(() => null));
+    const targetStat = await lstat(join(dirname(full), expected)).catch(() => null);
+    const ok =
+      Boolean(stat?.isSymbolicLink()) && (await readlink(full)) === expected && targetStat !== null;
     if (!ok) out.push(`${link}:1:1 [symlink] Expected symbolic link to ${expected}.`);
   }
   return out;
@@ -451,7 +493,7 @@ const gitList = (...args: string[]) =>
 
 export async function checkRepository(): Promise<string[]> {
   const tracked = new Set(gitList("--cached"));
-  const sourceRe = /\.(rs|go|ts|js|mjs|c|cpp|h|sh|vue|css)$|(?:^|\/)Dockerfile$/;
+  const sourceRe = /\.(rs|go|[cm]?ts|[cm]?js|c|cpp|h|sh|vue|css)$|(?:^|\/)Dockerfile$/;
   const paths = [...new Set(gitList("--cached", "--others", "--exclude-standard"))].filter((p) =>
     sourceRe.test(p),
   );
@@ -468,10 +510,11 @@ export async function checkRepository(): Promise<string[]> {
       if (path.startsWith(`${sourceRoot}/`) && path.endsWith(".rs"))
         diagnostics.push(...checkRustSource(path, source));
       if (/^(go|bench\/go)\/.*\.go$/.test(path)) diagnostics.push(...checkGoSource(path, source));
-      if (/^(bench|tools|\.github\/scripts)\/.*\.ts$/.test(path)) tsFiles.set(path, source);
+      if (/^(bench|tools|docs\/\.vitepress|\.github\/scripts)\/.*\.[cm]?ts$/.test(path))
+        tsFiles.set(path, source);
     }),
   );
-  diagnostics.push(...checkTypeScriptGraph(tsFiles), ...(await checkSymlinks(".", false)));
+  diagnostics.push(...checkTypeScriptGraph(tsFiles), ...(await checkSymlinks(".")));
   return [...new Set(diagnostics)].sort();
 }
 

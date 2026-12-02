@@ -12,6 +12,19 @@ import (
 	"github.com/Yikai-Liao/tessera-order/go/tessera"
 )
 
+const (
+	fnvOffset64 uint64 = 14695981039346656037
+	fnvPrime64  uint64 = 1099511628211
+)
+
+func fnv64aWrite(h uint64, data []byte) uint64 {
+	for _, b := range data {
+		h ^= uint64(b)
+		h *= fnvPrime64
+	}
+	return h
+}
+
 type row32 struct{ key, index uint32 }
 type row64 struct {
 	key   uint64
@@ -38,11 +51,15 @@ type records[T comparable, K any] struct {
 }
 
 // recordInput reads the canonical logical-record stream from the coordinator.
-// One reusable byte buffer keeps transport independent of the measured batches.
+// One reusable byte buffer keeps transport independent of the measured batches,
+// hashing the exact decoded bytes in one pass without re-serialization.
 type recordInput struct {
-	reader io.Reader
-	buffer []byte
-	err    error
+	reader  io.Reader
+	buffer  []byte
+	hash    uint64
+	started bool
+	ranks   []int
+	err     error
 }
 
 func (input *recordInput) read(size int) []byte {
@@ -53,12 +70,26 @@ func (input *recordInput) read(size int) []byte {
 		input.err = fmt.Errorf("invalid record field length")
 		return nil
 	}
+	if !input.started {
+		input.hash = fnvOffset64
+		input.started = true
+	}
 	if cap(input.buffer) < size {
 		input.buffer = make([]byte, size)
 	}
 	data := input.buffer[:size]
 	_, input.err = io.ReadFull(input.reader, data)
+	if input.err == nil {
+		input.hash = fnv64aWrite(input.hash, data)
+	}
 	return data
+}
+
+func (input *recordInput) digest() string {
+	if !input.started {
+		return fmt.Sprintf("%016x", fnvOffset64)
+	}
+	return fmt.Sprintf("%016x", input.hash)
 }
 
 func materialize[T any](c inputCase, input *recordInput, width int, convert func([]byte) T) []T {
@@ -115,37 +146,37 @@ func prepare(c inputCase, req request, input *recordInput) (prepared, string) {
 	orderFloat := func(value float64) word { return word{Lo: floatOrder(math.Float64bits(value))} }
 	switch c.Type {
 	case "u32":
-		return direct(c, req, materialize(c, input, 4, u32),
+		return direct(c, req, input, materialize(c, input, 4, u32),
 			func(v uint32) word { return order64(uint64(v)) }, func(b []byte, v uint32) []byte {
 				return binary.LittleEndian.AppendUint32(b, v)
 			})
 	case "u64":
-		return direct(c, req, materialize(c, input, 8, u64), order64, append64)
+		return direct(c, req, input, materialize(c, input, 8, u64), order64, append64)
 	case "u128":
-		return direct(c, req, materialize(c, input, 16, decodeUint128),
+		return direct(c, req, input, materialize(c, input, 16, decodeUint128),
 			func(v word) word { return v }, func(b []byte, v word) []byte { return append64(append64(b, v.Lo), v.Hi) })
 	case "f64":
-		return direct(c, req, materialize(c, input, 8, f64), orderFloat,
+		return direct(c, req, input, materialize(c, input, 8, f64), orderFloat,
 			func(b []byte, v float64) []byte { return append64(b, math.Float64bits(v)) })
 	case "reverse_u64":
 		values := materialize(c, input, 8, func(raw []byte) tessera.ReverseKey[uint64] { return tessera.Reverse(u64(raw)) })
-		return direct(c, req, values,
+		return direct(c, req, input, values,
 			func(v tessera.ReverseKey[uint64]) word { return order64(^v.Value) },
 			func(b []byte, v tessera.ReverseKey[uint64]) []byte { return append64(b, v.Value) })
 	case "reverse_f64":
 		values := materialize(c, input, 8, func(raw []byte) tessera.ReverseKey[float64] { return tessera.Reverse(f64(raw)) })
-		return direct(c, req, values,
+		return direct(c, req, input, values,
 			func(v tessera.ReverseKey[float64]) word { return order64(^orderFloat(v.Value).Lo) },
 			func(b []byte, v tessera.ReverseKey[float64]) []byte { return append64(b, math.Float64bits(v.Value)) })
 	case "row_u32":
 		values := materialize(c, input, 8, decodeRow32)
-		return assemble(c, req, records[row32, uint32]{values: values, key: func(v *row32) uint32 { return v.key },
+		return assemble(c, req, input, records[row32, uint32]{values: values, key: func(v *row32) uint32 { return v.key },
 			order: func(v row32) word { return order64(uint64(v.key)) }, append: func(b []byte, v row32) []byte {
 				return binary.LittleEndian.AppendUint32(binary.LittleEndian.AppendUint32(b, v.key), v.index)
 			}})
 	case "row_u64":
 		values := materialize(c, input, 12, func(raw []byte) row64 { return row64{key: u64(raw), index: u32(raw[8:])} })
-		return assemble(c, req, records[row64, uint64]{values: values, key: func(v *row64) uint64 { return v.key },
+		return assemble(c, req, input, records[row64, uint64]{values: values, key: func(v *row64) uint64 { return v.key },
 			order: func(v row64) word { return order64(v.key) }, append: func(b []byte, v row64) []byte {
 				return binary.LittleEndian.AppendUint32(append64(b, v.key), v.index)
 			}})
@@ -155,13 +186,13 @@ func prepare(c inputCase, req request, input *recordInput) (prepared, string) {
 			copy(value.payload[:], raw[8:])
 			return value
 		})
-		return assemble(c, req, records[wide, uint64]{values: values, key: func(v *wide) uint64 { return v.key },
+		return assemble(c, req, input, records[wide, uint64]{values: values, key: func(v *wide) uint64 { return v.key },
 			order: func(v wide) word { return order64(v.key) }, append: func(b []byte, v wide) []byte {
 				return append(append64(b, v.key), v.payload[:]...)
 			}})
 	case "owned":
 		values := materializeOwned(c, input)
-		return assemble(c, req, records[owned, uint64]{values: values, key: func(v *owned) uint64 { return v.key },
+		return assemble(c, req, input, records[owned, uint64]{values: values, key: func(v *owned) uint64 { return v.key },
 			order: func(v owned) word { return order64(v.key) }, owned: true, append: func(b []byte, v owned) []byte {
 				return append(append64(append64(b, v.key), uint64(len(v.payload))), v.payload...)
 			}})
@@ -180,8 +211,8 @@ func decodeRow32(raw []byte) row32 {
 	return row32{key: binary.LittleEndian.Uint32(raw), index: binary.LittleEndian.Uint32(raw[4:])}
 }
 
-func direct[T comparable](c inputCase, req request, values []T, order func(T) word, appendRecord func([]byte, T) []byte) (prepared, string) {
-	return assemble(c, req, records[T, T]{values: values, order: order, append: appendRecord,
+func direct[T comparable](c inputCase, req request, input *recordInput, values []T, order func(T) word, appendRecord func([]byte, T) []byte) (prepared, string) {
+	return assemble(c, req, input, records[T, T]{values: values, order: order, append: appendRecord,
 		direct: directCalls[T]{tessera.Sort[T], tessera.ParSort[T], tessera.Argsort[T], tessera.ParArgsort[T],
 			func(v []T, i int) { tessera.SelectNth(v, i) }},
 	})

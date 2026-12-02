@@ -75,10 +75,11 @@ export function shardCases(cases: string[], index: number, count: number) {
     const settings = revisionSampling(parsed.len);
     const record = recordType(parsed.ty);
     const bytes = "bytes" in record ? record.bytes : 8;
-    // Account for 2-lane serial concurrency and wider-record preparation/copy overhead.
+    // Account for 2-lane serial concurrency, per-sample input size and wider-record copy overhead.
+    const lengthFactor = 1 + parsed.len / 200_000;
     const widthFactor = 1 + bytes / 64;
     const laneFactor = parsed.execution === "serial" ? 0.5 : 1;
-    return (settings.warm_ms + settings.window_ms) * widthFactor * laneFactor;
+    return (settings.warm_ms + settings.window_ms) * lengthFactor * widthFactor * laneFactor;
   };
   for (const id of cases.toSorted((a, b) => weight(b) - weight(a) || a.localeCompare(b))) {
     const lane = weights.indexOf(Math.min(...weights));

@@ -13,8 +13,12 @@ use super::{
 };
 use crate::case::Row;
 use crate::plan::{Execution, Operation};
+#[cfg(feature = "compare-rust")]
 use rdst::RadixSort;
-use std::{cmp::Reverse, hint::black_box, mem::MaybeUninit, rc::Rc};
+#[cfg(feature = "compare-rust")]
+use std::mem::MaybeUninit;
+use std::{cmp::Reverse, hint::black_box, rc::Rc};
+#[cfg(feature = "compare-rust")]
 use voracious_radix_sort::{RadixSort as VoraciousSort, Radixable};
 
 /// Type-specific Tessera entry points, separate from record identity and ordering.
@@ -35,7 +39,7 @@ pub(super) trait TesseraAdapter: BenchmarkRecord {
     /// Current parallel argsort entry points.
     #[cfg(feature = "parallel-operations")]
     fn par_argsort(records: &[Self]) -> Vec<usize>;
-    #[cfg(feature = "operations")]
+    #[cfg(all(feature = "operations", feature = "compare-rust"))]
     fn sort_index_rows(records: &[Self]) -> Vec<usize>;
     #[cfg(feature = "operations")]
     fn select_nth(records: &mut [Self], index: usize);
@@ -121,7 +125,7 @@ macro_rules! tessera_keys {
             }
 
             slice_operations!(argsort, par_argsort, select_nth);
-            #[cfg(feature = "operations")]
+            #[cfg(all(feature = "operations", feature = "compare-rust"))]
             fn sort_index_rows(records: &[Self]) -> Vec<usize> {
                 operations::sort_index_rows(records, |r| *r)
             }
@@ -156,7 +160,7 @@ macro_rules! tessera_records {
             }
 
             slice_operations!(argsort_by_key, par_argsort_by_key, select_nth_by_key, |r| r.key);
-            #[cfg(feature = "operations")]
+            #[cfg(all(feature = "operations", feature = "compare-rust"))]
             fn sort_index_rows(records: &[Self]) -> Vec<usize> {
                 operations::sort_index_rows(records, |r| r.key)
             }
@@ -173,6 +177,7 @@ macro_rules! tessera_records {
 tessera_records!(Row<u32>, Row<u64>, WideRecord, OwnedRecord);
 
 /// Connects keyed records to the external radix-crate interfaces.
+#[cfg(feature = "compare-rust")]
 macro_rules! radix_record {
     ($t:ty, $key:ty) => {
         impl rdst::RadixKey for $t {
@@ -189,16 +194,21 @@ macro_rules! radix_record {
         }
     };
 }
+#[cfg(feature = "compare-rust")]
 radix_record!(Row<u32>, u32);
+#[cfg(feature = "compare-rust")]
 radix_record!(Row<u64>, u64);
+#[cfg(feature = "compare-rust")]
 radix_record!(WideRecord, u64);
 
 /// Sorts records with glidesort's default buffer.
+#[cfg(feature = "compare-rust")]
 fn glidesort<T: BenchmarkRecord>(records: &mut [T]) {
     glidesort::sort_by(records, T::order);
 }
 
 /// Sorts records with a heap buffer limited to the supplied scratch bytes.
+#[cfg(feature = "compare-rust")]
 fn glidesort_sqrt<T: BenchmarkRecord>(records: &mut [T], scratch_bytes: usize) {
     let mut buffer = Vec::with_capacity(scratch_bytes / size_of::<T>());
     buffer.resize_with(buffer.capacity(), MaybeUninit::uninit);
@@ -290,6 +300,7 @@ impl<T: BenchmarkRecord, F: FnMut(&mut [T])> Kernel for BatchKernel<T, F> {
     }
 }
 /// Adapts radix extraction to index output or an in-place operation.
+#[cfg(feature = "compare-rust")]
 fn prepare_radsort<T: BenchmarkRecord, K: radsort::Key>(
     variant: Variant,
     input: Rc<PreparedRecords<T>>,
@@ -353,11 +364,14 @@ pub fn list_variants() -> Vec<Variant> {
         .implementations
         .iter()
         .filter(|implementation| {
-            implementation.adapter == "common"
-                || (implementation.adapter == "reference" && cfg!(feature = "operations"))
-                || (implementation.adapter == "rayon" && cfg!(feature = "rayon"))
+            implementation.id == "tessera"
+                || (implementation.adapter == "common" && cfg!(feature = "compare-rust"))
+                || (implementation.adapter == "reference"
+                    && cfg!(all(feature = "operations", feature = "compare-rust")))
+                || (implementation.adapter == "rayon"
+                    && cfg!(all(feature = "rayon", feature = "compare-rust")))
                 || (implementation.adapter == "revision" && cfg!(tessera_bench_revisions))
-                || implementation.adapter == "rust"
+                || (implementation.adapter == "rust" && cfg!(feature = "compare-rust"))
                 || (implementation.adapter == "native" && cfg!(feature = "compare-native"))
         })
         .map(Variant::from_catalog)
@@ -374,7 +388,7 @@ pub(super) fn go_variants() -> impl Iterator<Item = Variant> {
 fn try_prepare_common<T: TesseraAdapter>(
     v: Variant,
     input: Rc<PreparedRecords<T>>,
-    scratch_bytes: usize,
+    #[cfg_attr(not(feature = "compare-rust"), allow(unused_variables))] scratch_bytes: usize,
 ) -> Option<Box<dyn Kernel>> {
     if !input.operation().is_sort() {
         #[cfg(feature = "operations")]
@@ -383,7 +397,9 @@ fn try_prepare_common<T: TesseraAdapter>(
         return None;
     }
     Some(match v.name {
-        "tessera" | "tessera-full" => v.prepare_call(input, T::SORT_ROUTE, T::tessera),
+        "tessera" => v.prepare_call(input, T::SORT_ROUTE, T::tessera),
+        #[cfg(feature = "compare-rust")]
+        "tessera-full" => v.prepare_call(input, T::SORT_ROUTE, T::tessera),
 
         #[cfg(tessera_bench_revisions)]
         "tessera-baseline" => v.prepare_call(input, T::SORT_ROUTE, T::baseline),
@@ -391,11 +407,15 @@ fn try_prepare_common<T: TesseraAdapter>(
         "tessera-baseline-copy" => v.prepare_call(input, T::SORT_ROUTE, T::baseline_copy),
         #[cfg(tessera_bench_revisions)]
         "tessera-copy" => v.prepare_call(input, T::SORT_ROUTE, T::current_copy),
+        #[cfg(feature = "compare-rust")]
         "std-stable" => v.prepare_call(input, "slice::sort_by", |v| v.sort_by(T::order)),
+        #[cfg(feature = "compare-rust")]
         "std-unstable" => v.prepare_call(input, "slice::sort_unstable_by", |v| {
             v.sort_unstable_by(T::order);
         }),
+        #[cfg(feature = "compare-rust")]
         "glidesort" => v.prepare_call(input, "glidesort::sort_by", glidesort::<T>),
+        #[cfg(feature = "compare-rust")]
         "glidesort-sqrt" => v.prepare_call(input, "glidesort::sort_with_buffer_by", move |v| {
             glidesort_sqrt(v, scratch_bytes);
         }),
@@ -408,10 +428,13 @@ macro_rules! copy_adapter {
         let v = $v;
         let input = $input;
         match v.name {
+            #[cfg(feature = "compare-rust")]
             "radsort" => Some(prepare_radsort(v, input, $key)),
+            #[cfg(feature = "compare-rust")]
             "voracious" => Some(v.prepare_call(input, "voracious_stable_sort", |v| {
                 v.voracious_stable_sort();
             })),
+            #[cfg(feature = "compare-rust")]
             "rdst" => Some(v.prepare_call(input, "rdst radix_sort_unstable", |v| {
                 v.radix_sort_unstable();
             })),
@@ -517,7 +540,9 @@ impl Variant {
             LAYOUTS.get_or_init(super::native::check_layouts);
         }
         match (self.name, input) {
+            #[cfg(feature = "compare-rust")]
             ("voracious", input) if !matches!(input, CaseInput::U32(_) | CaseInput::U64(_)) => None,
+            #[cfg(feature = "compare-rust")]
             ("radsort", CaseInput::OwnedRecord(v)) => {
                 Some(prepare_radsort(self, Rc::clone(v), |r| r.key))
             }
@@ -529,10 +554,13 @@ impl Variant {
             (_, CaseInput::OwnedRecord(v)) => try_prepare_common(self, Rc::clone(v), scratch_bytes),
             (_, CaseInput::U32(v)) => copy_adapter!(self, Rc::clone(v), scratch_bytes, |k| *k),
             (_, CaseInput::U128(input)) => match self.name {
+                #[cfg(feature = "compare-rust")]
                 "radsort" if input.operation().is_sort() => {
                     Some(self.prepare_call(Rc::clone(input), "radsort::sort", radsort::sort))
                 }
+                #[cfg(feature = "compare-rust")]
                 "radsort" => Some(prepare_radsort(self, Rc::clone(input), |key| *key)),
+                #[cfg(feature = "compare-rust")]
                 "rdst" => Some(self.prepare_call(
                     Rc::clone(input),
                     "rdst radix_sort_unstable",
@@ -605,10 +633,16 @@ mod tests {
     #[test]
     fn adapters_follow_features() {
         let names: Vec<_> = list_variants().iter().map(|v| v.name).collect();
-        assert_eq!(names.contains(&"rayon-stable"), cfg!(feature = "rayon"));
+        assert_eq!(
+            names.contains(&"rayon-stable"),
+            cfg!(all(feature = "rayon", feature = "compare-rust"))
+        );
         assert!(names.contains(&"tessera"));
-        assert!(names.contains(&"std-stable"));
-        assert!(names.contains(&"radsort"));
+        assert_eq!(
+            names.contains(&"std-stable"),
+            cfg!(feature = "compare-rust")
+        );
+        assert_eq!(names.contains(&"radsort"), cfg!(feature = "compare-rust"));
         assert_eq!(
             names.contains(&"fluxsort"),
             cfg!(feature = "compare-native")

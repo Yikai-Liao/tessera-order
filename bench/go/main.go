@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -34,6 +35,8 @@ type request struct {
 	Threads        int       `json:"threads"`
 	Parallel       bool      `json:"parallel"`
 	Batch          int       `json:"batch"`
+	InputFile      string    `json:"input_file,omitempty"`
+	RanksFile      string    `json:"ranks_file,omitempty"`
 }
 
 type capability struct {
@@ -92,8 +95,50 @@ func serve(input io.Reader, output io.Writer) error {
 				return fmt.Errorf("negative record count")
 			}
 			source := recordInput{reader: reader}
+			var fileReader *bufio.Reader
+			var inputFile *os.File
+			if req.InputFile != "" {
+				var openErr error
+				inputFile, openErr = os.Open(req.InputFile)
+				if openErr != nil {
+					return fmt.Errorf("open canonical input file: %w", openErr)
+				}
+				fileReader = bufio.NewReaderSize(inputFile, 1<<20)
+				source.reader = fileReader
+			}
+			if req.RanksFile != "" && req.InputFile == "" {
+				return fmt.Errorf("canonical ranks file requires canonical input file")
+			}
+			var ranksDigest string
+			if req.RanksFile != "" {
+				var ranksErr error
+				source.ranks, ranksDigest, ranksErr = readRanksFile(req.RanksFile, req.Case.Len)
+				if ranksErr != nil {
+					if inputFile != nil {
+						_ = inputFile.Close()
+					}
+					return ranksErr
+				}
+			}
 			var route string
 			slot, route = prepare(req.Case, req, &source)
+			if inputFile != nil {
+				var trailingErr error
+				if source.err == nil && slot.run != nil {
+					if _, err := fileReader.ReadByte(); err == nil {
+						trailingErr = fmt.Errorf("canonical input file has unexpected trailing bytes")
+					} else if err != io.EOF {
+						trailingErr = fmt.Errorf("check canonical input file EOF: %w", err)
+					}
+				}
+				closeErr := inputFile.Close()
+				if source.err == nil && trailingErr != nil {
+					return trailingErr
+				}
+				if source.err == nil && closeErr != nil {
+					return closeErr
+				}
+			}
 			if source.err != nil {
 				return fmt.Errorf("read canonical records: %w", source.err)
 			}
@@ -107,6 +152,9 @@ func serve(input io.Reader, output io.Writer) error {
 				}
 			}
 			result["digest"] = slot.digest()
+			if ranksDigest != "" {
+				result["ranks_digest"] = ranksDigest
+			}
 			if err := write(result); err != nil {
 				return err
 			}
@@ -154,6 +202,47 @@ func measureBatch(slot prepared, count int) (uint64, error) {
 	slot.run()
 	elapsed := time.Since(start)
 	return uint64(max(1, elapsed.Nanoseconds())), slot.check()
+}
+
+func readRanksFile(path string, count int) ([]int, string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, "", fmt.Errorf("open canonical ranks file: %w", err)
+	}
+	reader := bufio.NewReaderSize(file, 1<<20)
+	ranks := make([]int, count)
+	h := fnvOffset64
+	const chunkLen = 1 << 18 // 1 MiB of little-endian uint32 indices
+	buf := make([]byte, min(max(1, count), chunkLen)*4)
+	for i := 0; i < count; {
+		n := min(chunkLen, count-i)
+		raw := buf[:n*4]
+		if _, err := io.ReadFull(reader, raw); err != nil {
+			_ = file.Close()
+			return nil, "", fmt.Errorf("read canonical ranks file: %w", err)
+		}
+		h = fnv64aWrite(h, raw)
+		for j, off := 0, 0; j < n; j, off = j+1, off+4 {
+			idx := int(binary.LittleEndian.Uint32(raw[off:]))
+			if idx < 0 || idx >= count {
+				_ = file.Close()
+				return nil, "", fmt.Errorf("canonical ranks index %d out of bounds for length %d", idx, count)
+			}
+			ranks[i+j] = idx
+		}
+		i += n
+	}
+	if _, err := reader.ReadByte(); err == nil {
+		_ = file.Close()
+		return nil, "", fmt.Errorf("canonical ranks file has unexpected trailing bytes")
+	} else if err != io.EOF {
+		_ = file.Close()
+		return nil, "", fmt.Errorf("check canonical ranks file EOF: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return nil, "", err
+	}
+	return ranks, fmt.Sprintf("%016x", h), nil
 }
 
 func verifyPrepared(slot prepared) error {

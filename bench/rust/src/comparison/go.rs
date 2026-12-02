@@ -202,7 +202,83 @@ pub fn prepare_kernel(
     let mut worker = Worker::start(binary, execution, lock)?;
     let (ready, digest) = worker.case_with_digest("prepare", name, case, execution, Some(input))?;
     let digest = digest.ok_or("missing input digest")?;
-    check_input_digest(case, name, &format!("{digest:016x}"), &ready)?;
+    finish_kernel(
+        worker,
+        name,
+        case,
+        execution,
+        &format!("{digest:016x}"),
+        &ready,
+    )
+}
+
+/// Prepares a Go operation from a pre-serialized canonical input file written by the coordinator.
+///
+/// Go still decodes the records into fresh memory and returns their FNV-64a digest for verification.
+/// When `ranks_file` is supplied, Go also verifies its FNV-64a digest against `expected_ranks_digest`.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_kernel_from_file(
+    binary: &Path,
+    name: &str,
+    case: &InputCase,
+    execution: Execution,
+    lock: Option<&File>,
+    input_file: &Path,
+    expected_digest: &str,
+    ranks_file: Option<&Path>,
+    expected_ranks_digest: Option<&str>,
+) -> Result<Box<dyn super::Kernel>> {
+    let mut worker = Worker::start(binary, execution, lock)?;
+    let mut request = case_descriptor(case, execution);
+    request["action"] = json!("prepare");
+    request["implementation"] = json!(name);
+    request["threads"] = json!(execution.threads().unwrap_or(1));
+    request["parallel"] = json!(execution.threads().is_some());
+    request["input_file"] = json!(
+        input_file
+            .to_str()
+            .ok_or("canonical input file path must be UTF-8")?
+    );
+    if let Some(path) = ranks_file {
+        if expected_ranks_digest.is_none() {
+            return Err("missing expected ranks digest for canonical ranks file".into());
+        }
+        request["ranks_file"] = json!(
+            path.to_str()
+                .ok_or("canonical ranks file path must be UTF-8")?
+        );
+    } else if expected_ranks_digest.is_some() {
+        return Err("expected ranks digest provided without canonical ranks file".into());
+    }
+    let ready = worker.request(&request)?;
+    if ready["id"] != request["id"] {
+        return Err(format!(
+            "Go worker returned the wrong timed ID for {}",
+            request["id"]
+        )
+        .into());
+    }
+    if let Some(expected) = expected_ranks_digest
+        && ready["ranks_digest"].as_str() != Some(expected)
+    {
+        return Err(format!(
+            "{}: Go ranks digest differs from Rust for {name}",
+            case.id()
+        )
+        .into());
+    }
+    finish_kernel(worker, name, case, execution, expected_digest, &ready)
+}
+
+fn finish_kernel(
+    worker: Worker,
+    name: &str,
+    case: &InputCase,
+    execution: Execution,
+    expected_digest: &str,
+    ready: &Value,
+) -> Result<Box<dyn super::Kernel>> {
+    check_input_digest(case, name, expected_digest, ready)?;
     let bytes = ready["buffer_bytes"]
         .as_u64()
         .filter(|&bytes| bytes > 0)
@@ -304,7 +380,16 @@ mod tests {
         drop(worker.diagnostics.take());
         assert!(super::super::lock_worker(&directory, "comparison").is_err());
         worker.stop();
-        assert!(super::super::lock_worker(&directory, "comparison").is_ok());
+        // Concurrent test threads may temporarily duplicate CLOEXEC descriptors
+        // across fork/execve on Linux, so poll briefly until the lock clears.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while super::super::lock_worker(&directory, "comparison").is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker lock remained held after child exit"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         drop(worker);
         std::fs::remove_dir_all(directory).unwrap();
     }

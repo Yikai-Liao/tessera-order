@@ -2,8 +2,6 @@
 
 //! Contracts of the feature-gated Rayon entry points, including the fallback.
 
-#![cfg(feature = "rayon")]
-
 use core::cell::Cell;
 use core::cmp::Reverse;
 use std::collections::HashSet;

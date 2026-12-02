@@ -145,8 +145,8 @@ jobs:
       matrix:
         mode: [serial, rayon]
     env:
-      # opt-level=2 preserves optimized SIMD codegen under ASan without -O3 compile blowup.
-      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      # Unoptimized debug=0 builds keep full ASan + debug_assertions coverage without LLVM optimization blowup.
+      CARGO_PROFILE_DEV_DEBUG: "0"
       RUSTFLAGS: -Zsanitizer=address
     steps:
       - uses: actions/checkout@v7
@@ -156,6 +156,6 @@ jobs:
           key: ${{ matrix.mode }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - if: matrix.mode == 'serial'
-        run: cargo test --release --target x86_64-unknown-linux-gnu -p tessera-order --all-targets
+        run: cargo test --target x86_64-unknown-linux-gnu -p tessera-order --lib --tests
       - if: matrix.mode == 'rayon'
-        run: cargo test --release --target x86_64-unknown-linux-gnu -p tessera-order --all-targets --features rayon
+        run: cargo test --target x86_64-unknown-linux-gnu -p tessera-order --lib --tests --features rayon

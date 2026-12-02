@@ -194,6 +194,19 @@ impl<T: BenchmarkRecord> PreparedRecords<T> {
     /// Computed lazily so foreign workers that build their own reference pay nothing here.
     pub fn reference(&self) -> &[T] {
         self.reference.get_or_init(|| {
+            if size_of::<T>() > 16 {
+                // Sort 8-byte indices instead of shuffling wide records during O(N log N) comparisons.
+                let mut indices: Vec<usize> = (0..self.original.len()).collect();
+                if let Operation::PartitionBuckets { bucket_count } = self.operation {
+                    indices.sort_by_key(|&i| self.original[i].category(bucket_count));
+                } else {
+                    indices.sort_by(|&a, &b| self.original[a].order(&self.original[b]));
+                }
+                return indices
+                    .into_iter()
+                    .map(|i| self.original[i].clone())
+                    .collect();
+            }
             let mut reference = self.original.clone();
             if let Operation::PartitionBuckets { bucket_count } = self.operation {
                 reference.sort_by_key(|record| record.category(bucket_count));
@@ -202,6 +215,18 @@ impl<T: BenchmarkRecord> PreparedRecords<T> {
             }
             reference
         })
+    }
+
+    /// Computes the stable index permutation matching `self.operation`.
+    fn stable_ranks(&self) -> Vec<u32> {
+        let len = u32::try_from(self.original.len()).expect("case length fits in u32");
+        let mut indices: Vec<u32> = (0..len).collect();
+        if let Operation::PartitionBuckets { bucket_count } = self.operation {
+            indices.sort_by_key(|&i| self.original[i as usize].category(bucket_count));
+        } else {
+            indices.sort_by(|&a, &b| self.original[a as usize].order(&self.original[b as usize]));
+        }
+        indices
     }
 
     /// Returns record storage and separately allocated payload bytes.
@@ -346,6 +371,63 @@ impl CaseInput {
             Self::OwnedRecord(v) => _ = v.reference(),
         }
     }
+
+    /// Writes canonical little-endian records to `path` and returns their FNV-64a digest.
+    ///
+    /// # Errors
+    /// Returns any file creation, write or flush error.
+    pub fn write_canonical_file(&self, path: &std::path::Path) -> std::io::Result<u64> {
+        use std::io::Write;
+        let file = std::fs::File::create(path)?;
+        let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
+        let digest = write_input_and_digest(self, &mut writer)?;
+        writer.flush()?;
+        Ok(digest)
+    }
+
+    /// Writes the independent stable reference permutation (`u32` little-endian indices)
+    /// to `path` and returns its FNV-64a digest.
+    ///
+    /// # Errors
+    /// Returns any file creation, write or flush error.
+    pub fn write_canonical_ranks_file(&self, path: &std::path::Path) -> std::io::Result<u64> {
+        use std::io::Write;
+        let ranks = match self {
+            Self::U32(v) => v.stable_ranks(),
+            Self::U64(v) => v.stable_ranks(),
+            Self::U128(v) => v.stable_ranks(),
+            Self::F64(v) => v.stable_ranks(),
+            Self::ReverseU64(v) => v.stable_ranks(),
+            Self::ReverseF64(v) => v.stable_ranks(),
+            Self::Row32(v) => v.stable_ranks(),
+            Self::Row64(v) => v.stable_ranks(),
+            Self::WideRecord(v) => v.stable_ranks(),
+            Self::OwnedRecord(v) => v.stable_ranks(),
+        };
+        let file = std::fs::File::create(path)?;
+        let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
+        let mut hash = 0xcbf29ce484222325u64;
+        const CHUNK_LEN: usize = 16 * 1024;
+        let mut chunk = Vec::with_capacity(CHUNK_LEN * 4);
+        for index in ranks {
+            chunk.extend_from_slice(&index.to_le_bytes());
+            if chunk.len() >= CHUNK_LEN * 4 {
+                for &byte in &chunk {
+                    hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+                }
+                writer.write_all(&chunk)?;
+                chunk.clear();
+            }
+        }
+        if !chunk.is_empty() {
+            for &byte in &chunk {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+            }
+            writer.write_all(&chunk)?;
+        }
+        writer.flush()?;
+        Ok(hash)
+    }
 }
 
 #[cfg(test)]
@@ -408,6 +490,48 @@ mod tests {
         assert!(nan.same(&nan));
         assert!(!nan.same(&other_nan));
         assert!(nan.order(&other_nan).is_gt());
+    }
+
+    #[test]
+    fn canonical_ranks_file_matches_stable_reference() {
+        let dir = std::env::temp_dir().join(format!("tessera-ranks-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ranks.bin");
+        for operation in [
+            Operation::Sort {},
+            Operation::Argsort {},
+            Operation::SelectNth { index: 16 },
+            Operation::PartitionBuckets { bucket_count: 17 },
+        ] {
+            let case = InputCase {
+                ty: "row_u64".into(),
+                distribution: "d16".into(),
+                len: 64,
+                operation,
+            };
+            let input = CaseInput::new(&case);
+            let digest = input.write_canonical_ranks_file(&path).unwrap();
+            let raw = std::fs::read(&path).unwrap();
+            assert_eq!(raw.len(), 64 * 4);
+            let mut hash = 0xcbf29ce484222325u64;
+            for &b in &raw {
+                hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+            }
+            assert_eq!(digest, hash);
+            let CaseInput::Row64(records) = &input else {
+                unreachable!()
+            };
+            let ranks: Vec<usize> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c) as usize)
+                .collect();
+            for (rank, expected) in ranks.into_iter().zip(records.reference()) {
+                assert!(records.original()[rank].same(expected));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 /// Writes logical record fields in their canonical little-endian encoding.

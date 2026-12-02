@@ -196,7 +196,6 @@ jobs:
             "$compiler" -std=c++17 -pedantic-errors -Wall -Wextra -Werror \
               -c bench/rust/native/registry.cpp -o "$RUNNER_TEMP/registry.o"
           done
-      - run: bun run tools --verbose ci check --native --out bench/results/ci
       - uses: actions/setup-go@v7
         with:
           go-version: "1.27.4"
@@ -209,14 +208,13 @@ jobs:
           go test ./...
           GOEXPERIMENT=simd go vet ./...
           GOEXPERIMENT=simd go test ./...
-      - run: bun run tools ci check --go --out bench/results/ci-go
+      - run: bun run tools --verbose ci check --native --go --out bench/results/ci
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: comparison-check-log
           path: |
             bench/results/ci.log
-            bench/results/ci-go.log
           if-no-files-found: ignore
 
 

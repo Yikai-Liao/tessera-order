@@ -34,7 +34,8 @@ jobs:
       # LLVM pads selected branches (including fused compare-and-branch pairs) away
       # from 32-byte boundaries and aligns function entries to 2^6 = 64 bytes.
       # For the Xeon and EPYC replay results, see docs/design/evidence.md#reading-small-case-results.
-      RUSTFLAGS: ${{ inputs.language == 'rust' && '-C target-feature=+crt-static -C llvm-args=-x86-branches-within-32B-boundaries -C llvm-args=-align-all-functions=6' || '' }}
+      # Go preparation reuses the same Rust coordinator flags so it hits the shared cache.
+      RUSTFLAGS: -C target-feature=+crt-static -C llvm-args=-x86-branches-within-32B-boundaries -C llvm-args=-align-all-functions=6
       CC: clang
       CXX: clang++
     outputs:
@@ -55,7 +56,7 @@ jobs:
           # Main tracking saves this key from main; save here only for same-repo PRs while it is off.
           save-if: ${{ inputs.language == 'rust' && inputs.publish && vars.MAIN_BENCHMARKS_ENABLED != 'true' }}
           # Include virtual-root profiles and builder-owned flags in both workflows.
-          shared-key: ${{ inputs.language == 'go' && 'go-benchmark-plan' || format('benchmark-aligned-{0}', hashFiles('Cargo.toml', 'bench/workspace.ts')) }}
+          shared-key: ${{ format('benchmark-aligned-{0}', hashFiles('Cargo.toml', 'bench/workspace.ts')) }}
       - uses: actions/setup-go@v7
         if: inputs.language == 'go'
         with:

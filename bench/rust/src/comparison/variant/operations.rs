@@ -4,7 +4,9 @@
 //! Argsort (serial and parallel) and category grouping retain their allocated
 //! outputs until verification, then discard them before the next timed batch.
 
-use super::{BenchmarkRecord, Kernel, PreparedRecords, TesseraAdapter, Variant, glidesort};
+#[cfg(feature = "compare-rust")]
+use super::glidesort;
+use super::{BenchmarkRecord, Kernel, PreparedRecords, TesseraAdapter, Variant};
 use crate::plan::Operation;
 use std::{hint::black_box, rc::Rc};
 
@@ -100,6 +102,7 @@ fn indices_with_workers<T: BenchmarkRecord>(
 
 /// Materializes keys beside their source positions, stably sorts the rows,
 /// and returns a compact vector of source indices.
+#[cfg(feature = "compare-rust")]
 pub(super) fn sort_index_rows<T, K: tessera_order::RadixKey>(
     source: &[T],
     key: impl Fn(&T) -> K,
@@ -194,9 +197,13 @@ pub(super) fn categories<T: BenchmarkRecord>(
     let name = variant.name;
     let description = match name {
         "tessera" => "public cached-key category sorting plus boundary construction",
+        #[cfg(feature = "compare-rust")]
         "tessera-full" => "Tessera by-key category sorting plus boundary construction",
+        #[cfg(feature = "compare-rust")]
         "std-stable" => "standard stable category sorting plus boundary construction",
+        #[cfg(feature = "compare-rust")]
         "glidesort" => "glidesort stable category sorting plus boundary construction",
+        #[cfg(feature = "compare-rust")]
         "radsort" => "radsort stable category sorting plus boundary construction",
         _ => return None,
     };
@@ -231,6 +238,7 @@ pub(super) fn categories<T: BenchmarkRecord>(
 fn sort_by_category<T: BenchmarkRecord>(name: &str, values: &mut [T], bucket_count: usize) {
     let category = |r: &T| r.category(bucket_count);
     match name {
+        #[cfg(feature = "compare-rust")]
         "tessera-full" => tessera_order::sort_by_key(values, category),
         "tessera" if bucket_count <= 1 << u8::BITS => {
             tessera_order::sort_by_cached_key(values, |r| category(r) as u8);
@@ -242,14 +250,18 @@ fn sort_by_category<T: BenchmarkRecord>(name: &str, values: &mut [T], bucket_cou
             tessera_order::sort_by_cached_key(values, |r| category(r) as u32);
         }
         "tessera" => tessera_order::sort_by_cached_key(values, category),
+        #[cfg(feature = "compare-rust")]
         "std-stable" => values.sort_by_key(category),
+        #[cfg(feature = "compare-rust")]
         "glidesort" => glidesort::sort_by(values, |a, b| category(a).cmp(&category(b))),
+        #[cfg(feature = "compare-rust")]
         "radsort" => radsort::sort_by_key(values, category),
         _ => unreachable!(),
     }
 }
 
 /// Full stable sorting satisfies the selected identity and both memberships.
+#[cfg(feature = "compare-rust")]
 pub(super) fn selection_reference<T: BenchmarkRecord>(
     variant: Variant,
     input: Rc<PreparedRecords<T>>,
@@ -272,12 +284,14 @@ pub(super) fn prepare<T: TesseraAdapter>(
         Operation::PartitionBuckets { bucket_count } => categories(v, input, bucket_count),
         Operation::Argsort {} => Some(match v.name {
             "tessera" => indices(v, input, "public stable argsort", T::argsort),
+            #[cfg(feature = "compare-rust")]
             "tessera-full" => indices(
                 v,
                 input,
                 "Tessera stable sort of (key, index) rows and index extraction",
                 T::sort_index_rows,
             ),
+            #[cfg(feature = "compare-rust")]
             "std-stable" | "glidesort" | "std-unstable" => indices(
                 v,
                 input,
@@ -301,9 +315,13 @@ pub(super) fn prepare<T: TesseraAdapter>(
             "tessera" => v.prepare_call(input, "public stable single selection", move |values| {
                 T::select_nth(values, index)
             }),
+            #[cfg(feature = "compare-rust")]
             "tessera-full" => selection_reference(v, input, T::tessera),
+            #[cfg(feature = "compare-rust")]
             "std-stable" => selection_reference(v, input, |values| values.sort_by(T::order)),
+            #[cfg(feature = "compare-rust")]
             "glidesort" => selection_reference(v, input, glidesort::<T>),
+            #[cfg(feature = "compare-rust")]
             "std-unstable" => v.prepare_call(
                 input,
                 "slice unstable single selection; arbitrary equal-key members",
@@ -331,6 +349,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(feature = "compare-rust")]
     #[test]
     fn std_unstable_argsort_verifies_exact_tie_order() {
         let variant = variant("std-unstable");

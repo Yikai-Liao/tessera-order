@@ -3,7 +3,6 @@
 package main
 
 import (
-	"cmp"
 	"fmt"
 	"hash/fnv"
 	"runtime"
@@ -32,108 +31,132 @@ type rank128 struct {
 	idx    int
 }
 
-func cmpRank64(a, b rank64) int {
-	if a.key != b.key {
-		return cmp.Compare(a.key, b.key)
-	}
-	return cmp.Compare(a.idx, b.idx)
-}
-
-func cmpRank128(a, b rank128) int {
-	if a.hi != b.hi {
-		return cmp.Compare(a.hi, b.hi)
-	}
-	if a.lo != b.lo {
-		return cmp.Compare(a.lo, b.lo)
-	}
-	return cmp.Compare(a.idx, b.idx)
-}
-
-// sortRanked sorts packed key-index pairs using Go's standard library sort across
-// GOMAXPROCS workers, independent of tessera. Unique indices preserve stable ties.
-func sortRanked[E any](entries []E, compare func(E, E) int) []E {
-	const minChunk = 16384
-	workers := runtime.GOMAXPROCS(0)
-	if workers <= 1 || len(entries) < minChunk*2 {
-		slices.SortFunc(entries, compare)
+// lsdSort64 is a textbook 256-bin LSD counting sort independent of tessera.
+// Skipping constant bytes and relying on inherent stability preserves original
+// index tie-break order in O(N) time even on a single core.
+func lsdSort64(entries []rank64) []rank64 {
+	if len(entries) <= 1 {
 		return entries
 	}
-	chunks := min(workers, len(entries)/minChunk)
-	bounds := make([]int, chunks+1)
-	for i := range bounds {
-		bounds[i] = i * len(entries) / chunks
+	first := entries[0].key
+	var diff uint64
+	for _, e := range entries[1:] {
+		diff |= e.key ^ first
 	}
-	var wg sync.WaitGroup
-	for i := 1; i < chunks; i++ {
-		lo, hi := bounds[i], bounds[i+1]
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			slices.SortFunc(entries[lo:hi], compare)
-		}()
+	if diff == 0 {
+		return entries
 	}
-	slices.SortFunc(entries[bounds[0]:bounds[1]], compare)
-	wg.Wait()
-
 	src := entries
-	dst := make([]E, len(entries))
-	for len(bounds) > 2 {
-		next := make([]int, 0, (len(bounds)+1)/2)
-		next = append(next, 0)
-		pairs := (len(bounds) - 1) / 2
-		for p := 0; p < pairs; p++ {
-			lo, mid, hi := bounds[2*p], bounds[2*p+1], bounds[2*p+2]
-			next = append(next, hi)
-			if p == 0 {
-				continue
-			}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				mergeRuns(dst[lo:hi], src[lo:mid], src[mid:hi], compare)
-			}()
+	dst := make([]rank64, len(entries))
+	for shift := uint(0); shift < 64; shift += 8 {
+		if (diff>>shift)&0xff == 0 {
+			continue
 		}
-		if (len(bounds)-1)%2 == 1 {
-			lo, hi := bounds[len(bounds)-2], bounds[len(bounds)-1]
-			next = append(next, hi)
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				copy(dst[lo:hi], src[lo:hi])
-			}()
+		var counts [256]int
+		for _, e := range src {
+			counts[(e.key>>shift)&0xff]++
 		}
-		mergeRuns(dst[bounds[0]:bounds[2]], src[bounds[0]:bounds[1]], src[bounds[1]:bounds[2]], compare)
-		wg.Wait()
+		total := 0
+		for i, c := range counts {
+			counts[i] = total
+			total += c
+		}
+		for _, e := range src {
+			b := (e.key >> shift) & 0xff
+			dst[counts[b]] = e
+			counts[b]++
+		}
 		src, dst = dst, src
-		bounds = next
 	}
 	return src
 }
 
-func mergeRuns[E any](dst, left, right []E, compare func(E, E) int) {
-	i, j, k := 0, 0, 0
-	for i < len(left) && j < len(right) {
-		if compare(left[i], right[j]) <= 0 {
-			dst[k] = left[i]
-			i++
-		} else {
-			dst[k] = right[j]
-			j++
-		}
-		k++
+// lsdSort128 stably sorts 128-bit packed keys by low then high word bytes.
+func lsdSort128(entries []rank128) []rank128 {
+	if len(entries) <= 1 {
+		return entries
 	}
-	copy(dst[k:], left[i:])
-	copy(dst[k+len(left)-i:], right[j:])
+	firstHi, firstLo := entries[0].hi, entries[0].lo
+	var diffHi, diffLo uint64
+	for _, e := range entries[1:] {
+		diffHi |= e.hi ^ firstHi
+		diffLo |= e.lo ^ firstLo
+	}
+	if diffHi == 0 && diffLo == 0 {
+		return entries
+	}
+	src := entries
+	dst := make([]rank128, len(entries))
+	for shift := uint(0); shift < 64; shift += 8 {
+		if (diffLo>>shift)&0xff == 0 {
+			continue
+		}
+		var counts [256]int
+		for _, e := range src {
+			counts[(e.lo>>shift)&0xff]++
+		}
+		total := 0
+		for i, c := range counts {
+			counts[i] = total
+			total += c
+		}
+		for _, e := range src {
+			b := (e.lo >> shift) & 0xff
+			dst[counts[b]] = e
+			counts[b]++
+		}
+		src, dst = dst, src
+	}
+	for shift := uint(0); shift < 64; shift += 8 {
+		if (diffHi>>shift)&0xff == 0 {
+			continue
+		}
+		var counts [256]int
+		for _, e := range src {
+			counts[(e.hi>>shift)&0xff]++
+		}
+		total := 0
+		for i, c := range counts {
+			counts[i] = total
+			total += c
+		}
+		for _, e := range src {
+			b := (e.hi >> shift) & 0xff
+			dst[counts[b]] = e
+			counts[b]++
+		}
+		src, dst = dst, src
+	}
+	return src
 }
 
 func computeRanks[T any](values []T, keyOf func(T) word, op operation, wideKey bool) []int {
 	ranks := make([]int, len(values))
 	if op.Kind == "partition-buckets" {
+		if op.Buckets <= 1<<17 {
+			counts := make([]int, op.Buckets)
+			cats := make([]int, len(values))
+			for i, v := range values {
+				c := category(keyOf(v), op.Buckets)
+				cats[i] = c
+				counts[c]++
+			}
+			total := 0
+			for i, c := range counts {
+				counts[i] = total
+				total += c
+			}
+			for i, c := range cats {
+				ranks[counts[c]] = i
+				counts[c]++
+			}
+			return ranks
+		}
 		entries := make([]rank64, len(values))
 		for i, v := range values {
 			entries[i] = rank64{key: uint64(category(keyOf(v), op.Buckets)), idx: i}
 		}
-		sorted := sortRanked(entries, cmpRank64)
+		sorted := lsdSort64(entries)
 		for i, e := range sorted {
 			ranks[i] = e.idx
 		}
@@ -145,7 +168,7 @@ func computeRanks[T any](values []T, keyOf func(T) word, op operation, wideKey b
 			w := keyOf(v)
 			entries[i] = rank128{hi: w.Hi, lo: w.Lo, idx: i}
 		}
-		sorted := sortRanked(entries, cmpRank128)
+		sorted := lsdSort128(entries)
 		for i, e := range sorted {
 			ranks[i] = e.idx
 		}
@@ -155,14 +178,31 @@ func computeRanks[T any](values []T, keyOf func(T) word, op operation, wideKey b
 	for i, v := range values {
 		entries[i] = rank64{key: keyOf(v).Lo, idx: i}
 	}
-	sorted := sortRanked(entries, cmpRank64)
+	sorted := lsdSort64(entries)
 	for i, e := range sorted {
 		ranks[i] = e.idx
 	}
 	return ranks
 }
 
-func assemble[T comparable, K any](c inputCase, req request, r records[T, K]) (prepared, string) {
+func computeDigest[T any](values []T, appendRecord func([]byte, T) []byte) string {
+	hash := fnv.New64a()
+	const flushBytes = 64 << 10
+	buffer := make([]byte, 0, flushBytes+256)
+	for _, v := range values {
+		buffer = appendRecord(buffer, v)
+		if len(buffer) >= flushBytes {
+			hash.Write(buffer)
+			buffer = buffer[:0]
+		}
+	}
+	if len(buffer) > 0 {
+		hash.Write(buffer)
+	}
+	return fmt.Sprintf("%016x", hash.Sum64())
+}
+
+func assemble[T comparable, K any](c inputCase, req request, input *recordInput, r records[T, K]) (prepared, string) {
 	if recordSize[T]() != req.RecordBytes {
 		return prepared{}, "record width differs from the catalog"
 	}
@@ -175,8 +215,18 @@ func assemble[T comparable, K any](c inputCase, req request, r records[T, K]) (p
 	}
 	op := c.Operation
 	wideKey := c.Type == "u128"
-	// An independent reference compares original indices as the final tie-break.
-	ranks := computeRanks(r.values, r.order, op, wideKey)
+	var digestVal string
+	if input != nil && input.err == nil {
+		digestVal = input.digest()
+	}
+	// Reuse coordinator-exported independent reference ranks when supplied and verified,
+	// otherwise compute the independent stable reference locally.
+	var ranks []int
+	if input != nil && input.ranks != nil && len(input.ranks) == len(r.values) {
+		ranks = input.ranks
+	} else {
+		ranks = computeRanks(r.values, r.order, op, wideKey)
+	}
 	size := req.RecordBytes * c.Len
 	if r.owned {
 		size += 16 * c.Len
@@ -264,20 +314,10 @@ func assemble[T comparable, K any](c inputCase, req request, r records[T, K]) (p
 			return nil
 		},
 		digest: func() string {
-			hash := fnv.New64a()
-			const flushBytes = 64 << 10
-			buffer := make([]byte, 0, flushBytes+256)
-			for _, v := range r.values {
-				buffer = r.append(buffer, v)
-				if len(buffer) >= flushBytes {
-					hash.Write(buffer)
-					buffer = buffer[:0]
-				}
+			if digestVal != "" {
+				return digestVal
 			}
-			if len(buffer) > 0 {
-				hash.Write(buffer)
-			}
-			return fmt.Sprintf("%016x", hash.Sum64())
+			return computeDigest(r.values, r.append)
 		},
 	}, route
 }

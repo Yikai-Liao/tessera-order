@@ -394,6 +394,7 @@ export async function buildBenchmark(
     env?: NodeJS.ProcessEnv;
     rustcArgs?: string[];
     profile?: "dev" | "release" | "bench";
+    noDefaultFeatures?: boolean;
   } = {},
 ) {
   if (options.rustcArgs && name !== "smoke")
@@ -417,6 +418,7 @@ export async function buildBenchmark(
           "--target-dir",
           target,
           ...(options.targetTriple ? ["--target", options.targetTriple] : []),
+          ...(options.noDefaultFeatures ? ["--no-default-features"] : []),
           ...(features.length ? ["--features", features.join(",")] : []),
           ...(options.rustcArgs ? ["--", ...options.rustcArgs] : []),
         ],

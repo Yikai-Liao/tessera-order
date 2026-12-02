@@ -3,7 +3,10 @@
 set -eu
 cd /app
 # Inherited harness control variables must not turn a measured run into a listing.
-unset TESSERA_BENCH_LIST TESSERA_BENCH_PAIRED TESSERA_BENCH_FIXED_SORTS
+unset TESSERA_BENCH_LIST TESSERA_BENCH_PAIRED TESSERA_BENCH_FIXED_SORTS \
+  TESSERA_BENCH_EXPORT_INPUT TESSERA_BENCH_EXPORT_RANKS \
+  TESSERA_BENCH_INPUT_FILE TESSERA_BENCH_INPUT_DIGEST \
+  TESSERA_BENCH_RANKS_FILE TESSERA_BENCH_RANKS_DIGEST
 # `run.sh JOB.ids` measures one remote job's cases; `--test` exercises every case untimed.
 test_mode=false
 ids=/app/cases.ids

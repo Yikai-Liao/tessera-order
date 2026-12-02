@@ -851,6 +851,7 @@ mod tests {
     /// the measurements behind the constant.
 
     #[test]
+    #[cfg_attr(miri, ignore = "pure arithmetic equivalence; covered natively")]
     fn balanced_forms_agree() {
         let lengths = (1..=600).chain([1 << 10, 4096, 10_000, 1 << 16, 1 << 20, 1 << 24]);
         for len in lengths {

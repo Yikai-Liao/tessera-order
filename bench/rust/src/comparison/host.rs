@@ -67,6 +67,7 @@ pub(super) fn observe_group(group: &str, phase: &str) -> Value {
     json!({
         "kind": "observation",
         "group": group,
+        "build": super::BUILD,
         "phase": phase,
         "unix_seconds": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
         "load": read_optional("/proc/loadavg"),

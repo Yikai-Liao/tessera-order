@@ -7,7 +7,7 @@ use criterion::Criterion;
 use std::hint::black_box;
 use std::{collections::BTreeMap, time::Duration};
 use tessera_bench::{
-    CaseInput, Kernel, list_variants,
+    CaseInput, Kernel, Variant,
     plan::{Execution, InputCase, Plan, criterion_batch_iterations, revision_sampling},
 };
 
@@ -93,10 +93,7 @@ fn main() {
     );
     let plan = Plan::parse(&text).expect("valid benchmark plan");
     let go_worker = std::env::var_os("TESSERA_GO_WORKER").map(std::path::PathBuf::from);
-    let available: Vec<_> = list_variants()
-        .into_iter()
-        .chain(tessera_bench::go::variants().filter(|_| go_worker.is_some()))
-        .collect();
+    let available = Variant::available(go_worker.is_some());
     assert!(
         plan.implementations().iter().all(|id| available
             .iter()
@@ -143,7 +140,9 @@ fn main() {
         .filter(move |(case, e)| {
             if variant.adapter == "go" {
                 go_capabilities.as_mut().is_none_or(|query| {
-                    query(variant.name, case, *e).expect("Go capability")["route"].is_string()
+                    query(variant.name, case, *e)
+                        .expect("Go capability")
+                        .is_ok()
                 })
             } else {
                 variant.supports(&CaseInput::new(&case.probe()), *e)
@@ -223,54 +222,39 @@ fn main() {
     };
     let mut criterion = Criterion::default().without_plots().configure_from_args();
     for (case, execution, id) in supported {
-        if selected
-            .as_ref()
-            .is_some_and(|ids| !ids.lines().any(|selected| selected == id))
-        {
-            continue;
-        }
         let bytes = if variant.name == "glidesort-sqrt" {
             *scratch.get(&case.id()).expect("missing exact-case scratch")
         } else {
             0
         };
-        let mut kernel = if variant.adapter == "go" {
-            if let Some(path) = input_file.as_deref() {
-                let expected = input_digest
-                    .as_deref()
-                    .expect("TESSERA_BENCH_INPUT_DIGEST required with TESSERA_BENCH_INPUT_FILE");
-                tessera_bench::go::prepare_kernel_from_file(
-                    go_worker.as_ref().expect("Go worker"),
-                    variant.name,
-                    &case,
-                    execution,
-                    None,
-                    path,
-                    expected,
-                    ranks_file.as_deref(),
-                    ranks_digest.as_deref(),
-                )
-                .expect("prepare Go kernel from canonical file")
-            } else {
-                let input = CaseInput::new(&case);
-                tessera_bench::go::prepare_kernel(
-                    go_worker.as_ref().expect("Go worker"),
-                    variant.name,
-                    &case,
-                    execution,
-                    None,
-                    &input,
-                )
-                .expect("prepare Go kernel")
-            }
+        let mut kernel = if variant.adapter == "go"
+            && let Some(path) = input_file.as_deref()
+        {
+            let expected = input_digest
+                .as_deref()
+                .expect("TESSERA_BENCH_INPUT_DIGEST required with TESSERA_BENCH_INPUT_FILE");
+            tessera_bench::go::prepare_kernel_from_file(
+                go_worker.as_ref().expect("Go worker"),
+                variant.name,
+                &case,
+                execution,
+                None,
+                path,
+                expected,
+                ranks_file.as_deref(),
+                ranks_digest.as_deref(),
+            )
+            .expect("prepare Go kernel from canonical file")
         } else {
             let input = CaseInput::new(&case);
-            // Build Rust's stable reference before warm-up so lazy initialization
-            // never consumes the per-sample warm-up wall budget.
-            input.prepare_reference();
+            if variant.adapter != "go" {
+                // Build Rust's stable reference before warm-up so lazy initialization
+                // never consumes the per-sample warm-up wall budget.
+                input.prepare_reference();
+            }
             variant
-                .prepare(&input, execution, bytes)
-                .expect("listed capability changed")
+                .prepare_worker(&case, &input, execution, bytes, go_worker.as_deref(), None)
+                .expect("prepare kernel")
         };
         measure(&mut criterion, &case, execution, kernel.as_mut(), &id);
     }

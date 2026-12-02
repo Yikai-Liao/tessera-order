@@ -69,24 +69,21 @@ func serve(input io.Reader, output io.Writer) error {
 		if err := json.Unmarshal(line, &req); err != nil {
 			return err
 		}
+		var reply any
 		switch req.Action {
 		case "info":
 			info, ok := debug.ReadBuildInfo()
 			if !ok {
 				return fmt.Errorf("missing Go build information")
 			}
-			if err := write(info); err != nil {
-				return err
-			}
+			reply = info
 		case "list":
 			probe, route := prepare(req.Case, req, nil)
 			entry := capability{ID: req.ID, Route: route}
 			if probe.bytes == 0 {
 				entry.Route, entry.Decline = "", route
 			}
-			if err := write(entry); err != nil {
-				return err
-			}
+			reply = entry
 		case "prepare", "verify":
 			if slot.run != nil || req.Threads != runtime.GOMAXPROCS(0) {
 				return fmt.Errorf("unexpected prepare or GOMAXPROCS differs from the requested workers")
@@ -145,19 +142,16 @@ func serve(input io.Reader, output io.Writer) error {
 			if slot.run == nil || slot.bytes < 1 {
 				return fmt.Errorf("%s: %s", req.ID, route)
 			}
-			result := map[string]any{"id": req.ID, "buffer_bytes": slot.bytes, "route": route}
 			if req.Action == "verify" {
 				if err := verifyPrepared(slot); err != nil {
 					return err
 				}
 			}
-			result["digest"] = slot.digest()
+			result := map[string]any{"id": req.ID, "buffer_bytes": slot.bytes, "route": route, "digest": slot.digest()}
 			if ranksDigest != "" {
 				result["ranks_digest"] = ranksDigest
 			}
-			if err := write(result); err != nil {
-				return err
-			}
+			reply = result
 		case "restore", "run", "check":
 			if slot.run == nil {
 				return fmt.Errorf("%s requires a prepared case", req.Action)
@@ -175,10 +169,7 @@ func serve(input io.Reader, output io.Writer) error {
 					return err
 				}
 			}
-			if err := write(struct{}{}); err != nil {
-				return err
-			}
-
+			reply = struct{}{}
 		case "batch":
 			if slot.run == nil || req.Batch < 1 {
 				return fmt.Errorf("batch requires a prepared case and positive count")
@@ -187,11 +178,12 @@ func serve(input io.Reader, output io.Writer) error {
 			if err != nil {
 				return err
 			}
-			if err := write(map[string]uint64{"elapsed_ns": elapsed, "sorts": uint64(req.Batch)}); err != nil {
-				return err
-			}
+			reply = map[string]uint64{"elapsed_ns": elapsed, "sorts": uint64(req.Batch)}
 		default:
 			return fmt.Errorf("unknown worker request %q", req.Action)
+		}
+		if err := write(reply); err != nil {
+			return err
 		}
 	}
 }

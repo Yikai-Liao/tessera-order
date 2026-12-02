@@ -61,6 +61,16 @@ done
         let stderr = String::from_utf8_lossy(&result.stderr);
         if reported == digest {
             assert!(result.status.success(), "{stderr}");
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(output.join("manifest.json")).unwrap()).unwrap();
+            assert_eq!(
+                manifest["cases"][0]["memory_columns"],
+                serde_json::json!(["tessera/serial", "std-stable/serial"])
+            );
+            assert_eq!(
+                manifest["cases"][0]["routes"]["tessera/serial"],
+                "tessera_order::sort"
+            );
             let journal = fs::read_to_string(output.join("blocks.jsonl")).unwrap();
             let samples = journal
                 .lines()
@@ -235,6 +245,28 @@ fn memory_resumes_missing_adapters() {
         assert_eq!(recovered, expected);
     }
     assert_eq!(records(directory.join("blocks.jsonl")), blocks);
+    // glidesort-sqrt memory requires serial Tessera's scratch measurement on the same case.
+    fs::write(
+        &plan,
+        serde_json::to_vec(&serde_json::json!({
+            "schema": 3, "implementations": ["glidesort-sqrt"],
+            "include": [{"types": ["u64"], "distributions": ["random"], "lengths": [49]}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let missing_scratch = Command::new(env!("CARGO_BIN_EXE_memory"))
+        .args(["--plan"])
+        .arg(&plan)
+        .arg("--out")
+        .arg(directory.join("no-scratch"))
+        .output()
+        .unwrap();
+    assert!(!missing_scratch.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing_scratch.stderr)
+            .contains("missing Tessera scratch measurement for glidesort-sqrt")
+    );
     fs::remove_dir_all(directory).unwrap();
 }
 

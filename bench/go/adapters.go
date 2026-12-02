@@ -36,21 +36,89 @@ func indices(n int) []int {
 	return out
 }
 
+func inPlace[T any](fn func([]T)) func([]T) []int {
+	return func(v []T) []int { fn(v); return nil }
+}
+
 func category(key word, count int) int {
 	divisor := uint64(count)
 	_, rem := bits.Div64(key.Hi%divisor, key.Lo, divisor)
 	return int(rem)
 }
 
+func partitionOffsets[T any](buckets int, key func(T) int, sortFn func([]T)) func([]T) []int {
+	return func(v []T) []int {
+		offsets := make([]int, buckets+1)
+		sortFn(v)
+		for _, value := range v {
+			offsets[key(value)+1]++
+		}
+		for i := 1; i < len(offsets); i++ {
+			offsets[i] += offsets[i-1]
+		}
+		return offsets
+	}
+}
+
+func chooseTessera[T comparable, K any](op operation, parallel bool, r records[T, K]) (func([]T) []int, string) {
+	direct := r.key == nil
+	switch {
+	case op.Kind == "sort" && direct && parallel:
+		return inPlace(r.direct.parSort), "ParSort"
+	case op.Kind == "sort" && direct:
+		return inPlace(r.direct.sort), "Sort"
+	case op.Kind == "sort" && parallel:
+		return inPlace(func(v []T) { tessera.ParSortByKey(v, r.key) }), "ParSortByKey"
+	case op.Kind == "sort":
+		return inPlace(func(v []T) { tessera.SortByKey(v, r.key) }), "SortByKey"
+	case op.Kind == "argsort" && direct && parallel:
+		return r.direct.parArgsort, "ParArgsort"
+	case op.Kind == "argsort" && direct:
+		return r.direct.argsort, "Argsort"
+	case op.Kind == "argsort" && parallel:
+		return func(v []T) []int { return tessera.ParArgsortByKey(v, r.key) }, "ParArgsortByKey"
+	case op.Kind == "argsort":
+		return func(v []T) []int { return tessera.ArgsortByKey(v, r.key) }, "ArgsortByKey"
+	case op.Kind == "select_nth" && direct:
+		return inPlace(func(v []T) { r.direct.selectNth(v, op.Index) }), "SelectNth"
+	case op.Kind == "select_nth":
+		return inPlace(func(v []T) { tessera.SelectNthByKey(v, op.Index, r.key) }), "SelectNthByKey"
+	case op.Kind == "partition-buckets":
+		key := func(v T) int { return category(r.order(v), op.Buckets) }
+		return partitionOffsets(op.Buckets, key, func(v []T) { sortCategories(v, key, op.Buckets) }),
+			"SortByCachedKey on categories plus offsets"
+	default:
+		return nil, "unknown operation"
+	}
+}
+
+func opponentSort[V any](values []V, impl string, rounds int, parallel bool, key func(V) uint64, cmpFn func(V, V) int) {
+	switch impl {
+	case "go-sort-stable":
+		sort.Stable(comparison[V]{values, cmpFn})
+	case "go-radsort":
+		if parallel {
+			var sorter radsort.ParallelSorter[V]
+			sorter.SortKey(values, rounds, key)
+		} else {
+			radsort.SortKey(values, rounds, key)
+		}
+	default:
+		slices.SortStableFunc(values, cmpFn)
+	}
+}
+
 // chooseCall returns the same route for a capability probe and a prepared batch.
 func chooseCall[T comparable, K any](c inputCase, req request, r records[T, K]) (func([]T) []int, string) {
-	op := c.Operation
-	parallel := req.Parallel
+	op, parallel := c.Operation, req.Parallel
 	if parallel && op.Kind != "sort" && op.Kind != "argsort" {
 		return nil, "operation has no parallel route"
 	}
 	if parallel && req.Implementation != "go-tessera" && req.Implementation != "go-radsort" {
 		return nil, "implementation is serial"
+	}
+	if req.Implementation == "go-tessera" {
+		return chooseTessera(op, parallel, r)
 	}
 	if req.Implementation == "go-slices-sort" || req.Implementation == "go-pdqsort" {
 		if op.Kind != "sort" {
@@ -65,7 +133,7 @@ func chooseCall[T comparable, K any](c inputCase, req request, r records[T, K]) 
 		default:
 			return nil, "requires direct unsigned keys"
 		}
-		return func(v []T) []int { run(v); return nil }, map[string]string{
+		return inPlace(run), map[string]string{
 			"go-slices-sort": "slices.Sort", "go-pdqsort": "pdqsort.Slice",
 		}[req.Implementation]
 	}
@@ -77,50 +145,11 @@ func chooseCall[T comparable, K any](c inputCase, req request, r records[T, K]) 
 			return nil, "radsort requires keys of at most 64 bits"
 		}
 	}
-	order := func(a, b T) int { return wordOrder(r.order(a), r.order(b)) }
-	if req.Implementation == "go-tessera" && op.Kind != "partition-buckets" {
-		switch op.Kind {
-		case "sort":
-			if r.key == nil {
-				run, name := r.direct.sort, "Sort"
-				if parallel {
-					run, name = r.direct.parSort, "ParSort"
-				}
-				return func(v []T) []int { run(v); return nil }, name
-			}
-			if parallel {
-				return func(v []T) []int { tessera.ParSortByKey(v, r.key); return nil }, "ParSortByKey"
-			}
-			return func(v []T) []int { tessera.SortByKey(v, r.key); return nil }, "SortByKey"
-		case "argsort":
-			if r.key == nil {
-				if parallel {
-					return r.direct.parArgsort, "ParArgsort"
-				}
-				return r.direct.argsort, "Argsort"
-			}
-			if parallel {
-				return func(v []T) []int { return tessera.ParArgsortByKey(v, r.key) }, "ParArgsortByKey"
-			}
-			return func(v []T) []int { return tessera.ArgsortByKey(v, r.key) }, "ArgsortByKey"
-		case "select_nth":
-			if r.key == nil {
-				return func(v []T) []int { r.direct.selectNth(v, op.Index); return nil }, "SelectNth"
-			}
-			return func(v []T) []int { tessera.SelectNthByKey(v, op.Index, r.key); return nil }, "SelectNthByKey"
-		}
-	}
-	radixRounds := 8
-	if c.Type == "u32" || c.Type == "row_u32" {
-		radixRounds = 4
-	}
 	route := "slices.SortStableFunc"
-	sortValues := slices.SortStableFunc[[]T, T]
 	switch req.Implementation {
-	case "go-slices-stable", "go-tessera":
+	case "go-slices-stable":
 	case "go-sort-stable":
 		route = "sort.Stable"
-		sortValues = func(v []T, compare func(T, T) int) { sort.Stable(comparison[T]{v, compare}) }
 	case "go-radsort":
 		route = "radsort.SortKey"
 		if parallel {
@@ -129,62 +158,38 @@ func chooseCall[T comparable, K any](c inputCase, req request, r records[T, K]) 
 	default:
 		return nil, "unknown Go implementation"
 	}
+	order := func(a, b T) int { return wordOrder(r.order(a), r.order(b)) }
+	radixRounds := 8
+	if c.Type == "u32" || c.Type == "row_u32" {
+		radixRounds = 4
+	}
 	switch op.Kind {
 	case "argsort":
 		return func(v []T) []int {
-			result := indices(len(v))
-			switch req.Implementation {
-			case "go-sort-stable":
-				sort.Stable(comparison[int]{result, func(a, b int) int { return order(v[a], v[b]) }})
-			case "go-radsort":
-				radixSort(result, radixRounds, parallel, func(i int) uint64 { return r.order(v[i]).Lo })
-			default:
-				slices.SortStableFunc(result, func(a, b int) int { return order(v[a], v[b]) })
-			}
-			return result
+			out := indices(len(v))
+			opponentSort(out, req.Implementation, radixRounds, parallel,
+				func(i int) uint64 { return r.order(v[i]).Lo },
+				func(a, b int) int { return order(v[a], v[b]) })
+			return out
 		}, route + " on indices"
 	case "partition-buckets":
 		key := func(v T) int { return category(r.order(v), op.Buckets) }
-		if req.Implementation == "go-tessera" {
-			route = "SortByCachedKey"
-		}
-		return func(v []T) []int {
-			offsets := make([]int, op.Buckets+1)
-			switch req.Implementation {
-			case "go-tessera":
-				sortCategories(v, key, op.Buckets)
-			case "go-radsort":
-				radixSort(v, categoryBytes(op.Buckets), false, func(v T) uint64 { return uint64(key(v)) })
-			default:
-				sortValues(v, func(a, b T) int { return cmp.Compare(key(a), key(b)) })
-			}
-			for _, value := range v {
-				offsets[key(value)+1]++
-			}
-			for i := 1; i < len(offsets); i++ {
-				offsets[i] += offsets[i-1]
-			}
-			return offsets
-		}, route + " on categories plus offsets"
+		return partitionOffsets(op.Buckets, key, func(v []T) {
+			opponentSort(v, req.Implementation, categoryBytes(op.Buckets), false,
+				func(x T) uint64 { return uint64(key(x)) },
+				func(a, b T) int { return cmp.Compare(key(a), key(b)) })
+		}), route + " on categories plus offsets"
 	case "sort", "select_nth":
+		run := func(v []T) {
+			opponentSort(v, req.Implementation, radixRounds, parallel, func(x T) uint64 { return r.order(x).Lo }, order)
+		}
 		if req.Implementation == "go-radsort" && (c.Type == "u32" || c.Type == "u64") {
-			run, route := radixUnsigned[T](c.Type, parallel)
-			if op.Kind == "select_nth" {
-				route += " (full sort)"
-			}
-			return func(v []T) []int { run(v); return nil }, route
+			run, route = radixUnsigned[T](c.Type, parallel)
 		}
 		if op.Kind == "select_nth" {
 			route += " (full sort)"
 		}
-		return func(v []T) []int {
-			if req.Implementation == "go-radsort" {
-				radixSort(v, radixRounds, parallel, func(v T) uint64 { return r.order(v).Lo })
-			} else {
-				sortValues(v, order)
-			}
-			return nil
-		}, route
+		return inPlace(run), route
 	default:
 		return nil, "unknown operation"
 	}
@@ -207,15 +212,6 @@ func radixUnsigned[T any](ty string, parallel bool) (func([]T), string) {
 		return func(v []T) { radsort.ParallelUint64s(any(v).([]uint64)) }, "radsort.ParallelUint64s"
 	default:
 		return func(v []T) { radsort.Uint64s(any(v).([]uint64)) }, "radsort.Uint64s"
-	}
-}
-
-func radixSort[T any](values []T, rounds int, parallel bool, key func(T) uint64) {
-	if parallel {
-		var sorter radsort.ParallelSorter[T]
-		sorter.SortKey(values, rounds, key)
-	} else {
-		radsort.SortKey(values, rounds, key)
 	}
 }
 

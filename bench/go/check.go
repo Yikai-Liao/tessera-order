@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"unsafe"
 )
 
 type prepared struct {
@@ -232,7 +231,7 @@ func assemble[T comparable, K any](c inputCase, req request, input *recordInput,
 	if r.owned {
 		size += 16 * c.Len
 	}
-	indexBytes := int(unsafe.Sizeof(int(0)))
+	indexBytes := recordSize[int]()
 	var offsets []int
 	var original []T
 	switch op.Kind {

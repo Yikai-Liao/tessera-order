@@ -74,6 +74,15 @@ pub(super) trait TesseraAdapter: BenchmarkRecord {
     /// Uses the same direct/by-key distinction for caller-owned parallel sorting.
     #[cfg(feature = "rayon")]
     fn tessera_parallel(records: &mut [Self]);
+
+    /// Prepares a serial adapter for this concrete record representation.
+    fn prepare_serial(
+        v: Variant,
+        input: Rc<PreparedRecords<Self>>,
+        scratch_bytes: usize,
+    ) -> Option<Box<dyn Kernel>> {
+        try_prepare_common(v, input, scratch_bytes)
+    }
 }
 
 /// Calls the same public API with identical record and key types in every copy.
@@ -91,90 +100,99 @@ macro_rules! revision_sorts {
 
 /// Supplies only the direct/by-key API distinction; operation behavior stays
 /// in the library and kernel preparation owns the operation and output layout.
-macro_rules! slice_operations {
-    ($argsort:ident, $par_argsort:ident, $select:ident $(, $key:expr)?) => {
-        #[cfg(feature = "operations")]
-        fn argsort(records: &[Self]) -> Vec<usize> { tessera_order::$argsort(records $(, $key)?) }
-        #[cfg(feature = "parallel-operations")]
-        fn par_argsort(records: &[Self]) -> Vec<usize> {
-            tessera_order::$par_argsort(records $(, $key)?)
+macro_rules! impl_tessera_adapter {
+    (direct [$($t:ty),+ $(,)?]) => {$(
+        impl_tessera_adapter!(@impl $t, sort, par_sort, argsort, par_argsort, select_nth, |r| *r);
+    )+};
+    (direct [$($t:ty),+ $(,)?], |$v:ident, $in:ident, $s:ident| $serial:expr) => {$(
+        impl_tessera_adapter!(@impl $t, sort, par_sort, argsort, par_argsort, select_nth, |r| *r,
+            serial($v, $in, $s) = $serial);
+    )+};
+    (keyed [$($t:ty),+ $(,)?], |$v:ident, $in:ident, $s:ident| $serial:expr) => {$(
+        impl_tessera_adapter!(@impl $t, sort_by_key, par_sort_by_key, argsort_by_key, par_argsort_by_key,
+            select_nth_by_key, |r| r.key, key = |r| r.key, serial($v, $in, $s) = $serial);
+    )+};
+    (@impl $t:ty, $sort:ident, $par_sort:ident, $argsort:ident, $par_argsort:ident, $select:ident,
+        $row_key:expr $(, key = $key:expr)? $(, serial($v:ident, $in:ident, $s:ident) = $serial:expr)?
+    ) => {
+        impl TesseraAdapter for $t {
+            const SORT_ROUTE: &'static str = concat!("tessera_order::", stringify!($sort));
+            #[cfg(feature = "rayon")]
+            const PARALLEL_SORT_ROUTE: &'static str =
+                concat!("tessera_order::", stringify!($par_sort), " in a caller-owned pool");
+            #[cfg(feature = "parallel-operations")]
+            const PARALLEL_ARGSORT_ROUTE: &'static str =
+                concat!("tessera_order::", stringify!($par_argsort), " in a caller-owned pool");
+            #[cfg_attr(tessera_bench_revisions, inline(never))]
+            fn tessera(records: &mut [Self]) { tessera_order::$sort(records $(, $key)?); }
+            #[cfg(feature = "operations")]
+            fn argsort(records: &[Self]) -> Vec<usize> { tessera_order::$argsort(records $(, $key)?) }
+            #[cfg(feature = "parallel-operations")]
+            fn par_argsort(records: &[Self]) -> Vec<usize> { tessera_order::$par_argsort(records $(, $key)?) }
+            #[cfg(all(feature = "operations", feature = "compare-rust"))]
+            fn sort_index_rows(records: &[Self]) -> Vec<usize> { operations::sort_index_rows(records, $row_key) }
+            #[cfg(feature = "operations")]
+            fn select_nth(records: &mut [Self], index: usize) { tessera_order::$select(records, index $(, $key)?); }
+            #[cfg(tessera_bench_revisions)]
+            revision_sorts!($sort $(, $key)?);
+            #[cfg(feature = "rayon")]
+            fn tessera_parallel(records: &mut [Self]) { tessera_order::$par_sort(records $(, $key)?); }
+            $(fn prepare_serial($v: Variant, $in: Rc<PreparedRecords<Self>>, $s: usize) -> Option<Box<dyn Kernel>> {
+                $serial
+            })?
         }
-        #[cfg(feature = "operations")]
-        fn select_nth(records: &mut [Self], index: usize) { tessera_order::$select(records, index $(, $key)?); }
     };
 }
 
-/// Keeps scalar adapters on Tessera's direct-key entry points.
-///
-/// Sorting adapters also build against baseline libraries, which before 0.2
-/// offer only the deprecated `stable_` names. Switch them to `sort` and
-/// `par_sort` once every compared baseline has those names.
-macro_rules! tessera_keys {
-    ($($t:ty),+ $(,)?) => {$(
-        #[allow(deprecated)]
-        impl TesseraAdapter for $t {
-            const SORT_ROUTE: &'static str = "tessera_order::stable_sort";
-            #[cfg(feature = "rayon")]
-            const PARALLEL_SORT_ROUTE: &'static str = "tessera_order::par_stable_sort in a caller-owned pool";
-            #[cfg(feature = "parallel-operations")]
-            const PARALLEL_ARGSORT_ROUTE: &'static str =
-                "tessera_order::par_argsort in a caller-owned pool";
-            #[cfg_attr(tessera_bench_revisions, inline(never))]
-            fn tessera(records: &mut [Self]) {
-                tessera_order::stable_sort(records);
+/// Selects a typed copyable-record adapter without callbacks inside a sort.
+macro_rules! copy_adapter {
+    ($v:expr, $input:expr, $scratch_bytes:expr, $voracious:expr, $key:expr) => {{
+        match $v.name {
+            #[cfg(feature = "compare-rust")]
+            "radsort" => Some(prepare_radsort($v, $input, $key)),
+            #[cfg(feature = "compare-rust")]
+            "voracious" if $voracious && $input.operation().is_sort() => {
+                Some($v.prepare_call($input, "voracious_stable_sort", |v| {
+                    v.voracious_stable_sort();
+                }))
             }
-
-            slice_operations!(argsort, par_argsort, select_nth);
-            #[cfg(all(feature = "operations", feature = "compare-rust"))]
-            fn sort_index_rows(records: &[Self]) -> Vec<usize> {
-                operations::sort_index_rows(records, |r| *r)
+            #[cfg(feature = "compare-rust")]
+            "rdst" if $input.operation().is_sort() => {
+                Some($v.prepare_call($input, "rdst radix_sort_unstable", |v| {
+                    v.radix_sort_unstable();
+                }))
             }
-
-            #[cfg(tessera_bench_revisions)]
-            revision_sorts!(stable_sort);
-            #[cfg(feature = "rayon")]
-            fn tessera_parallel(records: &mut [Self]) {
-                tessera_order::par_stable_sort(records);
-            }
+            #[cfg(feature = "compare-native")]
+            _ if $v.adapter == "native" => $crate::comparison::native::prepare($v, $input),
+            _ => try_prepare_common($v, $input, $scratch_bytes),
         }
-    )+};
+    }};
 }
-tessera_keys!(u32, u64, u128, f64, Reverse<u64>, Reverse<f64>);
 
-/// Keeps keyed-record adapters on Tessera's by-key entry points, with the
-/// baseline naming constraint of [`tessera_keys`].
-macro_rules! tessera_records {
-    ($($t:ty),+ $(,)?) => {$(
-        #[allow(deprecated)]
-        impl TesseraAdapter for $t {
-            const SORT_ROUTE: &'static str = "tessera_order::stable_sort_by_key";
-            #[cfg(feature = "rayon")]
-            const PARALLEL_SORT_ROUTE: &'static str =
-                "tessera_order::par_stable_sort_by_key in a caller-owned pool";
-            #[cfg(feature = "parallel-operations")]
-            const PARALLEL_ARGSORT_ROUTE: &'static str =
-                "tessera_order::par_argsort_by_key in a caller-owned pool";
-            #[cfg_attr(tessera_bench_revisions, inline(never))]
-            fn tessera(records: &mut [Self]) {
-                tessera_order::stable_sort_by_key(records, |r| r.key);
-            }
-
-            slice_operations!(argsort_by_key, par_argsort_by_key, select_nth_by_key, |r| r.key);
-            #[cfg(all(feature = "operations", feature = "compare-rust"))]
-            fn sort_index_rows(records: &[Self]) -> Vec<usize> {
-                operations::sort_index_rows(records, |r| r.key)
-            }
-
-            #[cfg(tessera_bench_revisions)]
-            revision_sorts!(stable_sort_by_key, |r| r.key);
-            #[cfg(feature = "rayon")]
-            fn tessera_parallel(records: &mut [Self]) {
-                tessera_order::par_stable_sort_by_key(records, |r| r.key);
-            }
-        }
-    )+};
-}
-tessera_records!(Row<u32>, Row<u64>, WideRecord, OwnedRecord);
+impl_tessera_adapter!(direct [u32, u64], |v, i, s| copy_adapter!(v, i, s, true, |k| *k));
+impl_tessera_adapter!(direct[f64], |v, i, s| copy_adapter!(v, i, s, false, |k| *k));
+impl_tessera_adapter!(direct[u128], |v, i, s| match v.name {
+    #[cfg(feature = "compare-rust")]
+    "radsort" if i.operation().is_sort() => Some(v.prepare_call(i, "radsort::sort", radsort::sort)),
+    #[cfg(feature = "compare-rust")]
+    "radsort" => Some(prepare_radsort(v, i, |key| *key)),
+    #[cfg(feature = "compare-rust")]
+    "rdst" if i.operation().is_sort() => {
+        Some(v.prepare_call(i, "rdst radix_sort_unstable", |s| s.radix_sort_unstable()))
+    }
+    _ => try_prepare_common(v, i, s),
+});
+// External radix and native adapters do not accept Reverse keys; common comparison
+// sorts use BenchmarkRecord's reversed order while Tessera uses its direct-key API.
+impl_tessera_adapter!(direct [Reverse<u64>, Reverse<f64>]);
+impl_tessera_adapter!(keyed [Row<u32>, Row<u64>, WideRecord], |v, i, s| {
+    copy_adapter!(v, i, s, false, |r| r.key)
+});
+impl_tessera_adapter!(keyed[OwnedRecord], |v, i, s| match v.name {
+    #[cfg(feature = "compare-rust")]
+    "radsort" => Some(prepare_radsort(v, i, |r| r.key)),
+    _ => try_prepare_common(v, i, s),
+});
 
 /// Connects keyed records to the external radix-crate interfaces.
 #[cfg(feature = "compare-rust")]
@@ -317,6 +335,7 @@ fn prepare_radsort<T: BenchmarkRecord, K: radsort::Key>(
                 variant,
                 input,
                 "radsort::sort_by_key on indices",
+                0,
                 move |source| {
                     let mut indices: Vec<_> = (0..source.len()).collect();
                     radsort::sort_by_key(&mut indices, |&index| key(&source[index]));
@@ -422,29 +441,43 @@ fn try_prepare_common<T: TesseraAdapter>(
         _ => return None,
     })
 }
-/// Selects a typed copyable-record adapter without callbacks inside a sort.
-macro_rules! copy_adapter {
-    ($v:expr,$input:expr,$scratch_bytes:expr,$key:expr) => {{
-        let v = $v;
-        let input = $input;
-        match v.name {
-            #[cfg(feature = "compare-rust")]
-            "radsort" => Some(prepare_radsort(v, input, $key)),
-            #[cfg(feature = "compare-rust")]
-            "voracious" => Some(v.prepare_call(input, "voracious_stable_sort", |v| {
-                v.voracious_stable_sort();
-            })),
-            #[cfg(feature = "compare-rust")]
-            "rdst" => Some(v.prepare_call(input, "rdst radix_sort_unstable", |v| {
-                v.radix_sort_unstable();
-            })),
-            #[cfg(feature = "compare-native")]
-            _ if v.adapter == "native" => $crate::comparison::native::prepare(v, input),
-            _ => try_prepare_common(v, input, $scratch_bytes),
-        }
-    }};
-}
 impl Variant {
+    /// Lists the adapters available in this build, including Go when a worker is configured.
+    pub fn available(go_worker: bool) -> Vec<Self> {
+        list_variants()
+            .into_iter()
+            .chain(go_variants().filter(|_| go_worker))
+            .collect()
+    }
+
+    /// Prepares a Rust or Go kernel behind one verified-batch boundary.
+    ///
+    /// # Errors
+    /// Returns an error if the Go worker is missing or fails, or if the column does not support `case`.
+    pub fn prepare_worker(
+        self,
+        case: &crate::plan::InputCase,
+        input: &CaseInput,
+        execution: Execution,
+        scratch_bytes: usize,
+        go_worker: Option<&std::path::Path>,
+        lock: Option<&std::fs::File>,
+    ) -> Result<Box<dyn Kernel>, Box<dyn std::error::Error>> {
+        if self.adapter == "go" {
+            let binary = go_worker.ok_or("missing Go worker")?;
+            return super::go::prepare_kernel(binary, self.name, case, execution, lock, input);
+        }
+        self.prepare(input, execution, scratch_bytes)
+            .ok_or_else(|| {
+                format!(
+                    "unsupported column {}/{execution} for {}",
+                    self.name,
+                    case.id()
+                )
+                .into()
+            })
+    }
+
     /// The tie-order guarantee used for verification and published metadata.
     pub(super) fn route_stable(self, operation: &Operation) -> bool {
         self.implementation.route_stable(operation)
@@ -516,21 +549,8 @@ impl Variant {
             #[cfg(not(feature = "rayon"))]
             unreachable!("parallel execution without the rayon feature: {threads}");
         }
-        if input.operation().is_sort() {
-            if self.parallel_sort == Some(crate::plan::ParallelSort::Only) {
-                return None;
-            }
-        } else if !cfg!(feature = "operations")
-            || !(self.adapter == "native"
-                || matches!(
-                    self.name,
-                    "tessera"
-                        | "tessera-full"
-                        | "std-stable"
-                        | "std-unstable"
-                        | "glidesort"
-                        | "radsort"
-                ))
+        if self.parallel_sort == Some(crate::plan::ParallelSort::Only)
+            || (!input.operation().is_sort() && !cfg!(feature = "operations"))
         {
             return None;
         }
@@ -539,43 +559,9 @@ impl Variant {
             static LAYOUTS: std::sync::OnceLock<()> = std::sync::OnceLock::new();
             LAYOUTS.get_or_init(super::native::check_layouts);
         }
-        match (self.name, input) {
-            #[cfg(feature = "compare-rust")]
-            ("voracious", input) if !matches!(input, CaseInput::U32(_) | CaseInput::U64(_)) => None,
-            #[cfg(feature = "compare-rust")]
-            ("radsort", CaseInput::OwnedRecord(v)) => {
-                Some(prepare_radsort(self, Rc::clone(v), |r| r.key))
-            }
-            // External radix and native adapters do not accept Reverse keys.
-            // Common comparison sorts use BenchmarkRecord's reversed order;
-            // Tessera keeps the direct-key API in every revision copy.
-            (_, CaseInput::ReverseU64(v)) => try_prepare_common(self, Rc::clone(v), scratch_bytes),
-            (_, CaseInput::ReverseF64(v)) => try_prepare_common(self, Rc::clone(v), scratch_bytes),
-            (_, CaseInput::OwnedRecord(v)) => try_prepare_common(self, Rc::clone(v), scratch_bytes),
-            (_, CaseInput::U32(v)) => copy_adapter!(self, Rc::clone(v), scratch_bytes, |k| *k),
-            (_, CaseInput::U128(input)) => match self.name {
-                #[cfg(feature = "compare-rust")]
-                "radsort" if input.operation().is_sort() => {
-                    Some(self.prepare_call(Rc::clone(input), "radsort::sort", radsort::sort))
-                }
-                #[cfg(feature = "compare-rust")]
-                "radsort" => Some(prepare_radsort(self, Rc::clone(input), |key| *key)),
-                #[cfg(feature = "compare-rust")]
-                "rdst" => Some(self.prepare_call(
-                    Rc::clone(input),
-                    "rdst radix_sort_unstable",
-                    |v| v.radix_sort_unstable(),
-                )),
-                _ => try_prepare_common(self, Rc::clone(input), scratch_bytes),
-            },
-            (_, CaseInput::U64(v)) => copy_adapter!(self, Rc::clone(v), scratch_bytes, |k| *k),
-            (_, CaseInput::F64(v)) => copy_adapter!(self, Rc::clone(v), scratch_bytes, |k| *k),
-            (_, CaseInput::Row32(v)) => copy_adapter!(self, Rc::clone(v), scratch_bytes, |r| r.key),
-            (_, CaseInput::Row64(v)) => copy_adapter!(self, Rc::clone(v), scratch_bytes, |r| r.key),
-            (_, CaseInput::WideRecord(v)) => {
-                copy_adapter!(self, Rc::clone(v), scratch_bytes, |r| r.key)
-            }
-        }
+        super::record::with_case_input!(input, |v| {
+            TesseraAdapter::prepare_serial(self, Rc::clone(v), scratch_bytes)
+        })
     }
 }
 
@@ -584,18 +570,10 @@ impl Variant {
 impl CaseInput {
     /// Records offsets for current, baseline A, baseline B and current B in order.
     pub(super) fn revision_entries(&self) -> Vec<String> {
-        match self {
-            Self::U32(_) => u32::revision_entries(),
-            Self::U64(_) => u64::revision_entries(),
-            Self::U128(_) => u128::revision_entries(),
-            Self::F64(_) => f64::revision_entries(),
-            Self::ReverseU64(_) => Reverse::<u64>::revision_entries(),
-            Self::ReverseF64(_) => Reverse::<f64>::revision_entries(),
-            Self::Row32(_) => Row::<u32>::revision_entries(),
-            Self::Row64(_) => Row::<u64>::revision_entries(),
-            Self::WideRecord(_) => WideRecord::revision_entries(),
-            Self::OwnedRecord(_) => OwnedRecord::revision_entries(),
+        fn entries<T: TesseraAdapter>(_: &PreparedRecords<T>) -> Vec<String> {
+            T::revision_entries()
         }
+        super::record::with_case_input!(self, |v| entries(v))
     }
 }
 

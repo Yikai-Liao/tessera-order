@@ -151,7 +151,7 @@ pub(super) fn prepare<T: NativeRecord>(
             // SAFETY: The registry bounds-checks both indices.
             let argsort = unsafe { bench_argsort_kernel(implementation as u32, T::TYPE as u32) }?;
             let description = "x86simdsort::argsort with equal-key index repair";
-            return Some(operations::indices(v, input, description, move |keys| {
+            return Some(operations::indices(v, input, description, 0, move |keys| {
                 let mut output = Vec::<usize>::with_capacity(keys.len());
                 // SAFETY: NativeRecord binds the immutable key layout. The separate
                 // Rust allocation has room for one size_t index per key.

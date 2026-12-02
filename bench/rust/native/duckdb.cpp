@@ -5,13 +5,8 @@
 #include <type_traits>
 
 // Payloads move with their keys, but never participate in tie comparisons.
-static bool operator<(const BenchRow32 &left, const BenchRow32 &right) {
-  return left.key < right.key;
-}
-static bool operator<(const BenchRow64 &left, const BenchRow64 &right) {
-  return left.key < right.key;
-}
-static bool operator<(const BenchRecord &left, const BenchRecord &right) {
+template <class T, std::enable_if_t<!std::is_integral_v<T>, int> = 0>
+static bool operator<(const T &left, const T &right) {
   return left.key < right.key;
 }
 

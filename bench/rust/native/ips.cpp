@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 #include "layout.h"
-#include <cstring>
 #ifdef __clang__
 #pragma clang diagnostic push
 #if __has_warning("-Wmissing-template-arg-list-after-template-kw")
@@ -16,11 +15,7 @@
 #include <ips4o.hpp>
 #include <type_traits>
 
-static uint64_t key(double value) {
-  uint64_t bits;
-  std::memcpy(&bits, &value, sizeof(bits));
-  return bits >> 63 ? ~bits : bits ^ (uint64_t{1} << 63);
-}
+static uint64_t key(double value) { return bench_f64_key(value); }
 template <class T> static auto key(const T &value) {
   if constexpr (std::is_integral_v<T>)
     return value;

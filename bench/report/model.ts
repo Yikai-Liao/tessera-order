@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
+import { z } from "zod";
 import {
-  type CaseIdentity,
   catalog,
   type Execution,
   operationComparison,
+  operationSchema,
   parseCaseId,
+  parseExecution,
 } from "../catalog.ts";
-import type { GoBuild } from "../go-build.ts";
-import type { Plan } from "../plan.ts";
+import { goBuildSchema } from "../go-build.ts";
 
 export { caseId } from "../catalog.ts";
 
@@ -20,84 +21,108 @@ export const { lengths } = catalog.inputs;
 export const TESSERA = "tessera/serial";
 /** The repeated serial Tessera control, measured in the same blocks. */
 export const TESSERA_AA = "tessera-aa";
-export interface Case extends CaseIdentity {
-  /** Measured column IDs: planned columns whose adapters support this case. */
-  columns: string[];
-  /** Planned columns whose adapters do not support this case. */
-  omitted: { column: string; reason: string }[];
-  /** Each measured column's route: the exact call it makes. */
-  routes: Record<string, string>;
-}
-export interface ManifestColumn {
-  id: string;
-  implementation: string;
-  execution: Execution;
-  /** Stability of this column's route for the session's operation. */
-  stable: boolean;
-  adapter: string;
-}
-export interface Manifest {
-  schema: number;
-  plan_name: string;
-  plan: Plan;
-  index_bytes?: number;
-  build: string;
-  blocks: number;
-  cases: Case[];
-  columns: ManifestColumn[];
-  commit: string;
-  dirty: boolean;
-  rustc: string;
-  source_sha256: string;
-  binary_sha256: string;
-  cargo_lock: string;
-  go_build?: {
-    binary_sha256: string;
-    build_info: GoBuild<{ Path: string; Version: string }>;
-  };
-  features: string[];
-  target: string;
-  profile: string;
-  opt_level: string;
-  debug: string;
-  cc?: string;
-  cxx?: string;
-  dispatch?: Record<string, string>;
-  [measurementId: string]: unknown;
-}
-export interface Sample {
-  kind: "sample";
-  case_id: string;
-  /** Column ID, or `tessera-aa`. */
-  column: string;
-  build: string;
-  group: string;
-  block: number;
-  slot: number;
-  batch: number;
-  elapsed_ns: number;
-  verified: boolean;
-}
-export interface Observation {
-  kind: "observation";
-  group: string;
-  build: string;
-  phase: "start" | "end";
-  unix_seconds: number;
-  load: string | null;
-  frequency_khz: string | null;
-  temperatures_millidegrees: number[];
-  memory_pressure: string | null;
-}
-export interface Memory {
-  case_id: string;
-  column: string;
-  build: string;
-  peak_extra_bytes: number;
-  /** Mandatory output allocation included in the peak; zero for in-place operations. */
-  output_bytes?: number;
-  verified: boolean;
-}
+
+const nonempty = z.string().min(1),
+  count = z.number().int().nonnegative(),
+  positive = z.number().int().positive();
+const executionSchema = z.custom<Execution>(
+  (value) => typeof value === "string" && Boolean(parseExecution(value)),
+);
+const goBuildInfoSchema = goBuildSchema
+  .extend({
+    Settings: z.array(z.looseObject({ Key: z.string(), Value: z.string() })),
+    Deps: z.array(z.looseObject({ Path: z.string(), Version: z.string() })),
+  })
+  .loose();
+export const manifestSchema = z.looseObject({
+  schema: z.literal(
+    2,
+    "unsupported measurement schema; regenerate with the tooling revision that wrote it",
+  ),
+  plan_name: z.enum(["smoke", "release", "custom"]),
+  plan: z.any(),
+  index_bytes: positive.optional(),
+  build: z.literal("default"),
+  blocks: positive,
+  cases: z.array(
+    z.looseObject({
+      ty: nonempty,
+      distribution: nonempty,
+      len: positive,
+      operation: operationSchema,
+      columns: z.array(nonempty),
+      memory_columns: z.array(nonempty).optional(),
+      omitted: z.array(z.looseObject({ column: nonempty, reason: nonempty })),
+      routes: z.record(z.string(), nonempty),
+    }),
+  ),
+  columns: z.array(
+    z.looseObject({
+      id: nonempty,
+      implementation: nonempty,
+      execution: executionSchema,
+      stable: z.boolean(),
+      adapter: nonempty,
+    }),
+  ),
+  commit: nonempty,
+  dirty: z.boolean(),
+  rustc: nonempty,
+  source_sha256: nonempty,
+  binary_sha256: nonempty,
+  cargo_lock: nonempty,
+  go_build: z.looseObject({ binary_sha256: nonempty, build_info: goBuildInfoSchema }).optional(),
+  features: z.array(z.string()),
+  target: nonempty,
+  profile: nonempty,
+  opt_level: nonempty,
+  debug: nonempty,
+  cc: nonempty.optional(),
+  cxx: nonempty.optional(),
+  dispatch: z.record(z.string(), z.string()).optional(),
+});
+
+export const sampleSchema = z.object({
+  kind: z.literal("sample"),
+  case_id: nonempty,
+  column: nonempty,
+  build: nonempty,
+  group: nonempty,
+  block: count,
+  slot: count,
+  batch: positive,
+  elapsed_ns: positive,
+  verified: z.boolean(),
+});
+
+export const observationSchema = z.object({
+  kind: z.literal("observation"),
+  group: nonempty,
+  build: nonempty,
+  phase: z.enum(["start", "end"]),
+  unix_seconds: count,
+  load: z.string().nullable(),
+  frequency_khz: z.string().nullable(),
+  temperatures_millidegrees: z.array(z.number()),
+  memory_pressure: z.string().nullable(),
+});
+
+export const memorySchema = z.object({
+  case_id: nonempty,
+  column: nonempty,
+  build: nonempty,
+  peak_extra_bytes: count,
+  output_bytes: count.optional(),
+  verified: z.boolean(),
+});
+
+export type Case = z.infer<typeof manifestSchema>["cases"][number];
+export type ManifestColumn = z.infer<typeof manifestSchema>["columns"][number];
+export type Manifest = z.infer<typeof manifestSchema>;
+export type Sample = z.infer<typeof sampleSchema>;
+export type Observation = z.infer<typeof observationSchema>;
+export type Memory = z.infer<typeof memorySchema>;
+
 export interface Dataset {
   host: Record<string, unknown>;
   manifest: Manifest;
@@ -130,12 +155,11 @@ export function summarize(dataset: Dataset): Map<string, Summary> {
     const samples = [...unsorted].sort((a, b) => a.block - b.block);
     const { build, case_id: id, column } = samples[0];
     const len = parseCaseId(id).len;
-    const a = groups.get(measurementId(build, id, TESSERA))!;
-    const b = groups.get(measurementId(build, id, TESSERA_AA))!;
     const time = (s: Sample) => s.elapsed_ns / s.batch;
-    const times = (values: Sample[]) => new Map(values.map((s) => [s.block, time(s)]));
-    const first = times(a),
-      second = times(b);
+    const times = (col: string) =>
+      new Map(groups.get(measurementId(build, id, col))!.map((s) => [s.block, time(s)]));
+    const first = times(TESSERA),
+      second = times(TESSERA_AA);
     const paired = summarizePaired(
       samples.map((sample) => ({
         first: first.get(sample.block)!,

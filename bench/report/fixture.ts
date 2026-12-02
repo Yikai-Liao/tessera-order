@@ -31,8 +31,10 @@ export function createFixture(blocks = 9): Dataset {
     stable,
     adapter,
   }));
-  const cases = types.flatMap((ty) =>
-    distributions.flatMap((distribution) =>
+  const cases = types.flatMap((ty) => {
+    const recordBytes = catalog.types.find((record) => record.id === ty)?.bytes;
+    if (recordBytes === undefined) throw new Error(`Missing catalog width for ${ty}`);
+    return distributions.flatMap((distribution) =>
       lengths
         .filter((n) => n <= 1000000 || !["record128", "owned"].includes(ty))
         .map((len) => {
@@ -46,12 +48,13 @@ export function createFixture(blocks = 9): Dataset {
             len,
             operation: SORT,
             columns: measured,
+            memory_columns: len * recordBytes > 128 * 1024 * 1024 ? [TESSERA] : [...measured],
             omitted: [],
             routes: Object.fromEntries(measured.map((id) => [id, "complete sorting call"])),
           };
         }),
-    ),
-  );
+    );
+  });
   const m: Manifest = {
     schema: 2,
     plan_name: "release",
@@ -126,8 +129,7 @@ export function createFixture(blocks = 9): Dataset {
         dataset.samples.push(sample);
       }
     }
-    for (const column of c.columns) {
-      if (c.len > 1000000 && c.ty !== "u64" && column !== TESSERA) continue;
+    for (const column of c.memory_columns) {
       dataset.memory.push({
         case_id: caseId(c),
         column,

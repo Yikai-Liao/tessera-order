@@ -7,7 +7,6 @@ import {
   caseGroup,
   catalog,
   columnId,
-  operationSchema,
   parseColumnId,
   referenceColumn,
   validateOperation,
@@ -16,13 +15,18 @@ import { readGoBuild } from "../go-build.ts";
 import { parsePlan, planOperations } from "../plan.ts";
 import { pairedBudget } from "../statistics.ts";
 import {
+  type Case,
   caseId,
   type Dataset,
   type Manifest,
   type Memory,
+  manifestSchema,
   measurementId,
+  memorySchema,
   type Observation,
+  observationSchema,
   type Sample,
+  sampleSchema,
   TESSERA,
   TESSERA_AA,
 } from "./model.ts";
@@ -50,154 +54,100 @@ function assertObject(value: unknown): asserts value is Record<string, unknown> 
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw new Error("expected a JSON object");
 }
-function assertInteger(value: unknown, min = 0): asserts value is number {
-  if (!Number.isSafeInteger(value) || Number(value) < min)
-    throw new Error(`invalid integer: ${value}`);
+const OPPONENT_MEMORY_INPUT_BYTES = 128 * 1024 * 1024;
+
+function caseMemoryColumns(c: Case, columns: ReadonlyMap<string, string>): string[] {
+  if (c.memory_columns !== undefined) return c.memory_columns;
+  const bytes = catalog.types.find((entry) => entry.id === c.ty)?.bytes;
+  if (bytes === undefined) throw new Error(`unknown record type ${c.ty}`);
+  const full = c.operation.kind !== "sort" || c.len * bytes <= OPPONENT_MEMORY_INPUT_BYTES;
+  return c.columns.filter(
+    (id) => columns.get(id) !== "go" && (full || parseColumnId(id).implementation === "tessera"),
+  );
 }
-function assertString(value: unknown): asserts value is string {
-  if (typeof value !== "string" || !value.length) throw new Error("expected a nonempty string");
-}
-function parseManifest(value: unknown): Manifest {
-  assertObject(value);
-  if (value.schema !== 2)
-    throw new Error(
-      "unsupported measurement schema; regenerate with the tooling revision that wrote it",
-    );
-  if (!["smoke", "release", "custom"].includes(String(value.plan_name)))
-    throw new Error("unsupported measurement plan");
-  assertInteger(value.blocks, 1);
+function parseManifest(raw: unknown): Manifest {
+  const value = manifestSchema.parse(raw);
   pairedBudget(value.blocks);
-  if (value.build !== "default")
-    throw new Error("Only the current single-build format is supported");
-  for (const name of [
-    "commit",
-    "rustc",
-    "source_sha256",
-    "binary_sha256",
-    "cargo_lock",
-    "target",
-    "profile",
-    "opt_level",
-    "debug",
-  ])
-    assertString(value[name]);
-  if (value.native_build !== undefined) {
-    assertString(value.cc);
-    assertString(value.cxx);
-  }
-  if (!Array.isArray(value.cases) || !Array.isArray(value.columns))
-    throw new Error("missing case or column plan");
+  if (value.native_build !== undefined && (!value.cc || !value.cxx))
+    throw new Error("missing native compiler provenance");
   const plan = parsePlan(value.plan);
   const operations = planOperations(plan);
   if (operations.length !== 1) throw new Error("a measurement session has exactly one operation");
   const [operation] = operations;
-  if (operation.kind !== "sort") assertInteger(value.index_bytes, 1);
+  if (operation.kind !== "sort" && value.index_bytes === undefined)
+    throw new Error("missing index_bytes");
   const reference = columnId(referenceColumn(operation, "serial")!);
-  const columns = new Set<string>();
+  const columns = new Map<string, string>();
   for (const column of value.columns) {
-    assertObject(column);
-    assertString(column.id);
     const parsed = parseColumnId(column.id);
     if (
       column.implementation !== parsed.implementation ||
       column.execution !== parsed.execution ||
-      typeof column.stable !== "boolean" ||
       columns.has(column.id)
     )
       throw new Error("invalid column plan");
-    assertString(column.adapter);
     const go =
       catalog.implementations.find((entry) => entry.id === parsed.implementation)?.adapter === "go";
     if ((column.adapter === "go") !== go || (go && value.go_build === undefined))
       throw new Error("missing or incompatible Go column provenance");
-    columns.add(column.id);
+    columns.set(column.id, column.adapter);
   }
-  if (value.go_build !== undefined) {
-    assertObject(value.go_build);
-    assertString(value.go_build.binary_sha256);
-    readGoBuild(value.go_build.build_info);
-  }
+  if (value.go_build !== undefined) readGoBuild(value.go_build.build_info);
+  const explicitMemory = value.cases[0]?.memory_columns !== undefined;
+  if (value.cases.some((c) => (c.memory_columns !== undefined) !== explicitMemory))
+    throw new Error("inconsistent case memory inventory");
   const ids = new Set<string>();
   for (const c of value.cases) {
-    assertObject(c);
-    assertString(c.ty);
-    assertString(c.distribution);
-    assertInteger(c.len, 1);
-    const actual = operationSchema.parse(c.operation);
-    validateOperation(actual, c.len);
-    if (actual.kind !== operation.kind) throw new Error("case operation differs from its plan");
+    validateOperation(c.operation, c.len);
+    if (c.operation.kind !== operation.kind)
+      throw new Error("case operation differs from its plan");
+    const memoryColumns = caseMemoryColumns(c, columns);
     if (
-      !Array.isArray(c.columns) ||
       !c.columns.includes(TESSERA) ||
       !c.columns.includes(reference) ||
       new Set(c.columns).size !== c.columns.length ||
-      c.columns.some((id) => !columns.has(id))
+      c.columns.some((id) => !columns.has(id)) ||
+      !memoryColumns.includes(TESSERA) ||
+      new Set(memoryColumns).size !== memoryColumns.length ||
+      memoryColumns.some((id) => !c.columns.includes(id) || columns.get(id) === "go")
     )
       throw new Error("invalid case columns");
-    if (!Array.isArray(c.omitted)) throw new Error("missing unsupported-column evidence");
-    const omitted = c.omitted.map((entry) => {
-      assertObject(entry);
-      assertString(entry.column);
-      assertString(entry.reason);
-      return entry.column;
-    });
     // Each planned execution of a case pairs every available planned implementation; presets
     // drop implementations this build lacks.
-    const planned = [...(c.columns as string[]), ...omitted].map(parseColumnId);
-    const names = new Set(planned.map((column) => column.implementation));
-    const executions = new Set(planned.map((column) => column.execution));
-    const expected = [...executions].flatMap((execution) =>
-      [...names].map((name) => columnId({ implementation: name, execution })),
+    const planned = [...c.columns, ...c.omitted.map((entry) => entry.column)];
+    const names = [...new Set(planned.map((id) => parseColumnId(id).implementation))];
+    const executions = [...new Set(planned.map((id) => parseColumnId(id).execution))];
+    const expected = executions.flatMap((execution) =>
+      names.map((implementation) => columnId({ implementation, execution })),
     );
     if (
-      [...names].some((name) => !plan.implementations.includes(name)) ||
-      !isDeepStrictEqual(planned.map(columnId).toSorted(), expected.toSorted())
+      names.some((name) => !plan.implementations.includes(name)) ||
+      !isDeepStrictEqual(planned.toSorted(), expected.toSorted())
     )
       throw new Error("incomplete unsupported-column evidence");
-    assertObject(c.routes);
-    for (const route of Object.values(c.routes)) assertString(route);
-    if (!isDeepStrictEqual(Object.keys(c.routes).sort(), [...(c.columns as string[])].sort()))
+    if (!isDeepStrictEqual(Object.keys(c.routes).sort(), [...c.columns].sort()))
       throw new Error("missing implementation route");
-    const id = caseId(c as unknown as Manifest["cases"][number]);
+    const id = caseId(c);
     if (ids.has(id)) throw new Error(`duplicate case ${id}`);
     ids.add(id);
   }
-  return value as unknown as Manifest;
-}
-function suppliesMemory(manifest: Manifest, column: string) {
-  return !manifest.columns.some((entry) => entry.id === column && entry.adapter === "go");
-}
-
-/** Sort memory beyond a million wide records is measured only for Tessera's columns. */
-function requiresMemory(m: Manifest, c: Manifest["cases"][number], column: string) {
-  if (!suppliesMemory(m, column)) return false;
-  if (c.operation.kind !== "sort" || c.len <= 1000000 || c.ty === "u64") return true;
-  return parseColumnId(column).implementation === "tessera";
+  return value;
 }
 export function validateRun(dataset: Dataset): void {
   const m = parseManifest(dataset.manifest);
-  pairedBudget(m.blocks);
   const build = "default";
   const samples = new Map<string, Sample[]>(),
     identities = new Set<string>(),
     slots = new Set<string>();
-  for (const s of dataset.samples) {
-    assertObject(s);
-    assertString(s.case_id);
-    assertString(s.column);
-    assertString(s.build);
-    assertString(s.group);
-    assertInteger(s.block);
-    assertInteger(s.slot);
-    assertInteger(s.batch, 1);
-    assertInteger(s.elapsed_ns, 1);
+  for (const raw of dataset.samples) {
+    const s = sampleSchema.parse(raw);
     const c = m.cases.find((c) => caseId(c) === s.case_id);
     if (
       s.build !== build ||
       !c ||
       s.block >= m.blocks ||
       s.slot >= c.columns.length + 1 ||
-      s.verified !== true ||
+      !s.verified ||
       ![...c.columns, TESSERA_AA].includes(s.column) ||
       s.group !== caseGroup(c)
     )
@@ -212,13 +162,9 @@ export function validateRun(dataset: Dataset): void {
     samples.get(k)!.push(s);
   }
   const observations = new Map<string, Observation>();
-  for (const o of dataset.observations) {
-    assertObject(o);
-    assertString(o.group);
-    assertString(o.build);
-    assertInteger(o.unix_seconds);
-    if (!["start", "end"].includes(o.phase) || o.build !== build)
-      throw new Error("invalid host observation");
+  for (const raw of dataset.observations) {
+    const o = observationSchema.parse(raw);
+    if (o.build !== build) throw new Error("invalid host observation");
     const id = `${o.build}:${o.group}:${o.phase}`;
     if (observations.has(id)) throw new Error(`duplicate observation ${id}`);
     observations.set(id, o);
@@ -243,26 +189,23 @@ export function validateRun(dataset: Dataset): void {
       throw new Error(`incomplete group ${group}`);
   }
   if (!dataset.samples.length) throw new Error("no measurements");
+  const adapters = new Map(m.columns.map((column) => [column.id, column.adapter]));
+  const expectedMemory = new Map(m.cases.map((c) => [caseId(c), caseMemoryColumns(c, adapters)]));
   const memories = new Set<string>();
-  for (const r of dataset.memory) {
-    assertObject(r);
-    assertInteger(r.peak_extra_bytes);
-
-    assertString(r.case_id);
-    assertString(r.column);
-    assertString(r.build);
+  for (const raw of dataset.memory) {
+    const r = memorySchema.parse(raw);
     const id = measurementId(r.build, r.case_id, r.column);
     const c = m.cases.find((c) => caseId(c) === r.case_id);
     if (
       r.build !== build ||
-      r.verified !== true ||
-      !c?.columns.includes(r.column) ||
-      !suppliesMemory(m, r.column) ||
+      !r.verified ||
+      !c ||
+      !expectedMemory.get(r.case_id)?.includes(r.column) ||
       memories.has(id)
     )
       throw new Error(`invalid or duplicate memory sample ${id}`);
     if (c.operation.kind !== "sort") {
-      assertInteger(r.output_bytes);
+      if (r.output_bytes === undefined) throw new Error("missing mandatory output allocation");
       const expected =
         c.operation.kind === "argsort"
           ? c.len * m.index_bytes!
@@ -278,8 +221,8 @@ export function validateRun(dataset: Dataset): void {
   }
   for (const c of m.cases) {
     if (dataset.partial && !samples.has(measurementId(build, caseId(c), TESSERA))) continue;
-    for (const column of c.columns)
-      if (requiresMemory(m, c, column) && !memories.has(measurementId(build, caseId(c), column)))
+    for (const column of expectedMemory.get(caseId(c))!)
+      if (!memories.has(measurementId(build, caseId(c), column)))
         throw new Error(`missing memory sample ${build}/${caseId(c)}/${column}`);
   }
 }
@@ -304,27 +247,19 @@ export async function loadRun(directories: string[], partial = false): Promise<D
     }
     const memory = await readJson(join(directory, "memory-manifest-default.json"));
     assertObject(memory);
-    for (const field of [
-      ...(manifest.index_bytes === undefined ? [] : ["plan", "cases", "index_bytes"]),
-      "schema",
-      "blocks",
-      "source_sha256",
-      "rustc",
-      "target",
-      "profile",
-      "opt_level",
-      "debug",
-      "features",
-      "cargo_encoded_rustflags",
-      "cc",
-      "cxx",
-      "native_build",
-      "native_sources",
-      "go_build",
-    ]) {
+    for (const field of "plan index_bytes schema blocks source_sha256 rustc target profile opt_level debug features cargo_encoded_rustflags cc cxx native_build native_sources go_build".split(
+      " ",
+    )) {
       if (!isDeepStrictEqual(memory[field], manifest[field]))
         throw new Error(`memory provenance differs: default/${field}`);
     }
+    const caseMemory = (c: Partial<Case> | null) =>
+      c && typeof c === "object" && [c.ty, c.distribution, c.len, c.operation, c.memory_columns];
+    if (
+      !Array.isArray(memory.cases) ||
+      !isDeepStrictEqual(memory.cases.map(caseMemory), manifest.cases.map(caseMemory))
+    )
+      throw new Error("memory provenance differs: default/cases");
     for (const row of await readJsonLines(join(directory, "blocks.jsonl"))) {
       assertObject(row);
       if (row.kind === "sample") dataset.samples.push(row as unknown as Sample);

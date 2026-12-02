@@ -73,7 +73,12 @@ export async function measureSamples(
         inputDir = await mkdtemp(join(tmpdir(), "tessera-go-input-"));
         inputFile = join(inputDir, "input.bin");
         ranksFile = join(inputDir, "ranks.bin");
-        const exported = await command(`./${basename(binaries.baseline)}`, [], {
+        // Pin the exporter to this lane's CPU mask so concurrent serial lanes never preempt each other.
+        const exportArgv = [
+          ...(mask ? ["taskset", "-c", mask] : []),
+          `./${basename(binaries.baseline)}`,
+        ];
+        const exported = await command(exportArgv[0], exportArgv.slice(1), {
           cwd: dirname(binaries.baseline),
           capture: true,
           env: {

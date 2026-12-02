@@ -59,13 +59,17 @@ func TestCanonicalRecordDecoding(t *testing.T) {
 			source := recordInput{reader: bytes.NewReader(tc.data)}
 			slot, route := prepare(inputCase{Type: tc.ty, Len: 1, Operation: operation{Kind: "sort"}},
 				request{Implementation: "go-tessera", Threads: 1, RecordBytes: tc.width}, &source)
-			if source.err != nil || slot.digest == nil {
+			if source.err != nil || slot.digest == nil || slot.decodedDigest == nil {
 				t.Fatalf("%s: %v", route, source.err)
 			}
 			hash := fnv.New64a()
 			hash.Write(tc.data)
-			if got, want := slot.digest(), fmt.Sprintf("%016x", hash.Sum64()); got != want {
-				t.Fatalf("got %s want %s", got, want)
+			want := fmt.Sprintf("%016x", hash.Sum64())
+			if got := slot.digest(); got != want {
+				t.Fatalf("stream digest: got %s want %s", got, want)
+			}
+			if got := slot.decodedDigest(); got != want {
+				t.Fatalf("decoded digest: got %s want %s", got, want)
 			}
 			if err := verifyPrepared(slot); err != nil {
 				t.Fatal(err)

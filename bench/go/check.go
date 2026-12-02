@@ -14,11 +14,12 @@ import (
 )
 
 type prepared struct {
-	bytes   int
-	restore func(int)
-	run     func()
-	check   func() error
-	digest  func() string
+	bytes         int
+	restore       func(int)
+	run           func()
+	check         func() error
+	digest        func() string
+	decodedDigest func() string
 }
 
 type rank64 struct {
@@ -317,6 +318,9 @@ func assemble[T comparable, K any](c inputCase, req request, input *recordInput,
 			if digestVal != "" {
 				return digestVal
 			}
+			return computeDigest(r.values, r.append)
+		},
+		decodedDigest: func() string {
 			return computeDigest(r.values, r.append)
 		},
 	}, route

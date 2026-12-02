@@ -8,6 +8,7 @@ use crate::plan::Operation;
 use std::{
     cmp::{Ordering, Reverse},
     rc::Rc,
+    sync::OnceLock,
 };
 
 use tessera_order::RadixKey;
@@ -151,7 +152,7 @@ impl<K: Key> PartialOrd for Row<K> {
 pub struct PreparedRecords<T> {
     operation: Operation,
     original: Vec<T>,
-    reference: Vec<T>,
+    reference: OnceLock<Vec<T>>,
     buffer_bytes: usize,
 }
 impl<T: BenchmarkRecord> PreparedRecords<T> {
@@ -161,18 +162,12 @@ impl<T: BenchmarkRecord> PreparedRecords<T> {
     }
 
     fn prepare(original: Vec<T>, operation: Operation) -> Rc<Self> {
-        let mut reference = original.clone();
-        if let Operation::PartitionBuckets { bucket_count } = operation {
-            reference.sort_by_key(|record| record.category(bucket_count));
-        } else {
-            reference.sort_by(T::order);
-        }
         let buffer_bytes =
             original.len() * size_of::<T>() + original.iter().map(T::extra_bytes).sum::<usize>();
         Rc::new(Self {
             operation,
             original,
-            reference,
+            reference: OnceLock::new(),
             buffer_bytes,
         })
     }
@@ -196,8 +191,17 @@ impl<T: BenchmarkRecord> PreparedRecords<T> {
     }
 
     /// Returns the immutable stable reference used by output verification.
+    /// Computed lazily so foreign workers that build their own reference pay nothing here.
     pub fn reference(&self) -> &[T] {
-        &self.reference
+        self.reference.get_or_init(|| {
+            let mut reference = self.original.clone();
+            if let Operation::PartitionBuckets { bucket_count } = self.operation {
+                reference.sort_by_key(|record| record.category(bucket_count));
+            } else {
+                reference.sort_by(T::order);
+            }
+            reference
+        })
     }
 
     /// Returns record storage and separately allocated payload bytes.
@@ -326,6 +330,22 @@ impl CaseInput {
             Self::OwnedRecord(v) => v.operation(),
         }
     }
+
+    /// Eagerly initializes the stable reference outside warm-up and timing loops.
+    pub fn prepare_reference(&self) {
+        match self {
+            Self::U32(v) => _ = v.reference(),
+            Self::U64(v) => _ = v.reference(),
+            Self::U128(v) => _ = v.reference(),
+            Self::F64(v) => _ = v.reference(),
+            Self::ReverseU64(v) => _ = v.reference(),
+            Self::ReverseF64(v) => _ = v.reference(),
+            Self::Row32(v) => _ = v.reference(),
+            Self::Row64(v) => _ = v.reference(),
+            Self::WideRecord(v) => _ = v.reference(),
+            Self::OwnedRecord(v) => _ = v.reference(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -401,11 +421,17 @@ pub(super) fn write_input(
         writer: &mut impl std::io::Write,
         bytes: impl Fn(&T, &mut Vec<u8>),
     ) -> std::io::Result<()> {
-        let mut record = Vec::with_capacity(128);
+        const CHUNK_BYTES: usize = 64 * 1024;
+        let mut chunk = Vec::with_capacity(CHUNK_BYTES + 256);
         for value in records.original() {
-            record.clear();
-            bytes(value, &mut record);
-            writer.write_all(&record)?;
+            bytes(value, &mut chunk);
+            if chunk.len() >= CHUNK_BYTES {
+                writer.write_all(&chunk)?;
+                chunk.clear();
+            }
+        }
+        if !chunk.is_empty() {
+            writer.write_all(&chunk)?;
         }
         Ok(())
     }
@@ -438,23 +464,38 @@ pub(super) fn write_input(
     }
 }
 
-/// Hashes the same canonical record stream supplied to foreign workers.
-pub(super) fn input_digest(input: &CaseInput) -> u64 {
-    struct Digest(u64);
-    impl std::io::Write for Digest {
+/// Writes the canonical record stream and returns its FNV-64a digest in one pass.
+pub(super) fn write_input_and_digest(
+    input: &CaseInput,
+    writer: &mut impl std::io::Write,
+) -> std::io::Result<u64> {
+    struct HashingWriter<'a, W> {
+        writer: &'a mut W,
+        hash: u64,
+    }
+    impl<W: std::io::Write> std::io::Write for HashingWriter<'_, W> {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            for &byte in bytes {
-                self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+            let written = self.writer.write(bytes)?;
+            for &byte in &bytes[..written] {
+                self.hash = (self.hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
             }
-            Ok(bytes.len())
+            Ok(written)
         }
         fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
+            self.writer.flush()
         }
     }
-    let mut digest = Digest(0xcbf29ce484222325);
-    write_input(input, &mut digest).expect("in-memory digest");
-    digest.0
+    let mut hashing = HashingWriter {
+        writer,
+        hash: 0xcbf29ce484222325,
+    };
+    write_input(input, &mut hashing)?;
+    Ok(hashing.hash)
+}
+
+/// Hashes the same canonical record stream supplied to foreign workers.
+pub(super) fn input_digest(input: &CaseInput) -> u64 {
+    write_input_and_digest(input, &mut std::io::sink()).expect("in-memory digest")
 }
 
 #[cfg(test)]

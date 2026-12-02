@@ -72,7 +72,7 @@ impl Worker {
             .stdout(Stdio::piped())
             .spawn()?;
         Ok(Self {
-            input: BufWriter::new(child.stdin.take().expect("piped stdin")),
+            input: BufWriter::with_capacity(1 << 20, child.stdin.take().expect("piped stdin")),
             output: BufReader::new(child.stdout.take().expect("piped stdout")),
             child,
             diagnostics,
@@ -80,15 +80,21 @@ impl Worker {
     }
 
     pub(super) fn request(&mut self, request: &Value) -> Result<Value> {
-        self.exchange(request, None)
+        Ok(self.exchange(request, None)?.0)
     }
 
-    fn exchange(&mut self, request: &Value, records: Option<&CaseInput>) -> Result<Value> {
+    fn exchange(
+        &mut self,
+        request: &Value,
+        records: Option<&CaseInput>,
+    ) -> Result<(Value, Option<u64>)> {
         serde_json::to_writer(&mut self.input, request)?;
         self.input.write_all(b"\n")?;
-        if let Some(records) = records {
-            record::write_input(records, &mut self.input)?;
-        }
+        let digest = if let Some(records) = records {
+            Some(record::write_input_and_digest(records, &mut self.input)?)
+        } else {
+            None
+        };
         self.input.flush()?;
         let mut line = String::new();
         if self.output.read_line(&mut line)? == 0 {
@@ -105,7 +111,7 @@ impl Worker {
         if let Some(message) = response["error"].as_str() {
             return Err(message.to_owned().into());
         }
-        Ok(response)
+        Ok((response, digest))
     }
 
     pub(super) fn case(
@@ -116,12 +122,25 @@ impl Worker {
         execution: Execution,
         records: Option<&CaseInput>,
     ) -> Result<Value> {
+        Ok(self
+            .case_with_digest(action, name, case, execution, records)?
+            .0)
+    }
+
+    fn case_with_digest(
+        &mut self,
+        action: &str,
+        name: &str,
+        case: &InputCase,
+        execution: Execution,
+        records: Option<&CaseInput>,
+    ) -> Result<(Value, Option<u64>)> {
         let mut request = case_descriptor(case, execution);
         request["action"] = json!(action);
         request["implementation"] = json!(name);
         request["threads"] = json!(execution.threads().unwrap_or(1));
         request["parallel"] = json!(execution.threads().is_some());
-        let result = self.exchange(&request, records)?;
+        let (result, digest) = self.exchange(&request, records)?;
         if result["id"] != request["id"] {
             return Err(format!(
                 "Go worker returned the wrong timed ID for {}",
@@ -129,7 +148,7 @@ impl Worker {
             )
             .into());
         }
-        Ok(result)
+        Ok((result, digest))
     }
 
     pub(super) fn batch(&mut self, count: usize) -> Result<Duration> {
@@ -181,13 +200,9 @@ pub fn prepare_kernel(
     input: &CaseInput,
 ) -> Result<Box<dyn super::Kernel>> {
     let mut worker = Worker::start(binary, execution, lock)?;
-    let ready = worker.case("prepare", name, case, execution, Some(input))?;
-    check_input_digest(
-        case,
-        name,
-        &format!("{:016x}", record::input_digest(input)),
-        &ready,
-    )?;
+    let (ready, digest) = worker.case_with_digest("prepare", name, case, execution, Some(input))?;
+    let digest = digest.ok_or("missing input digest")?;
+    check_input_digest(case, name, &format!("{digest:016x}"), &ready)?;
     let bytes = ready["buffer_bytes"]
         .as_u64()
         .filter(|&bytes| bytes > 0)

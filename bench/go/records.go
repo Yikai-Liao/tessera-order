@@ -66,15 +66,42 @@ func materialize[T any](c inputCase, input *recordInput, width int, convert func
 		return nil
 	}
 	values := make([]T, c.Len)
+	chunkLen := max(1, (1<<20)/width)
+	for i := 0; i < len(values); {
+		n := min(chunkLen, len(values)-i)
+		raw := input.read(n * width)
+		if input.err != nil {
+			return nil
+		}
+		for j, off := 0, 0; j < n; j, off = j+1, off+width {
+			values[i+j] = convert(raw[off : off+width])
+		}
+		i += n
+	}
+	return values
+}
+
+func materializeOwned(c inputCase, input *recordInput) []owned {
+	if input == nil {
+		return nil
+	}
+	u64 := binary.LittleEndian.Uint64
+	values := make([]owned, c.Len)
 	for i := range values {
-		raw := input.read(width)
+		raw := input.read(16)
 		if input.err != nil {
 			return nil
 		}
-		values[i] = convert(raw)
+		key, size := u64(raw), u64(raw[8:])
+		if size > uint64(^uint(0)>>1) {
+			input.err = fmt.Errorf("invalid payload length")
+			return nil
+		}
+		payload := input.read(int(size))
 		if input.err != nil {
 			return nil
 		}
+		values[i] = owned{key: key, payload: string(payload)}
 	}
 	return values
 }
@@ -133,14 +160,7 @@ func prepare(c inputCase, req request, input *recordInput) (prepared, string) {
 				return append(append64(b, v.key), v.payload[:]...)
 			}})
 	case "owned":
-		values := materialize(c, input, 16, func(raw []byte) owned {
-			key, size := u64(raw), u64(raw[8:])
-			if size > uint64(^uint(0)>>1) {
-				input.err = fmt.Errorf("invalid payload length")
-				return owned{}
-			}
-			return owned{key: key, payload: string(input.read(int(size)))}
-		})
+		values := materializeOwned(c, input)
 		return assemble(c, req, records[owned, uint64]{values: values, key: func(v *owned) uint64 { return v.key },
 			order: func(v owned) word { return order64(v.key) }, owned: true, append: func(b []byte, v owned) []byte {
 				return append(append64(append64(b, v.key), uint64(len(v.payload))), v.payload...)

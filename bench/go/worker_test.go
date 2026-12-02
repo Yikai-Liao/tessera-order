@@ -207,13 +207,13 @@ func TestArgsortVerifierRejectsSourceMutation(t *testing.T) {
 func TestVerifierRejectsDamage(t *testing.T) {
 	original := []row32{{4, 0}, {4, 1}, {4, 2}, {6, 3}}
 	ranks := []int{0, 1, 2, 3}
-	order := func(a, b row32) int { return cmp.Compare(a.key, b.key) }
+	keyOf := func(v row32) word { return word{Lo: uint64(v.key)} }
 	same := func(a, b row32) bool { return a == b }
 	for _, kind := range []string{"sort", "select_nth", "partition-buckets"} {
 		for _, pair := range [][2]int{{0, 1}, {0, 2}, {0, 3}} {
 			wrong := slices.Clone(original)
 			wrong[pair[0]], wrong[pair[1]] = wrong[pair[1]], wrong[pair[0]]
-			if err := checkRecords(wrong, original, ranks, operation{Kind: kind, Index: 1}, order, same); err == nil {
+			if err := checkRecords(wrong, original, ranks, operation{Kind: kind, Index: 1}, keyOf, false, same); err == nil {
 				t.Errorf("%s accepted wrong membership/order at %v", kind, pair)
 			}
 		}
@@ -281,5 +281,63 @@ func TestWideBucketRoutes(t *testing.T) {
 				t.Fatalf("got records %v and offsets %v", values, offsets)
 			}
 		})
+	}
+}
+
+func TestParallelComputeRanksMatchesSequential(t *testing.T) {
+	old := runtime.GOMAXPROCS(4)
+	defer runtime.GOMAXPROCS(old)
+	const n = 70000 // Crosses both 4-way parallel sort and multi-level merge paths.
+	u64s := make([]uint64, n)
+	var x uint64 = 0x123456789abcdef1
+	for i := range u64s {
+		x ^= x << 13
+		x ^= x >> 7
+		x ^= x << 17
+		// Force frequent ties to exercise stable index tie-breaking across chunk boundaries.
+		u64s[i] = x % 257
+	}
+	want64 := indices(n)
+	slices.SortFunc(want64, func(a, b int) int {
+		if sign := cmp.Compare(u64s[a], u64s[b]); sign != 0 {
+			return sign
+		}
+		return cmp.Compare(a, b)
+	})
+	got64 := computeRanks(u64s, func(v uint64) word { return word{Lo: v} }, operation{Kind: "sort"}, false)
+	if !slices.Equal(got64, want64) {
+		t.Fatal("parallel 64-bit computeRanks differed from sequential reference")
+	}
+
+	u128s := make([]word, n)
+	for i := range u128s {
+		x ^= x << 13
+		x ^= x >> 7
+		x ^= x << 17
+		u128s[i] = word{Hi: x % 17, Lo: (x >> 8) % 31}
+	}
+	want128 := indices(n)
+	slices.SortFunc(want128, func(a, b int) int {
+		if sign := wordOrder(u128s[a], u128s[b]); sign != 0 {
+			return sign
+		}
+		return cmp.Compare(a, b)
+	})
+	got128 := computeRanks(u128s, func(v word) word { return v }, operation{Kind: "sort"}, true)
+	if !slices.Equal(got128, want128) {
+		t.Fatal("parallel 128-bit computeRanks differed from sequential reference")
+	}
+
+	const buckets = 17
+	wantBucket := indices(n)
+	slices.SortFunc(wantBucket, func(a, b int) int {
+		if sign := cmp.Compare(category(u128s[a], buckets), category(u128s[b], buckets)); sign != 0 {
+			return sign
+		}
+		return cmp.Compare(a, b)
+	})
+	gotBucket := computeRanks(u128s, func(v word) word { return v }, operation{Kind: "partition-buckets", Buckets: buckets}, true)
+	if !slices.Equal(gotBucket, wantBucket) {
+		t.Fatal("parallel bucket computeRanks differed from sequential reference")
 	}
 }

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   executionThreads,
   parseCriterionId,
+  recordType,
   referenceColumn,
   revisionSampling,
 } from "../catalog.ts";
@@ -70,8 +71,14 @@ export function shardCases(cases: string[], index: number, count: number) {
   const lanes: string[][] = Array.from({ length: count }, () => []);
   const weights = lanes.map(() => 0);
   const weight = (id: string) => {
-    const settings = revisionSampling(parseCriterionId(id).len);
-    return settings.warm_ms + settings.window_ms;
+    const parsed = parseCriterionId(id);
+    const settings = revisionSampling(parsed.len);
+    const record = recordType(parsed.ty);
+    const bytes = "bytes" in record ? record.bytes : 8;
+    // Account for 2-lane serial concurrency and wider-record preparation/copy overhead.
+    const widthFactor = 1 + bytes / 64;
+    const laneFactor = parsed.execution === "serial" ? 0.5 : 1;
+    return (settings.warm_ms + settings.window_ms) * widthFactor * laneFactor;
   };
   for (const id of cases.toSorted((a, b) => weight(b) - weight(a) || a.localeCompare(b))) {
     const lane = weights.indexOf(Math.min(...weights));

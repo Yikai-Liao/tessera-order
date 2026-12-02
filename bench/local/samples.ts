@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { platform, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { parseCriterionId, revisionSampling } from "../catalog.ts";
+import { parseCpuList } from "../execution.ts";
 import { command, diagnostic } from "../process.ts";
 import { type LocalRun, shardCases } from "./model.ts";
 
@@ -21,13 +22,14 @@ export async function serialLanes(
     return `${(await read("physical_package_id")).trim()}:${(await read("core_id")).trim()}`;
   },
 ): Promise<string[]> {
+  const cpus = parseCpuList(mask).map(String);
   const lanes = new Map<string, string>();
-  for (const cpu of mask.split(",")) {
+  for (const cpu of cpus) {
     let id: string;
     try {
       id = await core(cpu);
     } catch {
-      return [mask.split(",")[0]];
+      return [cpus[0]];
     }
     if (!lanes.has(id)) lanes.set(id, cpu);
   }
@@ -169,7 +171,7 @@ export async function measureSamples(
   const count = Math.min(lanes.length, serial.length);
   if (count > 1) run.host.serialLanes = lanes.slice(0, count) as string[];
   if (count <= 1) {
-    for (const id of serial) await measureCase(id, mixed ? cpu?.split(",")[0] : cpu);
+    for (const id of serial) await measureCase(id, lanes[0]);
   } else {
     // A failed lane stops the others at their next case; each running worker is reaped.
     let failed = false;

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-import { createHash } from "node:crypto";
+import { type BinaryLike, createHash } from "node:crypto";
 import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import lockfile from "proper-lockfile";
 import { z } from "zod";
-import { cpuListSchema } from "./affinity.ts";
+import { cpuListSchema } from "./execution.ts";
 import { parsePlan } from "./plan.ts";
 import { findPairedBudget } from "./statistics.ts";
+import { resolveWithin } from "./workspace.ts";
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const schema = z.strictObject({
@@ -43,11 +44,11 @@ export async function withSessionLock<T>(out: string, operation: () => Promise<T
   }
 }
 
+const sha256 = (bytes: BinaryLike) => createHash("sha256").update(bytes).digest("hex");
+
 /** Hash persisted bytes, including executable contents rather than file names. */
 export async function fileHash(path: string) {
-  return createHash("sha256")
-    .update(await readFile(path))
-    .digest("hex");
+  return sha256(await readFile(path));
 }
 
 /** Resolve the retained executable pair without depending on a temporary worktree. */
@@ -66,7 +67,7 @@ export async function retainExecutable(source: string, destination: string) {
   const bytes = await readFile(source);
   await mkdir(dirname(destination), { recursive: true });
   await writeFile(destination, bytes, { mode: 0o755 });
-  return createHash("sha256").update(bytes).digest("hex");
+  return sha256(bytes);
 }
 
 /** Admit and copy an artifact-owned executable before any retained code runs. */
@@ -79,12 +80,13 @@ export async function admitExecutable(
   if (typeof path !== "string" || !path || isAbsolute(path) || path.split(/[\\/]/).includes(".."))
     throw new Error("Prepared executable path must stay inside its directory");
   const root = await realpath(prepared);
-  const input = await realpath(join(root, path));
-  const within = relative(root, input);
-  if (within.split(sep)[0] === ".." || isAbsolute(within))
-    throw new Error("Prepared executable path escapes its directory");
+  const input = await resolveWithin(
+    root,
+    join(root, path),
+    "Prepared executable path escapes its directory",
+  );
   const bytes = await readFile(input);
-  if (createHash("sha256").update(bytes).digest("hex") !== expected)
+  if (sha256(bytes) !== expected)
     throw new Error("Prepared executable hash differs from build provenance");
   const destination = join(out, path);
   await mkdir(dirname(destination), { recursive: true });
@@ -105,23 +107,22 @@ export async function retainBuild(out: string, binary: string, goWorker?: string
 
 /** Load a session for execution; reject plans from earlier schemas and changed inputs. */
 export async function loadSession(out: string): Promise<Session> {
-  let document: string;
-  try {
-    document = await readFile(join(out, "session.json"), "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT")
-      throw new Error(
-        `No prepared session in ${out}; preparation must finish before resume is available`,
-      );
-    throw error;
-  }
+  const document = await readFile(join(out, "session.json"), "utf8").catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT")
+        throw new Error(
+          `No prepared session in ${out}; preparation must finish before resume is available`,
+        );
+      throw error;
+    },
+  );
   const session = schema.parse(JSON.parse(document));
   if (session.platform !== process.platform)
     throw new Error("Session platform differs from this host");
-  const plan = await readFile(join(out, "plan.json"));
-  if (createHash("sha256").update(plan).digest("hex") !== session.planSha256)
+  const plan = await readFile(join(out, "plan.json"), "utf8");
+  if (sha256(plan) !== session.planSha256)
     throw new Error("Session plan changed; start a new experiment instead");
-  parsePlan(JSON.parse(plan.toString("utf8")));
+  parsePlan(JSON.parse(plan));
   const paths = executables(out);
   if (
     (await fileHash(paths.compare)) !== session.build.compareSha256 ||

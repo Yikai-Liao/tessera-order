@@ -2,12 +2,11 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { catalog, criterionId, type Execution, type Operation } from "./catalog.ts";
-import { validateGoInventory } from "./release.ts";
+import { catalog, criterionId, type Operation } from "./catalog.ts";
+import { GO_SMOKE_OPERATIONS, goSmokeExecutions, validateGoInventory } from "./release.ts";
 
 function inventory(operation: Operation) {
-  const executions: Execution[] =
-    operation.kind === "sort" || operation.kind === "argsort" ? ["serial", "t1", "t4"] : ["serial"];
+  const executions = goSmokeExecutions(operation);
   const listed = executions.flatMap((execution) => [
     `go-tessera/${execution}\tstable\t${catalog.types
       .filter((ty) => ty.id !== "row_u64")
@@ -32,12 +31,7 @@ function inventory(operation: Operation) {
 }
 
 test("Go smoke requires every promised library type and execution, allowing opponent declines", () => {
-  for (const operation of [
-    { kind: "sort" },
-    { kind: "argsort" },
-    { kind: "select_nth", index: 16 },
-    { kind: "partition-buckets", bucket_count: 17 },
-  ] satisfies Operation[]) {
+  for (const operation of GO_SMOKE_OPERATIONS) {
     const { listed, timed } = inventory(operation);
     validateGoInventory(operation, listed.join("\n"), timed.join("\n"));
   }

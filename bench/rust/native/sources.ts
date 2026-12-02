@@ -2,8 +2,9 @@
 
 import { createHash } from "node:crypto";
 import { readdir, readFile, realpath, stat } from "node:fs/promises";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { relative, resolve, sep } from "node:path";
 import { parse } from "smol-toml";
+import { resolveWithin } from "../../workspace.ts";
 
 export interface NativeSource {
   repository: string;
@@ -36,10 +37,7 @@ export async function treeHash(root: string) {
       const path = resolve(directory, entry.name);
       if (entry.isDirectory()) await visit(path);
       else if (entry.name !== ".tessera-source.json") {
-        const target = await realpath(path);
-        const name = relative(boundary, target);
-        if (isAbsolute(name) || name.split(sep)[0] === "..")
-          throw new Error(`Native source link escapes its tree: ${path}`);
+        await resolveWithin(boundary, path, `Native source link escapes its tree: ${path}`);
         if ((await stat(path)).isFile())
           digest
             .update(relative(root, path).split(sep).join("/"))
@@ -56,17 +54,26 @@ export async function treeHash(root: string) {
   return digest.digest("hex");
 }
 
+/** Return whether an extracted vendor directory's stamp and contents match `source`. */
+export async function verifySource(path: string, source: NativeSource) {
+  try {
+    const stamp: Record<string, unknown> = JSON.parse(
+      await readFile(resolve(path, ".tessera-source.json"), "utf8"),
+    );
+    return (
+      Object.entries(source).every(
+        ([key, value]) => JSON.stringify(stamp[key]) === JSON.stringify(value),
+      ) && stamp.tree_sha256 === (await treeHash(path))
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 /** Verify pinned metadata and the extracted tree without contacting the network. */
 export async function verifySources(vendor: string, sources: Record<string, NativeSource>) {
-  for (const [name, source] of Object.entries(sources)) {
-    const path = resolve(vendor, name);
-    const stamp = JSON.parse(await readFile(resolve(path, ".tessera-source.json"), "utf8"));
-    if (
-      Object.entries(source).some(
-        ([key, value]) => JSON.stringify(stamp[key]) !== JSON.stringify(value),
-      ) ||
-      stamp.tree_sha256 !== (await treeHash(path))
-    )
+  for (const [name, source] of Object.entries(sources))
+    if (!(await verifySource(resolve(vendor, name), source)))
       throw new Error(`${name}: source tree differs; run bun run tools native fetch`);
-  }
 }

@@ -20,23 +20,6 @@ import lockfile from "proper-lockfile";
 import { parse, stringify } from "smol-toml";
 import { command } from "./process.ts";
 
-/** Select the same vector backend on historical opt-in and current required builds.
- * Missing backends fail rather than silently comparing SIMD against scalar code.
- */
-export function simdFeatures(manifest: string): string[] {
-  const parsed = parse(manifest);
-  const features = parsed.features as Record<string, unknown> | undefined;
-  if (features && "portable-simd" in features) return ["portable-simd"];
-  const dependencies = parsed.dependencies as Record<string, unknown> | undefined;
-  const backend = dependencies?.fearless_simd;
-  if (
-    typeof backend === "string" ||
-    (backend && typeof backend === "object" && !("optional" in backend && backend.optional))
-  )
-    return [];
-  throw new Error("Revision has no supported SIMD backend; choose a SIMD-capable baseline");
-}
-
 /** Align measured Rust code while retaining later, explicitly configured overrides. */
 export const ALIGNMENT_RUSTFLAGS = [
   "-C",
@@ -115,25 +98,12 @@ export async function copySnapshot(source: string, destination: string, root: st
   });
 }
 
-/** The library's directory in a checkout; commits before the rename keep `rust/tessera-sort`. */
-export async function libraryDirectory(tree: string) {
-  for (const name of ["rust/tessera-order", "rust/tessera-sort"]) {
-    try {
-      await lstat(join(tree, name));
-      return join(tree, name);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-  }
-  throw new Error("Revision has no Tessera library directory");
-}
-
 /** Materialize a library revision against its own repository, keeping the current harness. */
 export async function copyLibraryRevision(
   root: string,
   revision: string,
   destination: string,
-  path?: string,
+  path = "rust/tessera-order",
 ) {
   const directory = await mkdtemp(join(dirname(destination), "baseline-"));
   try {
@@ -144,7 +114,7 @@ export async function copyLibraryRevision(
       cwd: root,
     });
     await command("tar", ["-xf", archive, "-C", tree]);
-    await copySnapshot(path ? join(tree, path) : await libraryDirectory(tree), destination, tree);
+    await copySnapshot(join(tree, path), destination, tree);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

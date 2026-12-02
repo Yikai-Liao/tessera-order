@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { parseCriterionId } from "../catalog.ts";
 import type { Plan } from "../plan.ts";
 import { CommandCancelledError, command, diagnostic } from "../process.ts";
+import { markdownTable } from "../summary.ts";
 import { resolveCommit, withWorkspace, workingTreeDirty } from "../workspace.ts";
 import { isParallel, revisionThreads } from "./model.ts";
 import { assertWorkerEnvironment, buildRevisions, selectedCases } from "./runner.ts";
@@ -78,16 +79,7 @@ export async function reportCounters(out: string, run?: CounterRun) {
     run.cases.map((row) => row.id).join("\n") !== run.selected.join("\n")
   )
     throw new Error("Counter results are incomplete or incompatible");
-  const lines = [
-    "# Fixed-work instruction and simulated-event comparison",
-    "",
-    `Baseline: ${run.baseline}. Current head: ${run.head} (${run.dirty === undefined ? "working-tree state unrecorded" : run.dirty ? "modified working tree" : "clean working tree"}). Sorts per process: ${run.sorts}.`,
-    "",
-    "Collection covers one prepared batch, its loop and dynamic call overhead. Input generation, restoration, warm-up and output verification are excluded. Cache and branch events are simulator results and can depend on addresses. Equal instruction counts do not establish a layout cause or exclude a real latency regression.",
-    "",
-    "| Case | Event | Baseline | Current | Change | A/A change |",
-    "|---|---|---:|---:|---:|---:|",
-  ];
+  const rows: unknown[][] = [];
   for (const row of run.cases) {
     const events = Object.keys(row.baseline);
     if (
@@ -104,15 +96,31 @@ export async function reportCounters(out: string, run?: CounterRun) {
     const percent = (value: number, base: number) =>
       base ? `${((value / base - 1) * 100).toFixed(2)}%` : "n/a";
     for (const event of events)
-      lines.push(
-        `| ${row.id} | ${event} | ${row.baseline[event]} | ${row.current[event]} | ${percent(row.current[event], row.baseline[event])} | ${percent(row.control[event], row.baseline[event])} |`,
-      );
+      rows.push([
+        row.id,
+        event,
+        row.baseline[event],
+        row.current[event],
+        percent(row.current[event], row.baseline[event]),
+        percent(row.control[event], row.baseline[event]),
+      ]);
   }
-  lines.push(
+  const lines = [
+    "# Fixed-work instruction and simulated-event comparison",
+    "",
+    `Baseline: ${run.baseline}. Current head: ${run.head} (${run.dirty === undefined ? "working-tree state unrecorded" : run.dirty ? "modified working tree" : "clean working tree"}). Sorts per process: ${run.sorts}.`,
+    "",
+    "Collection covers one prepared batch, its loop and dynamic call overhead. Input generation, restoration, warm-up and output verification are excluded. Cache and branch events are simulator results and can depend on addresses. Equal instruction counts do not establish a layout cause or exclude a real latency regression.",
+    "",
+    markdownTable(
+      ["Case", "Event", "Baseline", "Current", "Change", "A/A change"],
+      rows,
+      [2, 3, 4, 5],
+    ),
     "",
     "Raw Callgrind files, compiler/source/executable provenance and the complete event totals are retained alongside this report.",
     "",
-  );
+  ];
   await writeFile(join(out, "index.md"), lines.join("\n"));
 }
 

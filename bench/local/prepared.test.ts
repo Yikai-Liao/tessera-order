@@ -2,12 +2,12 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
 import { revisionSampling } from "../catalog.ts";
 import { parsePlan } from "../plan.ts";
+import { createTempDir } from "../test-git.ts";
 import { sourceHash } from "../workspace.ts";
 import type { LocalRun, PreparedPair } from "./model.ts";
 import { comparePrepared } from "./runner.ts";
@@ -18,8 +18,7 @@ const hash = (bytes: string) => createHash("sha256").update(bytes).digest("hex")
 /** Synthetic workers exercise frozen-build execution, never performance claims. */
 async function fixture(t: TestContext, go = false) {
   const caseId = go ? id.replace("rust/", "go/") : id;
-  const root = await mkdtemp(join(tmpdir(), "tessera-prepared-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await createTempDir(t, "tessera-prepared-");
   await mkdir(join(root, "bench/rust"), { recursive: true });
   await writeFile(join(root, "bench/rust/fixture.rs"), "// fixture\n");
   await writeFile(join(root, "bench/catalog.toml"), "fixture\n");
@@ -52,6 +51,11 @@ require('node:readline').createInterface({input: process.stdin}).on('line', requ
     debug: "false",
     features: [],
   };
+  const goBuild = {
+    GoVersion: "go1.27.4",
+    Settings: [{ Key: "GOEXPERIMENT", Value: "simd" }],
+    Deps: [],
+  };
   const run: PreparedPair = {
     kind: "prepared-revisions",
     plan: parsePlan({
@@ -78,25 +82,11 @@ require('node:readline').createInterface({input: process.stdin}).on('line', requ
     binaries: { baseline: hash(worker), current: hash(worker) },
     binaryPaths: { baseline: "binaries/baseline/worker", current: "binaries/current/worker" },
     builds: { baseline: build, current: build },
-    rustc: "fixture",
-    flags: "fixture",
-    configuration: "portable-simd",
     cases: [caseId],
     ...(go
       ? {
           go: {
-            builds: {
-              baseline: {
-                GoVersion: "go1.27.4",
-                Settings: [{ Key: "GOEXPERIMENT", Value: "simd" }],
-                Deps: [],
-              },
-              current: {
-                GoVersion: "go1.27.4",
-                Settings: [{ Key: "GOEXPERIMENT", Value: "simd" }],
-                Deps: [],
-              },
-            },
+            builds: { baseline: goBuild, current: goBuild },
             binaryPaths: {
               baseline: "binaries/baseline/go-worker",
               current: "binaries/current/go-worker",
@@ -164,13 +154,15 @@ test("Go prepared pairs use the shared coordinator and verify frozen sidecars", 
   await comparePrepared(f);
   const measured: LocalRun = JSON.parse(await readFile(join(f.out, "local.json"), "utf8"));
   assert.equal(measured.samples[f.run.cases[0]].length, revisionSampling(48).samples);
-  for (const damage of ["contents", "source", "escape"] as const)
+  for (const damage of ["contents", "source", "coordinator", "escape"] as const)
     await t.test(damage, async (sub) => {
       const damaged = await fixture(sub, true);
       const path = join(damaged.prepared, damaged.run.go!.binaryPaths.current);
       if (damage === "contents") await writeFile(path, "changed worker");
       if (damage === "source")
         await writeFile(join(damaged.root, "bench/go/fixture.go"), "changed source");
+      if (damage === "coordinator")
+        await writeFile(join(damaged.root, "bench/rust/fixture.rs"), "changed coordinator");
       if (damage === "escape") {
         const outside = join(damaged.root, "outside");
         await writeFile(outside, "go sidecar");

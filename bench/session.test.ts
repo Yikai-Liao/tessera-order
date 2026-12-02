@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { loadPlan } from "./plan.ts";
@@ -14,6 +13,7 @@ import {
   type Session,
   withSessionLock,
 } from "./session.ts";
+import { createTempDir } from "./test-git.ts";
 
 /** Persist harmless executable bytes without invoking a compiler or benchmark. */
 async function prepared(directory: string, go = false) {
@@ -41,8 +41,7 @@ async function prepared(directory: string, go = false) {
 }
 
 test("sessions retain immutable executable pairs and settings", async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), "tessera-session-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  const directory = await createTempDir(t, "tessera-session-");
   const expected = await prepared(directory);
   await rm(join(directory, "build"), { recursive: true });
   const session = await loadSession(directory);
@@ -53,8 +52,7 @@ test("sessions retain immutable executable pairs and settings", async (t) => {
 });
 
 test("resume rejects incomplete or altered experiments before execution", async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), "tessera-invalid-session-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  const directory = await createTempDir(t, "tessera-invalid-session-");
   await assert.rejects(loadSession(directory), /preparation must finish/);
   const session = await prepared(directory, true);
   for (const path of [join(directory, "plan.json"), ...Object.values(executables(directory))]) {
@@ -78,8 +76,7 @@ test("resume rejects incomplete or altered experiments before execution", async 
 });
 
 test("resume rejects even an unchanged frozen plan from an earlier schema", async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), "tessera-old-session-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  const directory = await createTempDir(t, "tessera-old-session-");
   const session = await prepared(directory);
   const path = join(directory, "plan.json");
   await writeFile(
@@ -97,8 +94,7 @@ test("resume rejects even an unchanged frozen plan from an earlier schema", asyn
 });
 
 test("session writes are exclusive and failures release the lock", async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), "tessera-session-lock-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  const directory = await createTempDir(t, "tessera-session-lock-");
   await assert.rejects(
     withSessionLock(directory, async () => {
       await assert.rejects(

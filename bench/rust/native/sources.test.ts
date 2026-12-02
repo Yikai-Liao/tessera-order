@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { nativeSources, treeHash, verifySources } from "./sources.ts";
+import { nativeSources, treeHash, verifySource, verifySources } from "./sources.ts";
 
 test("source hashes preserve existing stamps and reject changes or escaping links", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "tessera-native-source-"));
@@ -37,10 +37,15 @@ test("source hashes preserve existing stamps and reject changes or escaping link
     JSON.stringify({ ...source, tree_sha256: await treeHash(tree) }),
   );
   await verifySources(root, { sample: source });
+  // A dangling internal symlink invalidates the tree so fetch can replace it.
+  await symlink("missing-target", join(tree, "dangling"));
+  assert.equal(await verifySource(tree, source), false);
+  await rm(join(tree, "dangling"));
   await writeFile(join(tree, "a/file"), "changed");
   await assert.rejects(verifySources(root, { sample: source }), /source tree differs/);
   await writeFile(join(root, "outside"), "outside");
   await symlink("../outside", join(tree, "escape"));
   await assert.rejects(treeHash(tree), /escapes/);
+  await assert.rejects(verifySource(tree, source), /escapes/);
   assert.equal(Object.keys(await nativeSources()).length, 8);
 });

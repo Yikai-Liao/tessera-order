@@ -74,8 +74,9 @@ export interface MemoryRow {
   verified: boolean;
 }
 
-/** Decode verified default-build rows from a memory journal. */
+/** Decode verified default-build rows from a complete newline-terminated memory journal. */
 export function parseMemoryJournal(journal: string): MemoryRow[] {
+  if (journal && !journal.endsWith("\n")) throw new Error("Truncated memory journal");
   return journal
     .split("\n")
     .filter(Boolean)

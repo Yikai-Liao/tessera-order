@@ -557,7 +557,7 @@ dependencies = [
  "criterion 0.5.1",
  "partition",
  "tikv-jemallocator",
- "voracious_radix_sort",
+ "voracious_radix_sort 1.2.2",
 ]
 
 [[package]]
@@ -716,7 +716,7 @@ dependencies = [
  "sha2",
  "tessera-order",
  "toml",
- "voracious_radix_sort",
+ "voracious_radix_sort 2.1.2",
 ]
 
 [[package]]
@@ -816,12 +816,18 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voracious_radix_sort"
-version = "1.2.0"
+version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "446e7ffcb6c27a71d05af7e51ef2ee5b71c48424b122a832f2439651e1914899"
+checksum = "a26840011ddd3172ced523e372fc18d141e68f3b72a17312e51c5fb80b13fe78"
 dependencies = [
  "rayon",
 ]
+
+[[package]]
+name = "voracious_radix_sort"
+version = "2.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84f8f990c926f1677e2b6051bb193eb709a090dd9ef4c74bfbc1f2c27a71e640"
 
 [[package]]
 name = "walkdir"

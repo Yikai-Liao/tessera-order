@@ -4,18 +4,25 @@ import { access } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { type Command, InvalidArgumentError, Option } from "commander";
 import { stringify as stringifyToml } from "smol-toml";
+import { cpuListSchema } from "../bench/affinity.ts";
 import { catalog, operationKinds, parseExecution } from "../bench/catalog.ts";
 import { compareCounters, probeCounters, reportCounters } from "../bench/local/counters.ts";
 import { LAYOUT_CONTROLS, type LayoutControl, parseLayoutSeeds } from "../bench/local/layout.ts";
 import { renderLocalReport } from "../bench/local/report.ts";
 import { compareLocal } from "../bench/local/runner.ts";
 import { loadPlan, planSchema, type SelectionOptions } from "../bench/plan.ts";
+import { repositoryRoot, resultDirectory, runTask } from "../bench/process.ts";
 import { compareImplementations, includeGoOpponents, resumeComparison } from "../bench/release.ts";
 import { writeReport } from "../bench/report/index.ts";
 import { pairedBudget } from "../bench/statistics.ts";
 import { workingTreeDirty } from "../bench/workspace.ts";
-import { parseLogicalCpu } from "./options.ts";
-import { repositoryRoot, resultDirectory, runTask } from "./tasks.ts";
+
+/** Validate explicit Linux affinity before a task creates outputs or builds. */
+export function parseLogicalCpu(value: string) {
+  if (!cpuListSchema.safeParse(value).success || process.platform !== "linux")
+    throw new InvalidArgumentError("expected a Linux CPU list, such as 2 or 0,2,4,6");
+  return value;
+}
 
 interface MeasurementOptions extends SelectionOptions {
   plan?: string;
@@ -153,6 +160,29 @@ export function experimentCommands(program: Command) {
       .description(description)
       .option("--out <directory>", "new result directory (default: bench/results/<timestamp>)")
       .option("--cpu <list>", "pin measurement to a CPU list or range (Linux)", parseLogicalCpu);
+  const addBudgetOptions = (cmd: Command) =>
+    cmd
+      .addOption(blockOption())
+      .option(
+        "--sample-ms <number>",
+        "minimum timed sample duration in milliseconds",
+        parsePositiveInteger,
+        5,
+      )
+      .option(
+        "--memory-mib <number>",
+        "prepared-buffer cap in MiB (at least one input)",
+        parsePositiveInteger,
+        256,
+      );
+  const runMeasurement = async <T>(
+    outOption: string | undefined,
+    action: (root: string, out: string) => Promise<T>,
+  ) => {
+    const root = await repositoryRoot();
+    const out = resultDirectory(root, outOption);
+    await runTask(out, Boolean(program.opts().verbose), () => action(root, out));
+  };
 
   measurement(
     "commit [revision]",
@@ -189,9 +219,7 @@ export function experimentCommands(program: Command) {
         if (options.layoutControl && !options.layoutSeeds)
           throw new InvalidArgumentError("layout controls require --layout-seeds");
         const plan = await loadPlan(options.plan ?? "local", selectAxes(options));
-        const root = await repositoryRoot();
-        const out = resultDirectory(root, options.out);
-        await runTask(out, Boolean(program.opts().verbose), () =>
+        await runMeasurement(options.out, (root, out) =>
           compareLocal({
             root,
             baseline: baseline ?? "HEAD",
@@ -254,29 +282,17 @@ export function experimentCommands(program: Command) {
       },
     );
 
-  measurement(
-    "implementations",
-    "Build, measure and report a resumable comparison",
-    "smoke/release/parallel",
-  )
-    .option(
+  addBudgetOptions(
+    measurement(
+      "implementations",
+      "Build, measure and report a resumable comparison",
+      "smoke/release/parallel",
+    ).option(
       "--implementations <ids>",
       "comma-separated implementations (required controls are retained)",
       parseList,
-    )
-    .addOption(blockOption())
-    .option(
-      "--sample-ms <number>",
-      "minimum timed sample duration in milliseconds",
-      parsePositiveInteger,
-      5,
-    )
-    .option(
-      "--memory-mib <number>",
-      "prepared-buffer cap in MiB (at least one input)",
-      parsePositiveInteger,
-      256,
-    )
+    ),
+  )
     .option(
       "--group <id>",
       "measure one complete group (operation/type/distribution[/parameters]) and report it as partial",
@@ -294,9 +310,7 @@ export function experimentCommands(program: Command) {
         let plan = await loadPlan(preset, selectAxes(options));
         if (!options.implementations && ["smoke", "release", "parallel"].includes(preset))
           plan = includeGoOpponents(plan);
-        const root = await repositoryRoot();
-        const out = resultDirectory(root, options.out);
-        await runTask(out, Boolean(program.opts().verbose), () =>
+        await runMeasurement(options.out, (root, out) =>
           compareImplementations({
             root,
             out,
@@ -311,20 +325,14 @@ export function experimentCommands(program: Command) {
       },
     );
 
-  measurement(
-    "revisions [baseline]",
-    "Compare revisions and independent linked copies in one process",
-    "smoke/release/parallel",
+  addBudgetOptions(
+    measurement(
+      "revisions [baseline]",
+      "Compare revisions and independent linked copies in one process",
+      "smoke/release/parallel",
+    ),
   )
-    .addOption(blockOption())
     .option("--current <revision>", "current library commit (default: working snapshot)")
-    .option(
-      "--sample-ms <number>",
-      "minimum timed sample duration in milliseconds",
-      parsePositiveInteger,
-      5,
-    )
-    .option("--memory-mib <number>", "prepared-buffer cap in MiB", parsePositiveInteger, 256)
     .action(
       async (
         baseline: string | undefined,
@@ -343,9 +351,7 @@ export function experimentCommands(program: Command) {
             ...catalog.implementations.filter((a) => a.adapter === "revision").map((a) => a.id),
           ],
         });
-        const root = await repositoryRoot();
-        const out = resultDirectory(root, options.out);
-        await runTask(out, Boolean(program.opts().verbose), () =>
+        await runMeasurement(options.out, (root, out) =>
           compareImplementations({
             root,
             out,

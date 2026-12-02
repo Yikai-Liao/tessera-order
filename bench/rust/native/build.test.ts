@@ -1,18 +1,17 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 import assert from "node:assert/strict";
-import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { cp, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { stringify } from "smol-toml";
-import { command } from "../../../tools/process.ts";
+import { command } from "../../process.ts";
+import { createTempDir } from "../../test-git.ts";
 import { treeHash } from "./sources.ts";
 
 test("native objects survive snapshot changes and invalidate on build inputs", async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), "tessera-native-cache-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  const directory = await createTempDir(t, "tessera-native-cache-");
   const vendor = join(directory, "vendor");
   const out = join(directory, "out");
   await symlink(
@@ -43,9 +42,9 @@ test("native objects survive snapshot changes and invalidate on build inputs", a
   const second = join(directory, "second");
   const native = join(first, "bench/rust/native");
   await mkdir(native, { recursive: true });
-  await mkdir(join(first, "tools"));
   for (const name of ["build.ts", "sources.ts"])
     await cp(new URL(`./${name}`, import.meta.url), join(native, name));
+  await cp(new URL("../../workspace.ts", import.meta.url), join(first, "bench/workspace.ts"));
   await writeFile(join(native, "sources.toml"), "[sources]\n");
   for (const name of [
     "layout.h",
@@ -61,7 +60,7 @@ test("native objects survive snapshot changes and invalidate on build inputs", a
     await writeFile(join(native, name), "fixture");
   // Replace only the external toolchain; run the real cache and source reader.
   await writeFile(
-    join(first, "tools/process.ts"),
+    join(first, "bench/process.ts"),
     `
     import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
     import { join, resolve } from "node:path";
@@ -106,6 +105,11 @@ test("native objects survive snapshot changes and invalidate on build inputs", a
     });
   const compiled = () => readFile(join(out, "compiled"), "utf8");
   const sorted = (value: string) => value.trim().split("\n").sort();
+  const rebuild = async (version = "fixture compiler 2") => {
+    await writeFile(join(out, "compiled"), "");
+    await build(second, version);
+    return compiled();
+  };
   await build(first);
   const initial = await compiled();
   const metadata = JSON.parse(await readFile(join(out, "native-build.json"), "utf8"));
@@ -114,49 +118,21 @@ test("native objects survive snapshot changes and invalidate on build inputs", a
   await build(second);
   assert.equal(await compiled(), initial, "moving the snapshot must reuse every object");
   assert.equal(await readFile(join(out, "highway/source"), "utf8"), join(vendor, "highway"));
-  await writeFile(join(out, "compiled"), "");
   await writeFile(join(second, "bench/rust/native/ips.cpp"), "changed shim");
-  await build(second);
-  assert.equal(await compiled(), "ips.cpp\n");
+  assert.equal(await rebuild("fixture compiler 1"), "ips.cpp\n");
   assert.equal(await readFile(join(out, "tessera_native-ips.o"), "utf8"), "changed shim");
-  await writeFile(join(out, "compiled"), "");
   await writeFile(join(second, "bench/rust/native/layout.h"), "changed layout");
-  await build(second);
-  assert.deepEqual(
-    sorted(await compiled()),
-    sorted(initial),
-    "layout changes must rebuild every object",
-  );
-  await writeFile(join(out, "compiled"), "");
+  assert.deepEqual(sorted(await rebuild("fixture compiler 1")), sorted(initial));
   await writeFile(join(out, "highway/previous-build"), "");
-  await build(second, "fixture compiler 2");
-  await assert.rejects(
-    readFile(join(out, "highway/previous-build")),
-    "compiler changes must discard the CMake tree",
-  );
-  assert.deepEqual(
-    sorted(await compiled()),
-    sorted(initial),
-    "compiler changes must rebuild every object",
-  );
-  await writeFile(join(out, "compiled"), "");
+  assert.deepEqual(sorted(await rebuild()), sorted(initial));
+  await assert.rejects(readFile(join(out, "highway/previous-build")));
   const builder = join(second, "bench/rust/native/build.ts");
   await writeFile(builder, (await readFile(builder, "utf8")).replace('"-O3"', '"-O2"'));
   await writeFile(join(out, "highway/previous-build"), "");
-  await build(second, "fixture compiler 2");
-  await assert.rejects(
-    readFile(join(out, "highway/previous-build")),
-    "flag changes must discard the CMake tree",
-  );
-  assert.deepEqual(
-    sorted(await compiled()),
-    sorted(initial),
-    "flag changes must rebuild every object",
-  );
-  await writeFile(join(out, "compiled"), "");
+  assert.deepEqual(sorted(await rebuild()), sorted(initial));
+  await assert.rejects(readFile(join(out, "highway/previous-build")));
   await writeFile(join(out, "memory.o"), "");
-  await build(second, "fixture compiler 2");
-  assert.equal(await compiled(), "memory.cpp\n", "an empty object must be repaired");
+  assert.equal(await rebuild(), "memory.cpp\n", "an empty object must be repaired");
   // CMake decides by source timestamps, so a pin change must not reuse its tree.
   const highway = join(vendor, "highway");
   const pin = async (sha256: string) => {
@@ -185,12 +161,9 @@ test("native objects survive snapshot changes and invalidate on build inputs", a
   await build(second, "fixture compiler 2");
   await assert.rejects(readFile(join(out, "highway/previous-pin")), "a pin change discards it");
   // An interrupted compile must not leave another snapshot's object reusable.
-  await writeFile(join(out, "compiled"), "");
   await writeFile(join(second, "bench/rust/native/ips.cpp"), "interrupted shim");
   await assert.rejects(build(second, "fixture compiler 2", "ips.cpp"));
   await writeFile(join(second, "bench/rust/native/ips.cpp"), "changed shim");
-  await writeFile(join(out, "compiled"), "");
-  await build(second, "fixture compiler 2");
-  assert.deepEqual(sorted(await compiled()), ["ips.cpp"], "an interrupted compile must be redone");
+  assert.deepEqual(sorted(await rebuild()), ["ips.cpp"], "an interrupted compile must be redone");
   assert.equal(await readFile(join(out, "tessera_native-ips.o"), "utf8"), "changed shim");
 });

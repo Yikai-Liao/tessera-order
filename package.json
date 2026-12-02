@@ -16,7 +16,7 @@
     "tools": "bun tools/index.ts",
     "tools:aot:build": "bun compile tools/index.ts --asset bench/catalog.toml --asset bench/plans --asset bench/rust/native/sources.toml --disallow-code-generation-from-strings=strict --outfile target/dev-tools/tessera-tools",
     "tools:test": "bun test --timeout 30000 ./tools ./bench ./.github/scripts",
-    "tools:typecheck": "bun run --bun tsc --noEmit -p bench && bun run --bun tsc --noEmit -p bench/plot"
+    "tools:typecheck": "bun run --bun tsc --noEmit -p tsconfig.json && bun run --bun tsc --noEmit -p bench/plot"
   },
   "devDependencies": {
     "@actions/github": "^9.1.1",

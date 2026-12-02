@@ -3,7 +3,7 @@
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parse, stringify } from "smol-toml";
-import { command } from "../tools/process.ts";
+import { command } from "./process.ts";
 import {
   copyLibraryRevision,
   copySnapshot,

@@ -2,7 +2,7 @@
 
 import type { Command } from "commander";
 import { codeChange, codeTable } from "../bench/code-change.ts";
-import { repositoryRoot } from "./tasks.ts";
+import { repositoryRoot } from "../bench/process.ts";
 
 /** Inspect core engine production lines without building or measuring code. */
 export function codeCommands(program: Command) {

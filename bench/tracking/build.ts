@@ -2,8 +2,6 @@
 
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { command } from "../../tools/process.ts";
-import { repositoryRoot, runTask } from "../../tools/tasks.ts";
 import {
   type Column,
   columnId,
@@ -16,10 +14,13 @@ import {
 import { buildGoWorker, goBuildInfo } from "../go.ts";
 import type { GoBuild } from "../go-build.ts";
 import { loadPlan, type Plan, plansByOperation } from "../plan.ts";
+import { command, repositoryRoot, runTask } from "../process.ts";
 import { withComparisonWorkspace } from "../release.ts";
 import {
+  assertNoParallelRuntime,
   benchmarkEnvironment,
   buildBenchmark,
+  listWorkerCases,
   resolveCommit,
   workingTreeDirty,
 } from "../workspace.ts";
@@ -30,6 +31,24 @@ import { runSchema, type TrackingRun } from "./result.ts";
 
 /** Local image name shared by the build and measurement stages; the registry tag is the measurer's. */
 export const localImage = (column: Column) => `tessera-tracking:${columnSlug(column)}`;
+export const LINUX_GNU_TARGET = "x86_64-unknown-linux-gnu";
+
+export const actionsWorkflowUrl = () =>
+  `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}/attempts/${process.env.GITHUB_RUN_ATTEMPT}`;
+
+export async function requireMainCheckout(root: string, label: string) {
+  if (await workingTreeDirty(root)) throw new Error(`${label} requires a clean committed checkout`);
+  const hash = await resolveCommit(root, "HEAD");
+  if (process.env.GITHUB_SHA !== hash || process.env.GITHUB_REF !== "refs/heads/main")
+    throw new Error("Expected the exact main Actions source");
+  return hash;
+}
+
+export const clangTargetEnvironment = (tree: string) =>
+  benchmarkEnvironment(tree, {
+    targetTriple: LINUX_GNU_TARGET,
+    env: { CC: "clang", CXX: "clang++" },
+  });
 
 /** What the build stage hands to measurement, next to the saved image. */
 export type TrackingBuild = {
@@ -46,6 +65,28 @@ export type TrackingBuild = {
   /** Case IDs of each remote job, in run order; `job-N.ids` in the image holds job N. */
   jobs: string[][];
 };
+
+export interface MemoryRow {
+  case_id: string;
+  column: string;
+  build: string;
+  peak_extra_bytes: number;
+  verified: boolean;
+}
+
+/** Decode verified default-build rows from a memory journal. */
+export function parseMemoryJournal(journal: string): MemoryRow[] {
+  return journal
+    .split("\n")
+    .filter(Boolean)
+    .flatMap((line) => {
+      const row = JSON.parse(line) as MemoryRow;
+      if (row.build !== "default") return [];
+      if (!row.verified || !Number.isSafeInteger(row.peak_extra_bytes) || row.peak_extra_bytes < 0)
+        throw new Error(`Invalid memory row: ${row.case_id} ${row.column}`);
+      return [row];
+    });
+}
 
 /**
  * The continuous plan's inputs for one column: a serial column takes the serial rules, including
@@ -82,27 +123,19 @@ export function columnPlan(plan: Plan, column: Column): Plan {
  * The worker measures every column of the plan; rows for a column the run does not time,
  * such as Tessera's beside `glidesort-sqrt`, are dropped.
  */
-export function trackingMemory(journal: string, column: Column, ids: string[]) {
+export function trackingMemory(journal: string | string[], column: Column, ids: string[]) {
+  const rows = (Array.isArray(journal) ? journal : [journal]).flatMap(parseMemoryJournal);
   const timed = new Set(ids);
   const peaks: Record<string, number> = {};
-  for (const line of journal.split("\n").filter(Boolean)) {
-    const row = JSON.parse(line) as {
-      case_id: string;
-      column: string;
-      build: string;
-      peak_extra_bytes: number;
-      verified: boolean;
-    };
-    if (row.build !== "default" || row.column !== columnId(column)) continue;
+  for (const row of rows) {
+    if (row.column !== columnId(column)) continue;
     const id = criterionId(parseCaseId(row.case_id), column.execution);
     if (!timed.has(id)) continue;
-    if (!row.verified || !Number.isSafeInteger(row.peak_extra_bytes) || row.peak_extra_bytes < 0)
-      throw new Error("Invalid memory row: " + id);
-    if (id in peaks) throw new Error("Duplicate memory row: " + id);
+    if (id in peaks) throw new Error(`Duplicate memory row: ${id}`);
     peaks[id] = row.peak_extra_bytes;
   }
   const missing = ids.filter((id) => !(id in peaks));
-  if (missing.length) throw new Error("Missing memory rows: " + missing.join(", "));
+  if (missing.length) throw new Error(`Missing memory rows: ${missing.join(", ")}`);
   return peaks;
 }
 
@@ -115,11 +148,7 @@ if (import.meta.main) {
   const out = join(root, "bench/results/tracking-build");
   await reportFailure(`Build (${columnId(column)})`, `${out}.log`, () =>
     runTask(out, false, async () => {
-      if (await workingTreeDirty(root))
-        throw new Error("Tracking requires a clean committed checkout");
-      const source = await resolveCommit(root, "HEAD");
-      if (process.env.GITHUB_SHA !== source || process.env.GITHUB_REF !== "refs/heads/main")
-        throw new Error("Expected the exact main Actions source");
+      const source = await requireMainCheckout(root, "Tracking");
       const commitTime = new Date(
         await command("git", ["show", "-s", "--format=%cI", source], { cwd: root, capture: true }),
       ).toISOString();
@@ -135,13 +164,10 @@ if (import.meta.main) {
         const go = implementation.adapter === "go";
         const worker = go ? await buildGoWorker(root, workspace) : undefined;
         if (worker) await copyFile(worker, join(context, "go-worker"));
-        const env = await benchmarkEnvironment(tree, {
-          targetTriple: "x86_64-unknown-linux-gnu",
-          env: { CC: "clang", CXX: "clang++" },
-        });
+        const env = await clangTargetEnvironment(tree);
         const features = [...continuous.features, ...(native ? ["compare-native"] : [])];
         const built = await buildBenchmark(tree, target, "smoke", features, {
-          targetTriple: "x86_64-unknown-linux-gnu",
+          targetTriple: LINUX_GNU_TARGET,
           env,
         });
         const headers = await command("readelf", ["-l", "-d", built.executable], {
@@ -149,11 +175,7 @@ if (import.meta.main) {
         });
         if (!native && /INTERP|\(NEEDED\)/.test(headers))
           throw new Error("Benchmark is not statically linked");
-        if (native) {
-          const libraries = await command("ldd", [built.executable], { capture: true });
-          if (/libtbb|libgomp|libomp/.test(libraries))
-            throw new Error("Unexpected parallel native runtime");
-        }
+        if (native) await assertNoParallelRuntime(built.executable);
         await copyFile(built.executable, join(context, "benchmark"));
         await command("strip", ["--strip-debug", join(context, "benchmark")]);
         // Peak extra allocation per case, measured by the same instrumented worker as local
@@ -163,7 +185,7 @@ if (import.meta.main) {
         if (!go) {
           const memory = await buildBenchmark(tree, target, "memory", features, {
             profile: "bench",
-            targetTriple: "x86_64-unknown-linux-gnu",
+            targetTriple: LINUX_GNU_TARGET,
             env,
           });
           const memoryImplementations =
@@ -184,18 +206,7 @@ if (import.meta.main) {
             journals.push(await readFile(join(directory, "memory.jsonl"), "utf8"));
           }
         }
-        const ids = (
-          await command(built.executable, [], {
-            capture: true,
-            env: {
-              TESSERA_BENCH_PLAN: planPath,
-              TESSERA_BENCH_LIST: "1",
-              TESSERA_GO_WORKER: worker,
-            },
-          })
-        )
-          .split("\n")
-          .filter(Boolean);
+        const ids = await listWorkerCases(built.executable, planPath, { goWorker: worker });
         const provenance: Pick<TrackingBuild, "rustc" | "rustflags" | "native" | "memory" | "go"> =
           go
             ? { go: await goBuildInfo(worker!) }
@@ -211,7 +222,7 @@ if (import.meta.main) {
                       }),
                     }
                   : {}),
-                memory: trackingMemory(journals.join("\n"), column, ids),
+                memory: trackingMemory(journals, column, ids),
               };
         if (!ids.length) throw new Error("Tracking plan selects no supported cases");
         const jobs = remoteJobs(ids);
@@ -219,7 +230,7 @@ if (import.meta.main) {
           ["cases", ids] as const,
           ...jobs.map((job, index) => [`job-${index + 1}`, job] as const),
         ]) {
-          await writeFile(join(context, name + ".ids"), cases.join("\n") + "\n");
+          await writeFile(join(context, `${name}.ids`), `${cases.join("\n")}\n`);
         }
         for (const name of ["Dockerfile", "run.sh"])
           await copyFile(join(root, "bench/tracking", name), join(context, name));

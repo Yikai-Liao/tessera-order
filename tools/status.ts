@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 import { benchmarkCheck, marker } from "../bench/continuous/marker.ts";
-import { command } from "./process.ts";
+import { command } from "../bench/process.ts";
 
 interface Check {
   id: number;

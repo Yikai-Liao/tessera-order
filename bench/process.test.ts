@@ -2,22 +2,23 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { createTempDir } from "./test-git.ts";
+
+const processModule = JSON.stringify(new URL("./process.ts", import.meta.url).href);
 
 test("cancellation reaps an interactive worker awaiting a response", {
   skip: process.platform !== "linux",
 }, async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), "tessera-interactive-cancel-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  const directory = await createTempDir(t, "tessera-interactive-cancel-");
   const pidPath = join(directory, "pid");
   const worker = `process.on("SIGTERM",()=>{});
     require("node:fs").writeFileSync(${JSON.stringify(pidPath)},String(process.pid));
     process.stdin.once("data",()=>process.kill(process.ppid,"SIGINT"));
     setInterval(()=>{},1000);`;
-  const script = `import {command} from ${JSON.stringify(new URL("./process.ts", import.meta.url).href)};
+  const script = `import {command} from ${processModule};
     try { await command(process.execPath,["-e",${JSON.stringify(worker)}],{
       interact: async exchange => {await exchange("sample");}
     }); } catch(error) {console.error(error.message);process.exitCode=1;}`;
@@ -35,8 +36,7 @@ for (const nested of [false, true]) {
   test(`cancellation kills logged descendants: nested=${nested}`, {
     skip: process.platform !== "linux",
   }, async (t) => {
-    const root = await mkdtemp(join(tmpdir(), "tessera-descendant-cancel-"));
-    t.after(() => rm(root, { recursive: true, force: true }));
+    const root = await createTempDir(t, "tessera-descendant-cancel-");
     const pidPath = join(root, "pid");
     const grandchild = [
       'process.on("SIGTERM", () => {});',
@@ -47,7 +47,7 @@ for (const nested of [false, true]) {
     const builder = join(root, "builder.mjs");
     await writeFile(
       builder,
-      `import { command } from ${JSON.stringify(new URL("./process.ts", import.meta.url).href)};
+      `import { command } from ${processModule};
      await command(process.execPath, ["-e", ${JSON.stringify(grandchild)}]);`,
     );
     const childArgs = nested ? [builder] : ["-e", grandchild];
@@ -57,7 +57,7 @@ for (const nested of [false, true]) {
       "setInterval(() => {}, 1000);",
     ].join("\n");
     const script = [
-      `import { command, withCommandLog } from ${JSON.stringify(new URL("./process.ts", import.meta.url).href)};`,
+      `import { command, withCommandLog } from ${processModule};`,
       `try { await withCommandLog(${JSON.stringify(join(root, "log"))}, () => command(process.execPath, ["-e", ${JSON.stringify(parent)}], { env: { PROBE_PID: ${JSON.stringify(pidPath)} } }));`,
       "} catch (error) { console.error(error.message); process.exitCode = 1; }",
     ].join("\n");

@@ -5,10 +5,10 @@ import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { arch, cpus, platform, release } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { parse, stringify } from "smol-toml";
-import { command, diagnostic } from "../../tools/process.ts";
 import { type Execution, parseCriterionId } from "../catalog.ts";
 import { buildGoWorker, goBuildInfo } from "../go.ts";
 import { type Plan, parsePlan, planExecutions, planFeatures, selectCaseIds } from "../plan.ts";
+import { command, diagnostic } from "../process.ts";
 import { admitExecutable, fileHash, retainExecutable } from "../session.ts";
 import {
   ALIGNMENT_RUSTFLAGS,

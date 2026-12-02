@@ -18,7 +18,7 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import lockfile from "proper-lockfile";
 import { parse, stringify } from "smol-toml";
-import { command } from "../tools/process.ts";
+import { command } from "./process.ts";
 
 /** Select the same vector backend on historical opt-in and current required builds.
  * Missing backends fail rather than silently comparing SIMD against scalar code.
@@ -84,6 +84,14 @@ export interface BuildProvenance {
   };
 }
 
+/** Resolve `candidate` through symlinks and reject any target outside `boundary` (`realpath`). */
+export async function resolveWithin(boundary: string, candidate: string, message: string) {
+  const target = await realpath(candidate);
+  const within = relative(boundary, target);
+  if (within.split(sep)[0] === ".." || isAbsolute(within)) throw new Error(message);
+  return target;
+}
+
 /** Materialize repository-local links; reject escaping targets and directory cycles.
  *
  * Copies contain regular files and directories, so later source edits cannot
@@ -93,10 +101,7 @@ export async function copySnapshot(source: string, destination: string, root: st
   const boundary = await realpath(root);
   const ancestors = new Set<string>();
   async function validate(path: string) {
-    const target = await realpath(path);
-    const name = relative(boundary, target);
-    if (name.split(sep)[0] === ".." || isAbsolute(name))
-      throw new Error(`Snapshot link escapes repository: ${path}`);
+    const target = await resolveWithin(boundary, path, `Snapshot link escapes repository: ${path}`);
     if (!(await stat(target)).isDirectory()) return;
     if (ancestors.has(target)) throw new Error(`Snapshot directory cycle: ${path}`);
     ancestors.add(target);
@@ -147,9 +152,8 @@ export async function copyLibraryRevision(
 
 /**
  * Give a built library copy the package identity the harness's `Cargo.lock` expects, so locked
- * builds accept any revision. A commit before the crate rename names its package `tessera-sort`,
- * and a commit before a version bump carries an older version; only a differing manifest is
- * rewritten, so a current copy keeps its source hash.
+ * builds accept revisions from before a version bump; only a differing manifest is rewritten,
+ * keeping a current copy's source hash unchanged.
  */
 export async function nameLibraryPackage(library: string, tree: string) {
   const lock = parse(await readFile(join(tree, "Cargo.lock"), "utf8")) as {
@@ -211,7 +215,13 @@ export async function withWorkspace<T>(
     for (const path of ["Cargo.toml", "Cargo.lock", "bench/catalog.toml"]) {
       await copySnapshot(join(root, path), join(tree, path), root);
     }
-    for (const path of ["rust-toolchain.toml", "rust-toolchain", ".cargo"]) {
+    for (const path of [
+      "rust-toolchain.toml",
+      "rust-toolchain",
+      ".cargo",
+      "bench/process.ts",
+      "bench/workspace.ts",
+    ]) {
       await rm(join(tree, path), { recursive: true, force: true });
       try {
         await lstat(join(root, path));
@@ -278,7 +288,7 @@ export async function buildArtifact(output: string, name: string) {
       matches.length !== 1 ||
       JSON.stringify([...matches[0].features].sort()) !== JSON.stringify(features)
     )
-      throw new Error("Revision library features differ from prepared metadata: " + library);
+      throw new Error(`Revision library features differ from prepared metadata: ${library}`);
   }
   return { executable: artifact.executable as string, provenance };
 }
@@ -426,4 +436,29 @@ export async function buildBenchmark(
     }
     return { executable, provenance: result.provenance };
   });
+}
+
+/** Reject accidental OpenMP or TBB dynamic linkage in serial/Rayon native builds. */
+export async function assertNoParallelRuntime(binary: string, name = basename(binary)) {
+  const libraries = await command("ldd", [binary], { capture: true });
+  if (/libtbb|libgomp|libomp/.test(libraries))
+    throw new Error(`${name} unexpectedly links a parallel native runtime:\n${libraries}`);
+}
+
+/** List every Criterion case ID selected by `planPath` in a compiled worker. */
+export async function listWorkerCases(
+  executable: string,
+  planPath: string,
+  options: { args?: string[]; cwd?: string; goWorker?: string } = {},
+) {
+  const output = await command(executable, options.args ?? [], {
+    cwd: options.cwd,
+    capture: true,
+    env: {
+      TESSERA_BENCH_LIST: "1",
+      TESSERA_BENCH_PLAN: planPath,
+      TESSERA_GO_WORKER: options.goWorker,
+    },
+  });
+  return output.split("\n").filter(Boolean);
 }

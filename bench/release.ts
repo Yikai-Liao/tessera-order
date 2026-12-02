@@ -2,7 +2,6 @@
 
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { command, diagnostic } from "../tools/process.ts";
 import {
   catalog,
   columnId,
@@ -14,6 +13,7 @@ import {
 } from "./catalog.ts";
 import { buildGoWorker } from "./go.ts";
 import { loadPlan, type Plan, parsePlan, planFeatures, planOperations } from "./plan.ts";
+import { command, diagnostic } from "./process.ts";
 import { writeReport } from "./report/index.ts";
 import { prepareRevisions, type Revisions } from "./revisions.ts";
 import { fetchNative } from "./rust/native/fetch.ts";
@@ -27,9 +27,11 @@ import {
 } from "./session.ts";
 import { pairedBudget } from "./statistics.ts";
 import {
+  assertNoParallelRuntime,
   benchmarkEnvironment,
   buildBenchmark,
   copySnapshot,
+  listWorkerCases,
   type Workspace,
   withBuildCache,
   withWorkspace,
@@ -46,11 +48,6 @@ export async function withComparisonWorkspace<T>(
     if (native) {
       await symlink(join(root, "bench/vendor"), join(workspace.tree, "bench/vendor"), "dir");
       await symlink(join(root, "node_modules"), join(workspace.tree, "node_modules"), "dir");
-      await copySnapshot(
-        join(root, "tools/process.ts"),
-        join(workspace.tree, "tools/process.ts"),
-        root,
-      );
     }
     return operation(workspace);
   });
@@ -74,7 +71,14 @@ const goSmokeInputs = {
   lengths: [32],
 };
 
-function goSmokeExecutions(operation: Operation): Execution[] {
+export const GO_SMOKE_OPERATIONS = [
+  { kind: "sort" },
+  { kind: "argsort" },
+  { kind: "select_nth", index: 16 },
+  { kind: "partition-buckets", bucket_count: 17 },
+] as const satisfies readonly Operation[];
+
+export function goSmokeExecutions(operation: Operation): Execution[] {
   return catalog.operations.find((entry) => entry.id === operation.kind)?.parallel_label
     ? ["serial", "t1", "t4"]
     : ["serial"];
@@ -125,13 +129,7 @@ async function validateGoCases(
     ["parallel-operations"],
     { profile: "dev" },
   );
-  const operations = [
-    { kind: "sort" },
-    { kind: "argsort" },
-    { kind: "select_nth", index: 16 },
-    { kind: "partition-buckets", bucket_count: 17 },
-  ] as const;
-  for (const operation of operations) {
+  for (const operation of GO_SMOKE_OPERATIONS) {
     const plan = includeGoOpponents(
       await loadPlan("smoke", {
         operation: operation.kind,
@@ -156,13 +154,13 @@ async function validateGoCases(
       out,
     ]);
     await writeFile(planPath, JSON.stringify({ ...plan, implementations: ["go-tessera"] }));
-    const env = { TESSERA_BENCH_PLAN: planPath, TESSERA_GO_WORKER: worker };
-    const timedIds = await command(coordinator.executable, [], {
-      capture: true,
-      env: { ...env, TESSERA_BENCH_LIST: "1" },
-    });
+    const timedIds = (
+      await listWorkerCases(coordinator.executable, planPath, { goWorker: worker })
+    ).join("\n");
     validateGoInventory(operation, listed, timedIds);
-    await command(coordinator.executable, ["--test"], { env });
+    await command(coordinator.executable, ["--test"], {
+      env: { TESSERA_BENCH_PLAN: planPath, TESSERA_GO_WORKER: worker },
+    });
   }
 }
 
@@ -208,12 +206,8 @@ export async function checkImplementations(root: string, out: string, native: bo
     });
     if (go) return validateGoCases(root, out, workspace, executable);
     if (native) {
-      for (const name of ["compare", "memory"]) {
-        const binary = name === "compare" ? executable : join(dirname(executable), "memory");
-        const libraries = await command("ldd", [binary], { capture: true });
-        if (/libtbb|libgomp|libomp/.test(libraries))
-          throw new Error(`${name} unexpectedly links a parallel native runtime:\n${libraries}`);
-      }
+      await assertNoParallelRuntime(executable, "compare");
+      await assertNoParallelRuntime(join(dirname(executable), "memory"), "memory");
     }
     // Exercise the actual Criterion/paired target, not just its library adapters.
     const worker = await buildBenchmark(tree, target, "smoke", features, { profile: "dev" });
@@ -236,11 +230,8 @@ export async function checkImplementations(root: string, out: string, native: bo
         continue;
       await writeFile(planPath, JSON.stringify({ ...plan, implementations: [id] }));
       const env: NodeJS.ProcessEnv = { TESSERA_BENCH_PLAN: planPath };
-      const listed = await command(worker.executable, [], {
-        capture: true,
-        env: { ...env, TESSERA_BENCH_LIST: "1" },
-      });
-      if (!listed.trim()) throw new Error(`Shared worker lists no cases for ${id}`);
+      if (!(await listWorkerCases(worker.executable, planPath)).length)
+        throw new Error(`Shared worker lists no cases for ${id}`);
       if (id === "glidesort-sqrt") {
         const memoryPlan = join(check, "memory-plan.json");
         await writeFile(memoryPlan, JSON.stringify({ ...plan, implementations: ["tessera"] }));

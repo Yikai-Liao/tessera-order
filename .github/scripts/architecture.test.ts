@@ -230,7 +230,11 @@ test("TypeScript policies enforce cycle-free runtime imports, plot isolation and
   });
   tsBad("ts-cycle", {
     "bench/a.ts": "const b = await import(`./b\\u{2e}js`); export const a = b;",
-    "bench/b.ts": 'import "./a\\u002ets";',
+    "bench/b.ts": 'import "./\\a\\u002ets";',
+  });
+  tsBad("ts-cycle", {
+    "bench/a.ts": 'import "./b.js";',
+    "bench/b.ts": 'import "./\\a.js";',
   });
   tsBad("ts-cycle", { "bench/a.mts": 'import "./b.mjs";', "bench/b.mts": 'import "./a.mjs";' });
   tsBad("ts-cycle", { "bench/a.cts": 'import "./b.cjs";', "bench/b.cts": 'import "./a.cjs";' });

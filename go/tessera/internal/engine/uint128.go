@@ -2,10 +2,7 @@
 
 package engine
 
-import (
-	"cmp"
-	"math/bits"
-)
+import "math/bits"
 
 type Uint128 struct {
 	Hi, Lo uint64
@@ -21,10 +18,13 @@ func less(a, b Uint128) bool {
 }
 
 func compareKey(a, b Uint128) int {
-	if order := cmp.Compare(a.Hi, b.Hi); order != 0 {
-		return order
+	if less(a, b) {
+		return -1
 	}
-	return cmp.Compare(a.Lo, b.Lo)
+	if a == b {
+		return 0
+	}
+	return 1
 }
 
 func (value Uint128) bitLen() int {

@@ -60,12 +60,15 @@ func tryCountParallelWindow[T any](records []T, d digit, e *extractor[T], worker
 	if len(records) == 0 {
 		return true
 	}
-	partials := make([]keyCounts[T], min(max(workers, 1), len(records)))
-	runSlices(records, workers, func(task int, shard []T, _ int) {
-		partials[task] = countKeyWindow(shard, d, e)
+	chunk := ceilDiv(len(records), workers)
+	shards := ceilDiv(len(records), chunk)
+	partials := make([]keyCounts[T], shards)
+	runTasks(workers, shards, func(_, task int) {
+		start := task * chunk
+		partials[task] = countKeyWindow(records[start:start+min(chunk, len(records)-start)], d, e)
 	})
 	counts := partials[0]
-	for i := 1; i < len(partials) && partials[i].values != nil; i++ {
+	for i := 1; i < len(partials); i++ {
 		counts.merge(&partials[i])
 	}
 	runs := counts.runs(records)

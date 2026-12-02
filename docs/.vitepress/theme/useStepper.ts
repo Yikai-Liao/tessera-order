@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause
-import { computed, onBeforeUnmount, type Ref, ref, watch } from "vue";
+import { computed, type MaybeRef, onBeforeUnmount, type Ref, ref, unref, watch } from "vue";
 
-/** Frame index, play/pause and speed for a step-through animation. */
-export function useStepper(count: Ref<number>) {
+/** Frame index and play/pause controls for a step-through animation. */
+export function useStepper(count: Ref<number>, intervalMs: MaybeRef<number> = 700) {
   const index = ref(0);
   const playing = ref(false);
-  const speed = ref(1);
   let timer: ReturnType<typeof setInterval> | undefined;
 
   const last = computed(() => Math.max(0, count.value - 1));
@@ -21,7 +20,7 @@ export function useStepper(count: Ref<number>) {
     timer = setInterval(() => {
       if (index.value >= last.value) stop();
       else index.value++;
-    }, 700 / speed.value);
+    }, unref(intervalMs));
   };
   const toggle = () => (playing.value ? stop() : play());
   const step = (delta: number) => {
@@ -32,8 +31,11 @@ export function useStepper(count: Ref<number>) {
     stop();
     index.value = Math.min(last.value, Math.max(0, to));
   };
-  watch(speed, () => playing.value && play());
+  watch(
+    () => unref(intervalMs),
+    () => playing.value && play(),
+  );
   watch(count, () => seek(0));
   onBeforeUnmount(stop);
-  return { index, playing, speed, last, play, stop, toggle, step, seek };
+  return { index, playing, play, stop, toggle, step, seek };
 }

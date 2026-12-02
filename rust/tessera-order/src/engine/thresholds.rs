@@ -5,10 +5,20 @@
 /// Count ceiling for stable insertion, before accounting for record movement.
 pub const INSERTION_MAX: usize = 48;
 
+const INSERTION_COMPARISON_BYTES: usize = 16;
+
 /// Charge each inversion one comparison plus the inline bytes moved.
 pub(crate) fn insertion_limit<T>() -> usize {
-    const COMPARISON_BYTES: usize = 16;
-    (INSERTION_MAX * COMPARISON_BYTES / (COMPARISON_BYTES + size_of::<T>())).max(16)
+    (INSERTION_MAX * INSERTION_COMPARISON_BYTES / (INSERTION_COMPARISON_BYTES + size_of::<T>()))
+        .max(16)
+}
+
+/// Byte-parameterized insertion ceiling for figure trace queries (`feature = "trace"`).
+#[cfg(feature = "trace")]
+pub(crate) fn insertion_limit_bytes(record_bytes: usize) -> usize {
+    (INSERTION_MAX * INSERTION_COMPARISON_BYTES
+        / INSERTION_COMPARISON_BYTES.saturating_add(record_bytes))
+    .max(16)
 }
 
 /// Default tile budget, in bytes of records.

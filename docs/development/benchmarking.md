@@ -198,14 +198,14 @@ bun run --silent tools plan --schema > benchmark-plan.schema.json               
 
 ## Choosing references and cases
 
-These rules decide which implementations and cases a cross-implementation comparison measures, for sorting and every other operation. The [comparison model proposal](../design/comparison-model-proposal.md) plans what the published comparisons of other operations still lack.
+These rules decide which implementations and cases a cross-implementation comparison measures, for sorting and every other operation; the [roadmap](../../ROADMAP.md#benchmark-tooling-and-investigations) tracks remaining opponent candidates and per-operation plans.
 
 Every reference has one role for the operation it is compared on; an implementation without a role is not added.
 
 | Role | Meaning | Required |
 |---|---|---|
 | Denominator | What a Rust user writes today with the standard library (or Rayon, for parallel execution) to get the same result with equal keys kept in order, as Tessera keeps them. Speeds are ratios to it, and figure guides name it. The catalog's operation entry names it as `reference` and `parallel_reference`. | Yes |
-| Composition baseline | The same result composed from Tessera's existing calls, such as a full sort for selection. It shows the work the operation saves, which is the condition for [admitting the operation](../design/operation-extensions-proposal.md#0-2-additions). | For every operation except full sorting |
+| Composition baseline | The same result composed from Tessera's existing calls, such as a full sort for selection. It shows the work the operation saves, which is the condition for [admitting the operation](../design/operation-extensions-proposal.md#release-surface-alignment). | For every operation except full sorting |
 | Strongest public implementation | The fastest known implementation of the same result contract, in any language. | When one exists |
 | Ecosystem choice | An implementation callers commonly use for the result. | No |
 

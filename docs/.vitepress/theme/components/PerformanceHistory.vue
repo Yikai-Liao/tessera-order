@@ -31,9 +31,16 @@ import {
   parseRuns,
   type TrackingRun,
 } from "../../../../bench/tracking/result.ts";
+import {
+  BENCHMARK_DATA_URL,
+  fetchBenchmarkText,
+  formatDataError,
+  parseBenchmarkData,
+  REPOSITORY_URL,
+} from "../benchmarkData.ts";
 
 const props = withDefaults(defineProps<{ source?: string; caseId?: string }>(), {
-  source: "https://raw.githubusercontent.com/Yikai-Liao/tessera-order/benchmark-data/tessera/",
+  source: `${BENCHMARK_DATA_URL}tessera/`,
   caseId: "rust/sort/u64/random/65536/s1/serial",
 });
 type Color = ComparedCase["color"];
@@ -131,39 +138,12 @@ const journals = shallowRef(new Map<string, TrackingRun[]>());
 const error = ref("");
 const loading = ref(true);
 
-/** A failure readers can act on; the underlying cause goes to the console only. */
-class DataError extends Error {}
-async function download(source: string, file: string, signal: AbortSignal) {
-  let response: Response;
-  try {
-    response = await fetch(source + file, { signal, cache: "no-cache" });
-  } catch (cause) {
-    if (signal.aborted) throw cause;
-    throw new DataError(
-      "The performance data could not be reached. Check the connection and reload the page.",
-      { cause },
-    );
-  }
-  if (!response.ok)
-    throw new DataError(
-      `The performance data could not be downloaded (HTTP ${response.status}). Reload the page to try again.`,
-    );
-  return response.text();
-}
-function readable<T>(read: () => T) {
-  try {
-    return read();
-  } catch (cause) {
-    throw new DataError("The published performance data has a format this page cannot read.", {
-      cause,
-    });
-  }
-}
-function fail(cause: unknown) {
-  console.error("Performance history:", cause);
-  error.value =
-    cause instanceof DataError ? cause.message : "The performance data could not be displayed.";
-}
+const download = (source: string, file: string, signal: AbortSignal) =>
+  fetchBenchmarkText(source + file, "performance data", signal);
+const readable = <T>(read: () => T) => parseBenchmarkData(read, "performance data");
+const fail = (cause: unknown) => {
+  error.value = formatDataError("Performance history", cause, "performance data");
+};
 const months = computed(() => {
   const start = from.value.slice(0, 7);
   const end = to.value.slice(0, 7);
@@ -574,7 +554,7 @@ const emptyMessage = computed(() => {
           <template v-for="({ entry }, i) in compared" :key="entry.id">
             <li v-if="comparison.baselines[i]">
               {{ entry.label }}: 0% = {{ formatTime(comparison.baselines[i]!.value) }} at
-              <a :href="`https://github.com/Yikai-Liao/tessera-order/commit/${comparison.baselines[i]!.hash}`" target="_blank" rel="noreferrer">{{ comparison.baselines[i]!.hash.slice(0, 7) }}</a>
+              <a :href="`${REPOSITORY_URL}/commit/${comparison.baselines[i]!.hash}`" target="_blank" rel="noreferrer">{{ comparison.baselines[i]!.hash.slice(0, 7) }}</a>
               · measured {{ formatTimestamp(comparison.baselines[i]!.time) }}
             </li>
           </template>

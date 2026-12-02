@@ -14,7 +14,7 @@ const MIN_TILE_DIGIT_BITS: usize = 6;
 /// The window over the highest remaining bits that a pass of `width` bits
 /// clears, snapped to the lowest varying bit it contains: constant bits below the
 /// top one stay out of the digit. Returns the digit and the bits it clears.
-fn top_window(remaining: u128, width: usize) -> (Digit, u128) {
+pub(in crate::engine) fn top_window(remaining: u128, width: usize) -> (Digit, u128) {
     let high = remaining.ilog2() as usize;
     let window = u128::MAX << (high + 1).saturating_sub(width);
     let low = (remaining & window).trailing_zeros() as usize;
@@ -31,7 +31,12 @@ fn top_window(remaining: u128, width: usize) -> (Digit, u128) {
 /// provides at least one bucket per record with fewer table slots than the
 /// two-pass split, prefer that single MSD pass. Longer plans inspect actual
 /// children instead of predicting their work.
-fn plan_digits(varying: u128, width: usize, len: usize, simd_msd: bool) -> TilePlan {
+pub(in crate::engine) fn plan_digits(
+    varying: u128,
+    width: usize,
+    len: usize,
+    simd_msd: bool,
+) -> TilePlan {
     let (high, window) = top_window(varying, width);
     let remaining = varying & !window;
     if remaining == 0 {
@@ -82,7 +87,7 @@ fn tile_digit_bits(len: usize, record_bytes: usize) -> usize {
 }
 
 /// An executable tile decision; cursor layout and scratch remain private to tiles.
-pub(super) enum TilePlan {
+pub(in crate::engine) enum TilePlan {
     Insertion,
     Msd(Digit),
     Lsd { digits: [Digit; 2], passes: usize },

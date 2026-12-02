@@ -120,15 +120,16 @@ async function validateGoCases(
   out: string,
   workspace: Workspace,
   executable: string,
+  coordinatorExecutable?: string,
 ) {
   const worker = await buildGoWorker(root, workspace);
-  const coordinator = await buildBenchmark(
-    workspace.tree,
-    workspace.target,
-    "smoke",
-    ["parallel-operations"],
-    { profile: "dev" },
-  );
+  const coordinator =
+    coordinatorExecutable ??
+    (
+      await buildBenchmark(workspace.tree, workspace.target, "smoke", ["parallel-operations"], {
+        profile: "dev",
+      })
+    ).executable;
   for (const operation of GO_SMOKE_OPERATIONS) {
     const plan = includeGoOpponents(
       await loadPlan("smoke", {
@@ -154,11 +155,11 @@ async function validateGoCases(
       out,
     ]);
     await writeFile(planPath, JSON.stringify({ ...plan, implementations: ["go-tessera"] }));
-    const timedIds = (
-      await listWorkerCases(coordinator.executable, planPath, { goWorker: worker })
-    ).join("\n");
+    const timedIds = (await listWorkerCases(coordinator, planPath, { goWorker: worker })).join(
+      "\n",
+    );
     validateGoInventory(operation, listed, timedIds);
-    await command(coordinator.executable, ["--test"], {
+    await command(coordinator, ["--test"], {
       env: { TESSERA_BENCH_PLAN: planPath, TESSERA_GO_WORKER: worker },
     });
   }
@@ -166,18 +167,18 @@ async function validateGoCases(
 
 /** Reproduce CI's harness tests, smoke validation, tiny timing run and offline report. */
 export async function checkImplementations(root: string, out: string, native: boolean, go = false) {
-  if (go) native = false;
   if (native && process.platform !== "linux")
     throw new Error("Native linkage checks require Linux and ldd");
   await mkdir(out, { recursive: false });
   await withComparisonWorkspace(root, native, async (workspace) => {
     const { tree, target } = workspace;
+    const goOnly = go && !native;
     const features = [
-      ...(go ? [] : ["rayon", "operations"]),
+      ...(goOnly ? [] : ["rayon", "operations"]),
       "parallel-operations",
       ...(native ? ["compare-native"] : []),
     ];
-    if (!go) {
+    if (!goOnly) {
       const vectors = "conformance/vectors/benchmark-inputs.json";
       await copySnapshot(join(root, vectors), join(tree, vectors), root);
       await prepareRevisions(root, tree, { baseline: "HEAD" }, features);
@@ -204,7 +205,7 @@ export async function checkImplementations(root: string, out: string, native: bo
     const { executable } = await buildBenchmark(tree, target, "compare", features, {
       profile: "dev",
     });
-    if (go) return validateGoCases(root, out, workspace, executable);
+    if (goOnly) return validateGoCases(root, out, workspace, executable);
     if (native) {
       await assertNoParallelRuntime(executable, "compare");
       await assertNoParallelRuntime(join(dirname(executable), "memory"), "memory");
@@ -252,6 +253,11 @@ export async function checkImplementations(root: string, out: string, native: bo
       { cwd: tree },
     );
     await writeReport([out], true);
+    if (go) {
+      const goOut = join(out, "go");
+      await mkdir(goOut);
+      await validateGoCases(root, goOut, workspace, executable, worker.executable);
+    }
   });
 }
 

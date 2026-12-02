@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+default = ["compare-rust"]
+# External Rust competitor crates; revision `smoke` builds disable default features
+# so every baseline/current rebuild compiles only Tessera.
+compare-rust = ["dep:radsort", "dep:rdst", "dep:glidesort", "dep:voracious_radix_sort"]
 layout-study = []
 # Tessera's optional parallel API; opponent pools use rayon unconditionally.
 rayon = ["tessera-order/rayon"]
@@ -19,10 +23,10 @@ parallel-operations = ["operations", "rayon"]
 [dependencies]
 rayon = "1.12"
 tessera-order = { path = "../../rust/tessera-order" }
-radsort = "=0.1.1"
-rdst = { version = "=0.20.14", default-features = false }
-glidesort = "=0.1.2"
-voracious_radix_sort = "=1.2.0"
+radsort = { version = "=0.1.1", optional = true }
+rdst = { version = "=0.20.14", default-features = false, optional = true }
+glidesort = { version = "=0.1.2", optional = true }
+voracious_radix_sort = { version = "=1.2.0", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }

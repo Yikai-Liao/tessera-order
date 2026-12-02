@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math"
+	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -57,13 +59,17 @@ func TestCanonicalRecordDecoding(t *testing.T) {
 			source := recordInput{reader: bytes.NewReader(tc.data)}
 			slot, route := prepare(inputCase{Type: tc.ty, Len: 1, Operation: operation{Kind: "sort"}},
 				request{Implementation: "go-tessera", Threads: 1, RecordBytes: tc.width}, &source)
-			if source.err != nil || slot.digest == nil {
+			if source.err != nil || slot.digest == nil || slot.decodedDigest == nil {
 				t.Fatalf("%s: %v", route, source.err)
 			}
 			hash := fnv.New64a()
 			hash.Write(tc.data)
-			if got, want := slot.digest(), fmt.Sprintf("%016x", hash.Sum64()); got != want {
-				t.Fatalf("got %s want %s", got, want)
+			want := fmt.Sprintf("%016x", hash.Sum64())
+			if got := slot.digest(); got != want {
+				t.Fatalf("stream digest: got %s want %s", got, want)
+			}
+			if got := slot.decodedDigest(); got != want {
+				t.Fatalf("decoded digest: got %s want %s", got, want)
 			}
 			if err := verifyPrepared(slot); err != nil {
 				t.Fatal(err)
@@ -181,7 +187,7 @@ func TestArgsortVerifierRejectsSourceMutation(t *testing.T) {
 	for _, mutate := range []bool{false, true} {
 		values := []float64{math.Float64frombits(0x7ff8000000000001), math.Copysign(0, -1), 0}
 		input := inputCase{Type: "f64", Len: len(values), Operation: operation{Kind: "argsort"}}
-		slot, route := assemble(input, request{Implementation: "go-tessera", RecordBytes: 8}, records[float64, float64]{
+		slot, route := assemble(input, request{Implementation: "go-tessera", RecordBytes: 8}, nil, records[float64, float64]{
 			values: values,
 			order:  func(v float64) word { return word{Lo: floatOrder(math.Float64bits(v))} },
 			direct: directCalls[float64]{argsort: func(source []float64) []int {
@@ -339,5 +345,117 @@ func TestParallelComputeRanksMatchesSequential(t *testing.T) {
 	gotBucket := computeRanks(u128s, func(v word) word { return v }, operation{Kind: "partition-buckets", Buckets: buckets}, true)
 	if !slices.Equal(gotBucket, wantBucket) {
 		t.Fatal("parallel bucket computeRanks differed from sequential reference")
+	}
+}
+
+func TestCanonicalInputFileValidation(t *testing.T) {
+	old := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(old)
+	dir := t.TempDir()
+	valid := filepath.Join(dir, "valid.bin")
+	data := binary.LittleEndian.AppendUint64(nil, 42)
+	data = binary.LittleEndian.AppendUint64(data, 7)
+	if err := os.WriteFile(valid, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trailing := filepath.Join(dir, "trailing.bin")
+	if err := os.WriteFile(trailing, append(slices.Clone(data), 0xff), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	truncated := filepath.Join(dir, "truncated.bin")
+	if err := os.WriteFile(truncated, data[:15], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	makeReq := func(path string) string {
+		req := request{
+			Action:         "prepare",
+			Case:           inputCase{Type: "u64", Len: 2, Operation: operation{Kind: "sort"}},
+			ID:             "go/sort/u64/random/2/s1/serial",
+			Implementation: "go-tessera",
+			RecordBytes:    8,
+			Threads:        1,
+			InputFile:      path,
+		}
+		var buf bytes.Buffer
+		json.NewEncoder(&buf).Encode(req)
+		buf.WriteString("{\"action\":\"batch\",\"batch\":1}\n")
+		return buf.String()
+	}
+	var replies bytes.Buffer
+	if err := serve(strings.NewReader(makeReq(valid)), &replies); err != nil {
+		t.Fatalf("valid input_file failed: %v", err)
+	}
+	hash := fnv.New64a()
+	hash.Write(data)
+	if !strings.Contains(replies.String(), fmt.Sprintf("%016x", hash.Sum64())) {
+		t.Fatalf("missing expected digest in %s", replies.String())
+	}
+	if err := serve(strings.NewReader(makeReq(trailing)), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "trailing bytes") {
+		t.Fatalf("expected trailing-bytes error, got %v", err)
+	}
+	if err := serve(strings.NewReader(makeReq(truncated)), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "canonical records") {
+		t.Fatalf("expected truncated error, got %v", err)
+	}
+}
+
+func TestCanonicalRanksFileValidation(t *testing.T) {
+	old := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(old)
+	dir := t.TempDir()
+	inputPath := filepath.Join(dir, "input.bin")
+	data := binary.LittleEndian.AppendUint64(nil, 42)
+	data = binary.LittleEndian.AppendUint64(data, 7)
+	if err := os.WriteFile(inputPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	validRanks := filepath.Join(dir, "ranks.bin")
+	ranksData := binary.LittleEndian.AppendUint32(nil, 1)
+	ranksData = binary.LittleEndian.AppendUint32(ranksData, 0)
+	if err := os.WriteFile(validRanks, ranksData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trailingRanks := filepath.Join(dir, "trailing-ranks.bin")
+	if err := os.WriteFile(trailingRanks, append(slices.Clone(ranksData), 0x01), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oobRanks := filepath.Join(dir, "oob-ranks.bin")
+	oobData := binary.LittleEndian.AppendUint32(nil, 1)
+	oobData = binary.LittleEndian.AppendUint32(oobData, 2)
+	if err := os.WriteFile(oobRanks, oobData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	makeReq := func(inPath, rPath string) string {
+		req := request{
+			Action:         "prepare",
+			Case:           inputCase{Type: "u64", Len: 2, Operation: operation{Kind: "sort"}},
+			ID:             "go/sort/u64/random/2/s1/serial",
+			Implementation: "go-tessera",
+			RecordBytes:    8,
+			Threads:        1,
+			InputFile:      inPath,
+			RanksFile:      rPath,
+		}
+		var buf bytes.Buffer
+		json.NewEncoder(&buf).Encode(req)
+		buf.WriteString("{\"action\":\"batch\",\"batch\":1}\n")
+		return buf.String()
+	}
+	var replies bytes.Buffer
+	if err := serve(strings.NewReader(makeReq(inputPath, validRanks)), &replies); err != nil {
+		t.Fatalf("valid ranks_file failed: %v", err)
+	}
+	rHash := fnv.New64a()
+	rHash.Write(ranksData)
+	if !strings.Contains(replies.String(), fmt.Sprintf(`"ranks_digest":"%016x"`, rHash.Sum64())) {
+		t.Fatalf("missing expected ranks_digest in %s", replies.String())
+	}
+	if err := serve(strings.NewReader(makeReq("", validRanks)), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "requires canonical input file") {
+		t.Fatalf("expected missing input_file error, got %v", err)
+	}
+	if err := serve(strings.NewReader(makeReq(inputPath, trailingRanks)), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "trailing bytes") {
+		t.Fatalf("expected trailing-bytes ranks error, got %v", err)
+	}
+	if err := serve(strings.NewReader(makeReq(inputPath, oobRanks)), &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "out of bounds") {
+		t.Fatalf("expected out-of-bounds ranks error, got %v", err)
 	}
 }

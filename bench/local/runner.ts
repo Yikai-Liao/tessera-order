@@ -70,6 +70,12 @@ export function assertWorkerEnvironment() {
     "STUDY_SETTINGS",
     "FIXED_SORTS",
     "PAIRED",
+    "EXPORT_INPUT",
+    "EXPORT_RANKS",
+    "INPUT_FILE",
+    "INPUT_DIGEST",
+    "RANKS_FILE",
+    "RANKS_DIGEST",
   ])
     if (`TESSERA_BENCH_${name}` in process.env)
       throw new Error(`Unset TESSERA_BENCH_${name} before starting an experiment`);
@@ -174,6 +180,7 @@ export async function buildRevisions(
     let built = await buildBenchmark(tree, target, "smoke", selectedFeatures, {
       rustcArgs: args,
       env,
+      noDefaultFeatures: true,
     });
     if (control === "engine-first") {
       if (!layout || !args) throw new Error("Engine ordering requires layout seeds");
@@ -193,6 +200,7 @@ export async function buildRevisions(
       await cp(order, join(layout.out, `layout-${seed}-${role}.order`));
       built = await buildBenchmark(tree, target, "smoke", selectedFeatures, {
         env,
+        noDefaultFeatures: true,
         rustcArgs: [
           ...args,
           "-C",
@@ -305,7 +313,12 @@ async function buildGoRevisions(workspace: Workspace, root: string, baseline: st
     workspace.target,
     "smoke",
     ["parallel-operations"],
-    { profile: "dev" },
+    {
+      profile: "dev",
+      noDefaultFeatures: true,
+      // Go measures only its own worker; omit Rust DWARF symbols from the coordinator artifact.
+      env: { CARGO_PROFILE_DEV_DEBUG: "0" },
+    },
   );
   const binaries = {
     baseline: join(directory, "baseline", "worker"),

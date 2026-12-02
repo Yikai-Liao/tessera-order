@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
-# Interpret the longest fixture while other tests can occupy the remaining cores.
+# Interpret the longest fixtures first so other tests occupy the remaining cores.
 [[profile.default.overrides]]
-filter = 'test(partial_ranks_match_stable_record_identities)'
+filter = 'test(partial_ranks_match_stable_record_identities) | test(keys_varying_within_one_distribution_sort_stably_with_one_call_per_record) | test(changing_keys_owned_records) | test(changing_keys_borrowed_records) | test(integer_encodings)'
 priority = 1

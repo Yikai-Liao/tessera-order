@@ -69,7 +69,7 @@ fn check_sort<K: RadixKey + Ord + core::fmt::Debug>(unsorted: &[K]) {
 #[test]
 fn primitive_extension_keys() {
     let mut state = 211;
-    let len = if cfg!(miri) { 80 } else { 2048 };
+    let len = if cfg!(miri) { 49 } else { 2048 };
 
     // `bool`: direct sort, `Reverse`, and stable predicate partitioning.
     let bools: Vec<_> = (0..len).map(|_| next(&mut state) & 1 != 0).collect();
@@ -108,10 +108,14 @@ fn primitive_extension_keys() {
             check_sort(&v);
         )*};
     }
-    check_nz!(
-        u8: [], u16: [], u32: [], u64: [], u128: [], usize: [],
-        i8: [-1, 1], i16: [-1, 1], i32: [-1, 1], i64: [-1, 1], i128: [-1, 1], isize: [-1, 1],
-    );
+    if cfg!(miri) {
+        check_nz!(u8: [], u32: [], u64: [], u128: [], i64: [-1, 1]);
+    } else {
+        check_nz!(
+            u8: [], u16: [], u32: [], u64: [], u128: [], usize: [],
+            i8: [-1, 1], i16: [-1, 1], i32: [-1, 1], i64: [-1, 1], i128: [-1, 1], isize: [-1, 1],
+        );
+    }
 
     // Representative `[u8; N]` widths (1, padded 3, word 8, full 16 bytes).
     macro_rules! check_bytes {

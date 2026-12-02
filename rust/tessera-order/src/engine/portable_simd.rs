@@ -497,6 +497,16 @@ impl<K: RadixKey> SimdKey for core::cmp::Reverse<K> {
 mod tests {
     use super::*;
 
+    /// Miri exposes no hardware SIMD extensions beyond baseline, so skip the
+    /// duplicate `Level::new()` pass under Miri while keeping both levels natively.
+    fn test_levels() -> Vec<Level> {
+        if cfg!(miri) {
+            vec![Level::baseline()]
+        } else {
+            vec![Level::baseline(), Level::new()]
+        }
+    }
+
     fn check_sorted_scans<K: RadixKey>(mut values: Vec<K>) {
         if let Some(first) = values.first() {
             assert!(confirm_ascending(&values, first.encode()));
@@ -519,7 +529,7 @@ mod tests {
                 supported && values.len() >= 2 * w,
             );
         }
-        for level in [Level::baseline(), Level::new()] {
+        for level in test_levels() {
             assert_eq!(
                 dispatch!(level, simd => first_inversion_with(simd, &values)),
                 None
@@ -556,8 +566,8 @@ mod tests {
     #[test]
     fn integer_scans() {
         let lengths: &[usize] = if cfg!(miri) {
-            // One long slice reaches even a 64-pair vector plus its scalar tail.
-            &[0, 1, 97]
+            // 71 reaches the 4-pair peel, 64-pair 4-vector u8/i8 loop, indices 67/68 and scalar tail.
+            &[0, 1, 71]
         } else {
             &[0, 1, 2, 31, 63, 64, 65, 97, 129, 265]
         };
@@ -574,18 +584,26 @@ mod tests {
                     check_sorted_scans(
                         values.iter().rev().copied().map(core::cmp::Reverse).collect(),
                     );
-                    check_sorted_scans(
-                        values
-                            .into_iter()
-                            .map(|key| core::cmp::Reverse(core::cmp::Reverse(key)))
-                            .collect(),
-                    );
+                    if !cfg!(miri) {
+                        check_sorted_scans(
+                            values
+                                .into_iter()
+                                .map(|key| core::cmp::Reverse(core::cmp::Reverse(key)))
+                                .collect(),
+                        );
+                    }
                 }
             )*};
         }
-        check!(
-            u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize
-        );
+        // Under Miri cover every distinct lane width, pointer-sized cast and signed/unsigned encoding;
+        // native tests cover all 12 primitive integer types and double Reverse.
+        if cfg!(miri) {
+            check!(u8, u16, u32, u64, u128, usize, i8, i64, isize);
+        } else {
+            check!(
+                u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize
+            );
+        }
     }
 
     #[test]
@@ -612,7 +630,7 @@ mod tests {
             fn lanes<S: Simd, K: SimdKey>(_: S) -> usize {
                 K::lanes::<S>()
             }
-            for level in [Level::baseline(), Level::new()] {
+            for level in test_levels() {
                 dispatch!(level, simd => {
                     let (u, i) = (lanes::<_, FixedU>(simd), lanes::<_, FixedI>(simd));
                     assert_eq!(lanes::<_, usize>(simd), u);
@@ -627,7 +645,7 @@ mod tests {
     #[test]
     fn float_scans() {
         let lengths: &[usize] = if cfg!(miri) {
-            &[0, 1, 97]
+            &[0, 1, 65]
         } else {
             &[0, 1, 2, 31, 63, 64, 65, 97, 129, 265]
         };
@@ -662,12 +680,14 @@ mod tests {
                             .map(core::cmp::Reverse)
                             .collect(),
                     );
-                    check_sorted_scans(
-                        values
-                            .into_iter()
-                            .map(|key| core::cmp::Reverse(core::cmp::Reverse(key)))
-                            .collect(),
-                    );
+                    if !cfg!(miri) {
+                        check_sorted_scans(
+                            values
+                                .into_iter()
+                                .map(|key| core::cmp::Reverse(core::cmp::Reverse(key)))
+                                .collect(),
+                        );
+                    }
                 }
             }};
         }
@@ -677,7 +697,7 @@ mod tests {
 
     #[test]
     fn earliest_of_multiple_inversions() {
-        for level in [Level::baseline(), Level::new()] {
+        for level in test_levels() {
             for (first, later) in [
                 (4, 12),
                 (5, 8),
@@ -745,7 +765,7 @@ mod tests {
                         start as u16
                     })
                     .collect();
-                for level in [Level::baseline(), Level::new()] {
+                for level in test_levels() {
                     let mut actual = counts.clone();
                     let largest = dispatch!(level, simd => prefix_sum_with(simd, &mut actual));
                     assert_eq!(
@@ -880,20 +900,29 @@ mod tests {
         fn check<K: RadixKey>(make: impl Fn(usize) -> K) {
             for level in msd_levels() {
                 let (w, supported) = msd_info::<K>(level);
-                let lengths = [
-                    0,
-                    2 * w - 1,
-                    2 * w,
-                    2 * w + 1,
-                    8 * w - 1,
-                    8 * w,
-                    8 * w + 1,
-                    9 * w,
-                    9 * w + 3,
-                    10 * w + 3,
-                ];
-                for len in lengths {
-                    for largest in [1, 2, w, w + 1, w + 2] {
+                let lengths: &[usize] = if cfg!(miri) {
+                    &[0, 2 * w - 1, 2 * w, 8 * w + 1, 10 * w + 3]
+                } else {
+                    &[
+                        0,
+                        2 * w - 1,
+                        2 * w,
+                        2 * w + 1,
+                        8 * w - 1,
+                        8 * w,
+                        8 * w + 1,
+                        9 * w,
+                        9 * w + 3,
+                        10 * w + 3,
+                    ]
+                };
+                let bucket_caps: &[usize] = if cfg!(miri) {
+                    &[1, w, w + 1, w + 2]
+                } else {
+                    &[1, 2, w, w + 1, w + 2]
+                };
+                for &len in lengths {
+                    for &largest in bucket_caps {
                         let mut keys: Vec<K> = (0..len).map(&make).collect();
                         for bucket in keys.chunks_mut(largest) {
                             bucket.reverse();

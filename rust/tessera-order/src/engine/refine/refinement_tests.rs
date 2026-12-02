@@ -53,7 +53,7 @@ fn check_keys<K: RadixKey>(keys: &[K]) {
 
 #[test]
 fn partial_ranks_match_stable_record_identities() {
-    let len = if cfg!(miri) { 65 } else { 513 };
+    let len = if cfg!(miri) { 49 } else { 513 };
     let keys: Vec<_> = (0..len)
         .map(|id| (id as u64 % 97).wrapping_mul(0x9e37_79b9_7f4a_7c15))
         .collect();

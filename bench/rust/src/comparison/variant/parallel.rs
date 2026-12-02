@@ -6,6 +6,7 @@
 use super::operations;
 use super::{BatchKernel, CaseInput, Kernel, PreparedRecords, TesseraAdapter, Variant};
 use crate::{plan::Operation, pool::BenchmarkPool};
+#[cfg(feature = "compare-rust")]
 use rayon::prelude::*;
 use std::rc::Rc;
 
@@ -27,6 +28,7 @@ fn prepare<T: TesseraAdapter>(
             move |source: &[T]| {
                 pool.install(|| match variant.name {
                     "tessera" => T::par_argsort(source),
+                    #[cfg(feature = "compare-rust")]
                     "rayon-stable" => {
                         let mut indices: Vec<_> = (0..source.len()).collect();
                         indices.par_sort_by(|a, b| source[*a].order(&source[*b]));
@@ -44,6 +46,7 @@ fn prepare<T: TesseraAdapter>(
         sort: move |records: &mut [T]| {
             pool.install(|| match variant.name {
                 "tessera" => T::tessera_parallel(records),
+                #[cfg(feature = "compare-rust")]
                 "rayon-stable" => records.par_sort_by(T::order),
                 _ => unreachable!("validated parallel implementation"),
             })

@@ -116,14 +116,14 @@ func (p *partition[T]) write(bucket int, record T) {
 }
 
 type blockClassifier struct {
-	digit        Digit
+	digit        digit
 	equal, split Uint128
 	rank         bool
 }
 
 func (c blockClassifier) bucket(key Uint128) int {
 	if !c.rank {
-		return keyDigit(key, c.digit)
+		return c.digit.bucket(key)
 	}
 	bucket := 0
 	if !less(key, c.equal) {
@@ -165,8 +165,10 @@ func scatterBlocks[T any](p *partition[T], classifier blockClassifier, e *extrac
 
 type visitBand[T any] func(bucket, start, end int, band []T)
 
-func partitionBlocks[T any](input []T, radix uint, size int, buffers *blockBuffers[T], classifier blockClassifier, e *extractor[T], visit visitBand[T]) []int {
-	p := newPartition(input, 1<<radix, size, buffers)
+func partitionBlocks[T any](input []T, radix uint, buffers *blockBuffers[T], classifier blockClassifier, e *extractor[T], visit visitBand[T]) []int {
+	buckets := 1 << radix
+	size := blockSize(len(input), recordBytes[T](), buckets, serialDescriptorBytes())
+	p := newPartition(input, buckets, size, buffers)
 	scatterBlocks(&p, classifier, e)
 	return completeSerial(&p, visit)
 }

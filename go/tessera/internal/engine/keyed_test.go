@@ -40,14 +40,7 @@ func checkKeyedIntegerReader[I integer](t *testing.T) {
 			want[i].touched = true
 		}
 		slices.SortStableFunc(want, func(a, b row) int {
-			x, y := codec.Encode(mapped(a.key)), codec.Encode(mapped(b.key))
-			if less(x, y) {
-				return -1
-			}
-			if less(y, x) {
-				return 1
-			}
-			return 0
+			return compareKey(codec.Encode(mapped(a.key)), codec.Encode(mapped(b.key)))
 		})
 		nested := false
 		Keyed(records, func(value *row) I {
@@ -55,13 +48,13 @@ func checkKeyedIntegerReader[I integer](t *testing.T) {
 			if !nested {
 				nested = true
 				inner := []int{3, 1, 2}
-				Keyed(inner, func(v *int) int { return *v }, Refine, allRanks)
+				Keyed(inner, func(v *int) int { return *v }, Refine, AllRanks)
 				if !slices.IsSorted(inner) {
 					t.Fatal("nested keyed sort failed")
 				}
 			}
 			return mapped(value.key)
-		}, Refine, allRanks)
+		}, Refine, AllRanks)
 		if !slices.Equal(records, want) {
 			t.Fatalf("length %d: lost callback order, stability or pointer mutation", n)
 		}

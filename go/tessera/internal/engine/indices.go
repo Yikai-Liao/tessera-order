@@ -24,11 +24,6 @@ func prepareIndexPrefix[T any](records []T, e *extractor[T]) indexPrefix {
 	return planIndexPrefix(len(records), varying, resolved)
 }
 
-func packIndices[T any](records []T, e *extractor[T]) ([]int, indexPrefix) {
-	p := prepareIndexPrefix(records, e)
-	return packIndexPrefix(records, e, p), p
-}
-
 // Required facts let cached observations use the same representation without
 // repeating source analysis. Refinement of words and remaining ties stays in
 // the ordinary engine, including its insertion probes.
@@ -89,26 +84,44 @@ func (p indexPrefix) takeTies(words []int) ([]int, []int) {
 	return ties, words[end:]
 }
 
+func prefixExtractor(p indexPrefix) extractor[int] {
+	return extractor[int]{
+		get:  func(word *int) Uint128 { return Uint128{Lo: uint64(p.prefix(*word))} },
+		mask: p.varying,
+	}
+}
+
+func indexedExtractor[T any](records []T, source extractor[T], mask Uint128) extractor[int] {
+	return extractor[int]{
+		get:  func(index *int) Uint128 { return source.get(&records[*index]) },
+		mask: mask,
+	}
+}
+
+func (p indexPrefix) refineTies(words []int, refineTie func([]int)) {
+	for rest := words; len(rest) > 0; {
+		ties, tail := p.takeTies(rest)
+		if len(ties) > 1 && p.remaining != (Uint128{}) {
+			refineTie(ties)
+		}
+		rest = tail
+	}
+}
+
 func argsort[T any](records []T, source extractor[T]) []int {
-	words, p := packIndices(records, &source)
-	return finishPackedIndices(records, source, words, p)
+	p := prepareIndexPrefix(records, &source)
+	return finishPackedIndices(records, source, packIndexPrefix(records, &source, p), p)
 }
 
 func finishPackedIndices[T any](records []T, source extractor[T], words []int, p indexPrefix) []int {
-	indexed := extractor[int]{get: func(index *int) Uint128 { return source.get(&records[*index]) }, mask: p.remaining}
+	indexed := indexedExtractor(records, source, p.remaining)
 	if p.varying == (Uint128{}) {
 		finishOrdered(words, p.order, &indexed)
 		return words
 	}
-	prefix := extractor[int]{get: func(word *int) Uint128 { return Uint128{Lo: uint64(p.prefix(*word))} }, mask: p.varying}
-	refine(words, &prefix, allRanks, tileBytes)
-	for rest := words; len(rest) > 0; {
-		ties, tail := p.takeTies(rest)
-		if len(ties) > 1 && p.remaining != (Uint128{}) {
-			refine(ties, &indexed, allRanks, tileBytes)
-		}
-		rest = tail
-	}
+	prefix := prefixExtractor(p)
+	refine(words, &prefix, AllRanks)
+	p.refineTies(words, func(ties []int) { refine(ties, &indexed, AllRanks) })
 	return words
 }
 
@@ -120,36 +133,17 @@ func argsortParallel[T any](records []T, source extractor[T], workers int) []int
 	parallel := len(records) >= 4*tileCapacity[int](tileBytes) &&
 		!useSerial(len(records), max(recordBytes[T](), recordBytes[int]()), workers)
 	p := prepareIndexPrefix(records, &source)
-	var words []int
 	if p.varying == (Uint128{}) || !parallel {
-		words = packIndexPrefix(records, &source, p)
-	} else {
-		words = make([]int, len(records))
-		chunk := ceilDiv(len(records), workers)
-		runTasks(workers, ceilDiv(len(records), chunk), func(_, task int) {
-			start := task * chunk
-			end := start + min(chunk, len(records)-start)
-			fillIndexPrefix(words[start:end], records, &source, p, start)
-		})
+		return finishPackedIndices(records, source, packIndexPrefix(records, &source, p), p)
 	}
-	indexed := extractor[int]{get: func(index *int) Uint128 { return source.get(&records[*index]) }, mask: p.remaining}
-	if p.varying == (Uint128{}) {
-		finishOrdered(words, p.order, &indexed)
-		return words
-	}
-	prefix := extractor[int]{get: func(word *int) Uint128 { return Uint128{Lo: uint64(p.prefix(*word))} }, mask: p.varying}
-	if parallel {
-		refineParallelRoot(words, &prefix, workers)
-	} else {
-		refine(words, &prefix, allRanks, tileBytes)
-	}
-	for rest := words; len(rest) > 0; {
-		ties, tail := p.takeTies(rest)
-		if len(ties) > 1 && p.remaining != (Uint128{}) {
-			refineParallel(ties, indexed, workers)
-		}
-		rest = tail
-	}
+	words := make([]int, len(records))
+	runSlices(words, workers, func(_ int, shard []int, start int) {
+		fillIndexPrefix(shard, records, &source, p, start)
+	})
+	prefix := prefixExtractor(p)
+	refineParallelRoot(words, &prefix, workers)
+	indexed := indexedExtractor(records, source, p.remaining)
+	p.refineTies(words, func(ties []int) { refineParallel(ties, indexed, workers) })
 	return words
 }
 

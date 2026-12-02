@@ -2,8 +2,6 @@
 
 package engine
 
-import "math/bits"
-
 // SortCached binds cache storage once: native compact keys retain their width,
 // while padded composites use their encoded value. Both use one collector and
 // the same ordering engine. A callback panic precedes every record movement.
@@ -39,10 +37,8 @@ func sortCached[T, K any](records []T, key func(*T) K, encode func(K) Uint128) {
 	if ascending {
 		return
 	}
-	low := trailingBits(varying)
-	width := uint(varying.bitLen()) - low
-	if width <= uint(bits.Len(uint(min(1<<maxRadixBits, maxDigitBuckets)))-1) {
-		distributeCached(records, keys, encode, Digit{low, width})
+	if d := coveringDigit(varying); d.width <= min(maxRadixBits, maxTileDigitBits) {
+		distributeCached(records, keys, encode, d)
 		return
 	}
 	direction := unordered
@@ -60,7 +56,7 @@ func sortCached[T, K any](records []T, key func(*T) K, encode func(K) Uint128) {
 
 // Frozen observations are replayed once in source order. The ordinary stable
 // distribution completes every key, with no permutation or recursive finish.
-func distributeCached[T, K any](records []T, keys []K, encode func(K) Uint128, digit Digit) {
+func distributeCached[T, K any](records []T, keys []K, encode func(K) Uint128, d digit) {
 	next := 0
 	e := extractor[T]{get: func(*T) Uint128 {
 		value := encode(keys[next])
@@ -70,10 +66,9 @@ func distributeCached[T, K any](records []T, keys []K, encode func(K) Uint128, d
 	if len(records) <= tileCapacity[T](tileBytes) {
 		var scratch tileScratch[T]
 		var counts [maxDigitBuckets]uint16
-		countingPasses(&scratch, records, []Digit{digit}, &counts, &e)
+		countingPasses(&scratch, records, []digit{d}, &counts, &e)
 	} else {
 		var scratch blockBuffers[T]
-		size := blockSize(len(records), recordBytes[T](), 1<<digit.Width, serialDescriptorBytes())
-		partitionBlocks(records, digit.Width, size, &scratch, blockClassifier{digit: digit}, &e, nil)
+		partitionBlocks(records, d.width, &scratch, blockClassifier{digit: d}, &e, nil)
 	}
 }

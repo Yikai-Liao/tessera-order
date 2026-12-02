@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"cmp"
 	"slices"
 	"testing"
 )
@@ -41,7 +42,7 @@ func TestSparseWholeOrderCertificate(t *testing.T) {
 		e := sparseExtractor()
 		varying := scanVarying(records, e.mask, &e)
 		plan := planNode(records, varying, tileCapacity[sparseRecord](tileBytes), &e)
-		done := finishSparseOrder(records, varying, allRanks, plan, &e)
+		done := finishSparseOrder(records, varying, AllRanks, plan, &e)
 		if done && !slices.Equal(records, expected) {
 			t.Fatal("certificate accepted an unstable order")
 		}
@@ -58,7 +59,7 @@ func TestSparseWholeOrderCertificate(t *testing.T) {
 	e := sparseExtractor()
 	varying := scanVarying(records, e.mask, &e)
 	plan := planNode(records, varying, tileCapacity[sparseRecord](tileBytes), &e)
-	if !finishSparseOrder(records, varying, allRanks, plan, &e) || !slices.Equal(records, expected) {
+	if !finishSparseOrder(records, varying, AllRanks, plan, &e) || !slices.Equal(records, expected) {
 		t.Fatal("opposite-end sparse clusters were not resolved")
 	}
 	records = sparseRecords(512, 1)
@@ -67,7 +68,7 @@ func TestSparseWholeOrderCertificate(t *testing.T) {
 	e = sparseExtractor()
 	varying = scanVarying(records, e.mask, &e)
 	plan = planNode(records, varying, tileCapacity[sparseRecord](tileBytes), &e)
-	if finishSparseOrder(records, varying, allRanks, plan, &e) || !slices.Equal(records, original) {
+	if finishSparseOrder(records, varying, AllRanks, plan, &e) || !slices.Equal(records, original) {
 		t.Fatal("background-shifting order must decline without movement")
 	}
 }
@@ -85,7 +86,7 @@ func TestSparseWholeOrderThroughSchedulers(t *testing.T) {
 		if parallel {
 			refineParallel(actual, e, 4)
 		} else {
-			refine(actual, &e, allRanks, tileBytes)
+			refine(actual, &e, AllRanks)
 		}
 		if !slices.Equal(actual, expected) {
 			t.Fatalf("parallel %v lost stable pointer-bearing records", parallel)
@@ -103,9 +104,46 @@ func TestSparseWholeOrderChangingKeysKeepsRecords(t *testing.T) {
 	}}
 	varying := scanVarying(records, lowMask(64), &e)
 	plan := planNode(records, varying, tileCapacity[sparseRecord](tileBytes), &e)
-	finishSparseOrder(records, varying, allRanks, plan, &e)
+	finishSparseOrder(records, varying, AllRanks, plan, &e)
 	slices.SortFunc(records, func(a, b sparseRecord) int { return *a.owner - *b.owner })
 	if !slices.Equal(records, original) {
 		t.Fatal("changing keys lost or duplicated a record")
+	}
+}
+
+func TestShortEndSparsePermutationPreservesStableMembership(t *testing.T) {
+	type row struct {
+		key     uint64
+		id      int
+		payload [112]byte
+	}
+	e := extractor[row]{get: func(record *row) Uint128 { return Uint128{Lo: record.key} }, mask: lowMask(64)}
+	compare := func(a, b row) int { return cmp.Compare(a.key, b.key) }
+	accepted := 0
+	// Exhaustive ties exercise both sides of the displaced-peer boundary.
+	for code := range 6561 { // 3^8
+		var original [8]row
+		digits := code
+		for i := range original {
+			original[i] = row{key: uint64(digits % 3), id: i}
+			original[i].payload[0] = byte(i)
+			digits /= 3
+		}
+		expected := original
+		slices.SortStableFunc(expected[:], compare)
+		for _, rank := range []int{1, 6} {
+			records := original
+			if !finishShortEnd(records[:], rank, &e) {
+				if records != original {
+					t.Fatalf("rejected code %d rank %d moved records", code, rank)
+				}
+				continue
+			}
+			accepted++
+			assertStableSelection(t, records[:], expected[:], rank, compare)
+		}
+	}
+	if accepted == 0 {
+		t.Fatal("no sparse permutation was exercised")
 	}
 }

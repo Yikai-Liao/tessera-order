@@ -4,7 +4,7 @@ package engine
 
 func refineParallel[T any](records []T, e extractor[T], workers int) {
 	if useSerial(len(records), recordBytes[T](), workers) {
-		refine(records, &e, allRanks, tileBytes)
+		refine(records, &e, AllRanks)
 		return
 	}
 	refineParallelRoot(records, &e, workers)
@@ -26,15 +26,15 @@ func refineParallelRoot[T any](records []T, e *extractor[T], workers int) {
 // only root shard movement and the scheduling of disjoint completed buckets.
 func sortParallelRoot[T any](records []T, varying Uint128, tileLen int, scratch *workspace[T], e *extractor[T], workers int) {
 	if len(records) < 4*tileLen {
-		sortNode(records, varying, allRanks, tileLen, scratch, e)
+		sortNode(records, varying, AllRanks, tileLen, scratch, e)
 		return
 	}
 	plan := planNode(records, varying, tileLen, e)
-	if finishSparseOrder(records, varying, allRanks, plan, e) {
+	if finishSparseOrder(records, varying, AllRanks, plan, e) {
 		return
 	}
 	if plan.boundary != 0 {
-		executeNode(records, varying, allRanks, tileLen, scratch, e, plan)
+		executeNode(records, varying, AllRanks, tileLen, scratch, e, plan)
 		return
 	}
 	radix, classifier, candidate, finished := splitNode(plan, varying)
@@ -46,15 +46,15 @@ func sortParallelRoot[T any](records []T, varying Uint128, tileLen int, scratch 
 	finishers := make([]workspace[T], min(workers, 1<<radix))
 	partitionParallel(records, radix, &scratch.block, classifier, e, shards, workers, func(worker, bucket int, band []T) {
 		if bucket != finished {
-			sortChild(band, candidate, allRanks, tileLen, &finishers[worker], e)
+			sortChild(band, candidate, AllRanks, tileLen, &finishers[worker], e)
 		}
 	})
 }
 
 // Match Rust key::count_keys: summarize disjoint shards, join and reduce them,
 // then fill disjoint final runs. No record is written during histogram tasks.
-func tryCountParallelWindow[T any](records []T, digit Digit, e *extractor[T], workers int) bool {
-	if !canCountWindow(digit, e) {
+func tryCountParallelWindow[T any](records []T, d digit, e *extractor[T], workers int) bool {
+	if !canCountWindow(d, e) {
 		return false
 	}
 	if len(records) == 0 {
@@ -65,7 +65,7 @@ func tryCountParallelWindow[T any](records []T, digit Digit, e *extractor[T], wo
 	partials := make([]keyCounts[T], shards)
 	runTasks(workers, shards, func(_, task int) {
 		start := task * chunk
-		partials[task] = countKeyWindow(records[start:start+min(chunk, len(records)-start)], digit, e)
+		partials[task] = countKeyWindow(records[start:start+min(chunk, len(records)-start)], d, e)
 	})
 	counts := partials[0]
 	for i := 1; i < len(partials); i++ {

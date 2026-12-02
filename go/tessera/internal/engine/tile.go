@@ -16,16 +16,16 @@ func reserve[T any](storage []T, length int) []T {
 
 // Classify once per pass for every key family. The scatter reuses those IDs,
 // avoiding another callback through Go's encoded-key binding.
-func countingPass[T any](source, destination []T, digit Digit, cursor, ids []uint16, e *extractor[T]) uint16 {
+func countingPass[T any](source, destination []T, d digit, cursor, ids []uint16, e *extractor[T]) uint16 {
 	clear(cursor)
 	if e.bulk != nil {
-		e.bulk.classify(source, digit, ids)
+		e.bulk.classify(source, d, ids)
 		for _, bucket := range ids[:len(source)] {
 			cursor[bucket]++
 		}
 	} else {
 		for i := range source {
-			bucket := keyDigit(e.get(&source[i]), digit)
+			bucket := d.bucket(e.get(&source[i]))
 			ids[i] = uint16(bucket)
 			cursor[bucket]++
 		}
@@ -42,14 +42,14 @@ func countingPass[T any](source, destination []T, digit Digit, cursor, ids []uin
 
 // Run one pass per digit, last digit first. An odd number of passes
 // leaves the result in scratch, so copy it back on normal completion.
-func countingPasses[T any](scratch *tileScratch[T], records []T, digits []Digit, counts *[maxDigitBuckets]uint16, e *extractor[T]) uint16 {
+func countingPasses[T any](scratch *tileScratch[T], records []T, digits []digit, counts *[maxDigitBuckets]uint16, e *extractor[T]) uint16 {
 	scratch.records = reserve(scratch.records, len(records))
 	scratch.ids = reserve(scratch.ids, len(records))
 	source, destination := records, scratch.records
 	var largest uint16
 	for i := len(digits) - 1; i >= 0; i-- {
-		digit := digits[i]
-		largest = countingPass(source, destination, digit, counts[:1<<digit.Width], scratch.ids, e)
+		d := digits[i]
+		largest = countingPass(source, destination, d, counts[:1<<d.width], scratch.ids, e)
 		source, destination = destination, source
 	}
 	if len(digits)%2 != 0 {
@@ -67,8 +67,8 @@ func sortTile[T any](scratch *tileScratch[T], records []T, varying Uint128, e *e
 		return
 	}
 	plan := planDigits(varying, tileDigitBits(len(records), recordBytes[T]()))
-	digit := plan.digits[0]
-	if !plan.msd && plan.passes == 1 && tryCountWindow(records, digit, e) {
+	d := plan.digits[0]
+	if !plan.msd && plan.passes == 1 && tryCountWindow(records, d, e) {
 		return
 	}
 	var counts [maxDigitBuckets]uint16
@@ -82,9 +82,9 @@ func sortTile[T any](scratch *tileScratch[T], records []T, varying Uint128, e *e
 		insertionLoop(records, maxInt, e)
 		return
 	}
-	candidate := varying.andNot(digit.Mask())
+	candidate := varying.andNot(d.mask())
 	start := 0
-	for _, end := range counts[:1<<digit.Width] {
+	for _, end := range counts[:1<<d.width] {
 		finishTileChild(scratch, records[start:int(end)], candidate, e)
 		start = int(end)
 	}
@@ -105,26 +105,26 @@ func finishTileChild[T any](scratch *tileScratch[T], records []T, candidate Uint
 // each bucket contains identical record values. Keep one representative and
 // count the rest, avoiding record scratch, block movement and inverse codecs.
 // Only complete-window callers may use this operation.
-func canCountWindow[T any](digit Digit, e *extractor[T]) bool {
-	return e.direct && digit.Width >= 1 && digit.Width <= 8
+func canCountWindow[T any](d digit, e *extractor[T]) bool {
+	return e.direct && d.width >= 1 && d.width <= 8
 }
 
-func countKeyWindow[T any](records []T, digit Digit, e *extractor[T]) keyCounts[T] {
+func countKeyWindow[T any](records []T, d digit, e *extractor[T]) keyCounts[T] {
 	if e.bulk != nil {
-		return e.bulk.count(records, digit)
+		return e.bulk.count(records, d)
 	}
-	counts := newKeyCounts[T](digit.Width)
+	counts := newKeyCounts[T](d.width)
 	for i := range records {
-		counts.add(byte(keyDigit(e.get(&records[i]), digit)), &records[i])
+		counts.add(byte(d.bucket(e.get(&records[i]))), &records[i])
 	}
 	return counts
 }
 
-func tryCountWindow[T any](records []T, digit Digit, e *extractor[T]) bool {
-	if !canCountWindow(digit, e) {
+func tryCountWindow[T any](records []T, d digit, e *extractor[T]) bool {
+	if !canCountWindow(d, e) {
 		return false
 	}
-	counts := countKeyWindow(records, digit, e)
+	counts := countKeyWindow(records, d, e)
 	runs := counts.runs(records)
 	for bucket := range runs.values {
 		runs.fill(bucket)

@@ -80,7 +80,7 @@ func TestOneSidedCutPreservesStablePrefixAndOutlier(t *testing.T) {
 	e := testKeyed[row, uint64](func(r *row) uint64 {
 		return r.key
 	})
-	refine(rows, &e, 4, tileBytes)
+	refine(rows, &e, 4)
 	for i, id := range []int{0, 1, 3, 4, 5} {
 		if rows[i].id != id {
 			t.Fatalf("row %d has id %d", i, rows[i].id)
@@ -124,15 +124,8 @@ func TestEndpointAndOneSidedCutsPreserveStablePositions(t *testing.T) {
 			}
 			expected := slices.Clone(indices)
 			slices.SortStableFunc(expected, compare)
-			refine(indices, &e, rank, tileBytes)
-			if indices[rank] != expected[rank] {
-				t.Fatalf("keys %v rank %d output %v", keys, rank, indices)
-			}
-			slices.SortStableFunc(indices[:rank], compare)
-			slices.SortStableFunc(indices[rank+1:], compare)
-			if !slices.Equal(indices, expected) {
-				t.Fatalf("keys %v rank %d membership %v, expected %v", keys, rank, indices, expected)
-			}
+			refine(indices, &e, rank)
+			assertStableSelection(t, indices, expected, rank, compare)
 		}
 	}
 }
@@ -190,7 +183,7 @@ func TestSparseExceptionsAndRunsProjectStableMembership(t *testing.T) {
 			rotateLeft(keys[length/2:], 1)
 		}
 		compare := func(a, b wideRow) int { return compareKey(Uint128{Lo: keys[*a.id]}, Uint128{Lo: keys[*b.id]}) }
-		for _, rank := range []int{allRanks, 0, 5, 18, 93, 167, 180, length - 1} {
+		for _, rank := range []int{AllRanks, 0, 5, 18, 93, 167, 180, length - 1} {
 			rows := make([]wideRow, length)
 			for i := range rows {
 				id := i
@@ -199,18 +192,30 @@ func TestSparseExceptionsAndRunsProjectStableMembership(t *testing.T) {
 			want := slices.Clone(rows)
 			slices.SortStableFunc(want, compare)
 			e := testKeyed[wideRow, uint64](func(row *wideRow) uint64 { return keys[*row.id] })
-			refine(rows, &e, rank, tileBytes)
-			if rank != allRanks {
-				if rows[rank].id != want[rank].id {
-					t.Fatalf("%s rank %d: selected %d, want %d", kind, rank, *rows[rank].id, *want[rank].id)
-				}
-				slices.SortStableFunc(rows[:rank], compare)
-				slices.SortStableFunc(rows[rank+1:], compare)
-			}
-			if !slices.Equal(rows, want) {
-				t.Fatalf("%s rank %d: stable membership differs", kind, rank)
+			refine(rows, &e, rank)
+			assertStableSelection(t, rows, want, rank, compare)
+		}
+	}
+}
+
+func TestRankProjectsAfterRunRotation(t *testing.T) {
+	const n = 193
+	high, low := n/3, n-n/3
+	for _, rank := range []int{2, low - 1, low, n - 1} {
+		rows := make([]ownedRow, n)
+		for i := range rows {
+			rows[i] = ownedRow{key: uint64(i%19) * 0x9e3779b97f4a7c15 >> 1, id: i}
+			if i < high {
+				rows[i].key |= 1 << 63
 			}
 		}
+		want := slices.Clone(rows)
+		compare := func(a, b ownedRow) int { return compareKey(Uint128{Lo: a.key}, Uint128{Lo: b.key}) }
+		slices.SortStableFunc(want, compare)
+		e := testKeyed[ownedRow, uint64](func(row *ownedRow) uint64 { return row.key })
+		var scratch workspace[ownedRow]
+		executeNode(rows, lowMask(64), rank, 2, &scratch, &e, nodePlan{boundary: high, set: true})
+		assertStableSelection(t, rows, want, rank, compare)
 	}
 }
 
@@ -227,7 +232,7 @@ func TestTileCachesOddSizedRecords(t *testing.T) {
 	e := testKeyed[odd, uint16](key)
 	var scratch tileScratch[odd]
 	var counts [maxDigitBuckets]uint16
-	countingPasses(&scratch, values, []Digit{{Width: maxTileDigitBits}}, &counts, &e)
+	countingPasses(&scratch, values, []digit{{width: maxTileDigitBits}}, &counts, &e)
 	if !slices.Equal(values, expected) {
 		t.Fatal("odd record layout changed stable scatter")
 	}

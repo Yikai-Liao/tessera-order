@@ -207,6 +207,23 @@ func rawKeyBytes(value Uint128) [16]byte {
 	return raw
 }
 
+type byteArrayKey interface {
+	[1]byte | [2]byte | [3]byte | [4]byte | [5]byte | [6]byte | [7]byte | [8]byte |
+		[9]byte | [10]byte | [11]byte | [12]byte | [13]byte | [14]byte | [15]byte | [16]byte
+}
+
+func checkByteArray[K byteArrayKey](t *testing.T, vector orderingVector) {
+	t.Helper()
+	checkVector(t, vector, func(raw Uint128) K {
+		bytes := rawKeyBytes(raw)
+		var key K
+		for i := 0; i < len(key); i++ {
+			key[i] = bytes[16-len(key)+i]
+		}
+		return key
+	}, nil)
+}
+
 func rawFloat32(value Uint128) float32 { return math.Float32frombits(uint32(value.Lo)) }
 func rawFloat64(value Uint128) float64 { return math.Float64frombits(value.Lo) }
 
@@ -266,85 +283,37 @@ func TestGoldenKeyEncodings(t *testing.T) {
 			case "f64":
 				checkVector(t, vector, rawFloat64, sameFloat64)
 			case "bytes1":
-				checkVector(t, vector, func(raw Uint128) [1]byte {
-					value := rawKeyBytes(raw)
-					return [1]byte(value[15:])
-				}, nil)
+				checkByteArray[[1]byte](t, vector)
 			case "bytes2":
-				checkVector(t, vector, func(raw Uint128) [2]byte {
-					value := rawKeyBytes(raw)
-					return [2]byte(value[14:])
-				}, nil)
+				checkByteArray[[2]byte](t, vector)
 			case "bytes3":
-				checkVector(t, vector, func(raw Uint128) [3]byte {
-					value := rawKeyBytes(raw)
-					return [3]byte(value[13:])
-				}, nil)
+				checkByteArray[[3]byte](t, vector)
 			case "bytes4":
-				checkVector(t, vector, func(raw Uint128) [4]byte {
-					value := rawKeyBytes(raw)
-					return [4]byte(value[12:])
-				}, nil)
+				checkByteArray[[4]byte](t, vector)
 			case "bytes5":
-				checkVector(t, vector, func(raw Uint128) [5]byte {
-					value := rawKeyBytes(raw)
-					return [5]byte(value[11:])
-				}, nil)
+				checkByteArray[[5]byte](t, vector)
 			case "bytes6":
-				checkVector(t, vector, func(raw Uint128) [6]byte {
-					value := rawKeyBytes(raw)
-					return [6]byte(value[10:])
-				}, nil)
+				checkByteArray[[6]byte](t, vector)
 			case "bytes7":
-				checkVector(t, vector, func(raw Uint128) [7]byte {
-					value := rawKeyBytes(raw)
-					return [7]byte(value[9:])
-				}, nil)
+				checkByteArray[[7]byte](t, vector)
 			case "bytes8":
-				checkVector(t, vector, func(raw Uint128) [8]byte {
-					value := rawKeyBytes(raw)
-					return [8]byte(value[8:])
-				}, nil)
+				checkByteArray[[8]byte](t, vector)
 			case "bytes9":
-				checkVector(t, vector, func(raw Uint128) [9]byte {
-					value := rawKeyBytes(raw)
-					return [9]byte(value[7:])
-				}, nil)
+				checkByteArray[[9]byte](t, vector)
 			case "bytes10":
-				checkVector(t, vector, func(raw Uint128) [10]byte {
-					value := rawKeyBytes(raw)
-					return [10]byte(value[6:])
-				}, nil)
+				checkByteArray[[10]byte](t, vector)
 			case "bytes11":
-				checkVector(t, vector, func(raw Uint128) [11]byte {
-					value := rawKeyBytes(raw)
-					return [11]byte(value[5:])
-				}, nil)
+				checkByteArray[[11]byte](t, vector)
 			case "bytes12":
-				checkVector(t, vector, func(raw Uint128) [12]byte {
-					value := rawKeyBytes(raw)
-					return [12]byte(value[4:])
-				}, nil)
+				checkByteArray[[12]byte](t, vector)
 			case "bytes13":
-				checkVector(t, vector, func(raw Uint128) [13]byte {
-					value := rawKeyBytes(raw)
-					return [13]byte(value[3:])
-				}, nil)
+				checkByteArray[[13]byte](t, vector)
 			case "bytes14":
-				checkVector(t, vector, func(raw Uint128) [14]byte {
-					value := rawKeyBytes(raw)
-					return [14]byte(value[2:])
-				}, nil)
+				checkByteArray[[14]byte](t, vector)
 			case "bytes15":
-				checkVector(t, vector, func(raw Uint128) [15]byte {
-					value := rawKeyBytes(raw)
-					return [15]byte(value[1:])
-				}, nil)
+				checkByteArray[[15]byte](t, vector)
 			case "bytes16":
-				checkVector(t, vector, func(raw Uint128) [16]byte {
-					value := rawKeyBytes(raw)
-					return [16]byte(value[0:])
-				}, nil)
+				checkByteArray[[16]byte](t, vector)
 			case "reverse_f64":
 				checkVector(t, vector, func(raw Uint128) ReverseKey[float64] {
 					return Reverse(rawFloat64(raw))

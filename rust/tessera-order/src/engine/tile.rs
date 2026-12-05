@@ -8,7 +8,6 @@
 pub(in crate::engine) mod plan;
 
 use crate::engine::key::{self, Digit, Extract, Unsigned};
-use crate::engine::order::scan_varying_bits;
 use crate::engine::thresholds::{MAX_CURSOR_BYTES, MAX_TILE_RECORDS, insertion_limit};
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
@@ -178,7 +177,7 @@ impl<T> Scratch<T> {
             return;
         }
         if records.len() > insertion_limit::<T>() {
-            let varying = scan_varying_bits(records, candidate, extractor);
+            let varying = extractor.scan_varying_bits(records, candidate);
             self.sort::<_>(records, varying, extractor);
         } else {
             extractor.finish_insertion(records);

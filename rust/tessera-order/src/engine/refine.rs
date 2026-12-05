@@ -25,6 +25,7 @@ mod spans;
 
 use crate::engine::tile;
 
+#[cfg(test)]
 use crate::engine::order::scan_varying_bits;
 use crate::engine::thresholds::{TILE_BYTES, insertion_limit};
 use crate::engine::workspace::Workspace;
@@ -289,7 +290,7 @@ fn resolve_varying<T, E: Extract<T>>(
     if matches!(sampled, Order::Ascending | Order::Descending { .. }) {
         return Err(sampled);
     }
-    let varying = scan_varying_bits(records, candidate, extractor);
+    let varying = extractor.scan_varying_bits(records, candidate);
     if varying == 0 {
         return Err(Order::Ascending);
     }
@@ -438,13 +439,7 @@ fn confirm_order<T, E: Extract<T>>(records: &[T], extractor: &mut E) -> Order {
         // endpoints. Equal endpoints require a constant middle.
         let last = extractor.key(last);
         if current == last {
-            let anchor = current.to_u128();
-            return if middle.chunks(64).all(|block| {
-                block
-                    .iter()
-                    .fold(0, |diff, r| diff | (extractor.key(r).to_u128() ^ anchor))
-                    == 0
-            }) {
+            return if extractor.confirm_equal(middle, current) {
                 Order::Ascending
             } else {
                 Order::Unsorted
@@ -461,15 +456,10 @@ fn confirm_order<T, E: Extract<T>>(records: &[T], extractor: &mut E) -> Order {
             Order::Unsorted
         };
     }
-    for record in tail {
-        let after = extractor.key(record);
-        if current < after {
-            return Order::Unsorted;
-        }
-        strict &= current != after;
-        current = after;
+    match extractor.confirm_descending(tail.as_slice(), current, strict) {
+        Some(strict) => Order::Descending { strict },
+        None => Order::Unsorted,
     }
-    Order::Descending { strict }
 }
 
 /// Finishes a strictly descending array: every key is distinct, so one

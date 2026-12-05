@@ -728,8 +728,25 @@ impl<K: RadixKey> KeyCounts<K> {
             counts: [0; SMALL_WINDOW_BUCKETS],
             outside: records[0].encode() & !(mask << shift),
         };
-        for &record in records {
-            summary.counts[((record.encode() >> shift) & mask).to_usize()] += 1;
+        if records.len() >= 64 {
+            let mut lanes = [[0usize; SMALL_WINDOW_BUCKETS]; 3];
+            let (chunks, tail) = records.as_chunks::<4>();
+            for &[r0, r1, r2, r3] in chunks {
+                summary.counts[((r0.encode() >> shift) & mask).to_usize()] += 1;
+                lanes[0][((r1.encode() >> shift) & mask).to_usize()] += 1;
+                lanes[1][((r2.encode() >> shift) & mask).to_usize()] += 1;
+                lanes[2][((r3.encode() >> shift) & mask).to_usize()] += 1;
+            }
+            for &record in tail {
+                summary.counts[((record.encode() >> shift) & mask).to_usize()] += 1;
+            }
+            for (slot, out) in summary.counts[..buckets].iter_mut().enumerate() {
+                *out += lanes[0][slot] + lanes[1][slot] + lanes[2][slot];
+            }
+        } else {
+            for &record in records {
+                summary.counts[((record.encode() >> shift) & mask).to_usize()] += 1;
+            }
         }
         summary
     }

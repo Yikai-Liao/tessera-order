@@ -36,9 +36,10 @@ The figure shows the chosen flat plan, or the first MSD partition without its ch
 
 ## Inside a pass
 
-Tile passes are the classic [counting pass](radix-sort.md#the-counting-pass), with three refinements:
+Tile passes are the classic [counting pass](radix-sort.md#the-counting-pass), with four refinements:
 
 - **No pass for keys that are their own records.** A single-digit plan on `sort` first tries the [counted window](routing.md#counted-window): count, then write each run from its count, without scratch or record moves.
+- **Four-lane histograms on narrow digits.** When a digit has at most 256 buckets and the tile holds at least 64 records, the histogram accumulates four independent sub-tables inside the existing cursor buffer and sums them before the prefix scan, avoiding store-to-load forwarding stalls on skewed or low-cardinality passes without enlarging wider 9–14 bit tables.
 - **The key function runs once per pass.** With `sort_by_key`, the histogram stores each record's bucket as a `u16` after the records in scratch, and the scatter reads it back instead of calling the key function again.
 - **A guard knows where the records are.** After each pass the complete set is either in the tile or in scratch. If the plan ends in scratch, or the key function panics, the guard copies the records back. [Ownership and panics](safety.md) explains why this matters.
 

@@ -82,24 +82,66 @@ unsafe fn counting_pass<T, E: Extract<T>>(
     // SAFETY: the caller supplies initialized source records, disjoint writable
     // output and cursor/cache storage as specified by this function's contract.
     unsafe {
+        const SUB_MAX_BUCKETS: usize = 256;
+        const SUB_MIN_LEN: usize = 64;
+        const { assert!(4 * SUB_MAX_BUCKETS <= MAX_DIGIT_BUCKETS) };
+
         let mask = digit.mask::<E::Value>();
         let shift = E::Value::from_usize(digit.shift);
         let buckets = 1usize << digit.width;
-        for slot in 0..buckets {
-            // SAFETY: the caller guarantees room for `buckets` entries.
-            *cursor.add(slot) = 0;
-        }
-        for index in 0..len {
-            // SAFETY: the caller guarantees `len` initialized records.
-            let key = extractor.key(&*source.add(index));
-            let bucket = ((key & mask) >> shift).to_usize();
-            if E::DIRECT.is_none() {
-                // SAFETY: the caller supplies len aligned Cursor slots.
-                *bucket_ids.add(index) = bucket as Cursor;
+        if buckets <= SUB_MAX_BUCKETS && len >= SUB_MIN_LEN {
+            // Split narrow histograms across four lanes inside `cursor` so
+            // repeated or skewed keys do not stall on store-to-load forwarding,
+            // while keeping 9-14 bit tables untouched in L1.
+            core::ptr::write_bytes(cursor, 0, 4 * buckets);
+            let (c1, c2, c3) = (
+                cursor.add(buckets),
+                cursor.add(2 * buckets),
+                cursor.add(3 * buckets),
+            );
+            let mut index = 0;
+            while index + 4 <= len {
+                let b0 = ((extractor.key(&*source.add(index)) & mask) >> shift).to_usize();
+                let b1 = ((extractor.key(&*source.add(index + 1)) & mask) >> shift).to_usize();
+                let b2 = ((extractor.key(&*source.add(index + 2)) & mask) >> shift).to_usize();
+                let b3 = ((extractor.key(&*source.add(index + 3)) & mask) >> shift).to_usize();
+                if E::DIRECT.is_none() {
+                    *bucket_ids.add(index) = b0 as Cursor;
+                    *bucket_ids.add(index + 1) = b1 as Cursor;
+                    *bucket_ids.add(index + 2) = b2 as Cursor;
+                    *bucket_ids.add(index + 3) = b3 as Cursor;
+                }
+                *cursor.add(b0) += 1;
+                *c1.add(b1) += 1;
+                *c2.add(b2) += 1;
+                *c3.add(b3) += 1;
+                index += 4;
             }
-            // SAFETY: the digit mask keeps the index below `buckets`, and no bucket
-            // can hold more than `len <= Cursor::MAX` records.
-            *cursor.add(bucket) += 1;
+            while index < len {
+                let b = ((extractor.key(&*source.add(index)) & mask) >> shift).to_usize();
+                if E::DIRECT.is_none() {
+                    *bucket_ids.add(index) = b as Cursor;
+                }
+                *cursor.add(b) += 1;
+                index += 1;
+            }
+            for slot in 0..buckets {
+                *cursor.add(slot) += *c1.add(slot) + *c2.add(slot) + *c3.add(slot);
+            }
+        } else {
+            core::ptr::write_bytes(cursor, 0, buckets);
+            for index in 0..len {
+                // SAFETY: the caller guarantees `len` initialized records.
+                let key = extractor.key(&*source.add(index));
+                let bucket = ((key & mask) >> shift).to_usize();
+                if E::DIRECT.is_none() {
+                    // SAFETY: the caller supplies len aligned Cursor slots.
+                    *bucket_ids.add(index) = bucket as Cursor;
+                }
+                // SAFETY: the digit mask keeps the index below `buckets`, and no bucket
+                // can hold more than `len <= Cursor::MAX` records.
+                *cursor.add(bucket) += 1;
+            }
         }
         // SAFETY: the caller guarantees `buckets` writable cursor slots.
         let starts = core::slice::from_raw_parts_mut(cursor, buckets);

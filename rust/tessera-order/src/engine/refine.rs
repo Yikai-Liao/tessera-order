@@ -5,9 +5,10 @@
 //! A *node* is a slice larger than the tile budget (64 KiB of records by
 //! default); [`block`] splits it with a stable block partition. A *tile* fits
 //! the budget and is finished by [`tile`] with insertion, a tile-local MSD
-//! partition, or LSD counting passes through scratch. A *digit* ([`Digit`]) is
-//! the window of key bits one pass handles, and a *cursor table* holds one
-//! `u16` position per bucket. `docs/design/engine.md` describes each stage.
+//! partition, or LSD counting passes through scratch. A *digit* ([`Digit`] or
+//! [`PackedDigit`]) is the set of key bits one pass handles, and a *cursor
+//! table* holds one `u16` position per bucket. `docs/design/engine.md`
+//! describes each stage.
 //!
 //! Each tile-local MSD level keeps a cursor table of up to 32 KiB on the
 //! stack. The depth is at most `ceil(key bits / MIN_TILE_DIGIT_BITS)`, 22
@@ -17,7 +18,7 @@
 pub(crate) mod parallel;
 
 mod indices;
-pub(crate) use indices::{argsort, order_by_cached_indices};
+pub(crate) use indices::{argsort, order_cached_indices};
 mod plan;
 #[cfg(test)]
 mod refinement_tests;
@@ -25,7 +26,6 @@ mod spans;
 
 use crate::engine::tile;
 
-use crate::engine::order::scan_varying_bits;
 use crate::engine::thresholds::{TILE_BYTES, insertion_limit};
 use crate::engine::workspace::Workspace;
 use plan::{NodePlan, plan_node};
@@ -36,7 +36,8 @@ use alloc::vec::Vec;
 use crate::engine::block;
 use crate::engine::block::Classify;
 use crate::engine::key::{
-    self, Digit, Direct, Extract, KeyDigit, KeyHalf, Rank, Unsigned, bit_len,
+    self, Digit, Direct, Extract, KeyDigit, KeyHalf, PackedDigit, PackedKey, Rank, Unsigned,
+    bit_len,
 };
 
 /// Positions to finish in the current slice. Movement always completes every band.
@@ -92,6 +93,15 @@ impl Split {
         Self {
             radix: digit.width,
             candidate: varying & !digit.mask::<V>().to_u128(),
+            finished: None,
+        }
+    }
+
+    /// The split a packed varying-bit classification leaves.
+    fn packed(digit: PackedDigit, varying: u128) -> Self {
+        Self {
+            radix: digit.width,
+            candidate: varying & !digit.mask,
             finished: None,
         }
     }
@@ -278,7 +288,7 @@ fn prepare_slice<const INSERTION_PROBE: bool, T, E: Extract<T>>(
 /// Resolves a probed order and candidate-masked variation scan into either
 /// nonzero varying bits (`Ok`) or a confirmed `Ascending`/`Descending` order
 /// (`Err`). Owns the flat-sample confirmation rule shared by in-place
-/// preparation and read-only parallel argsort.
+/// preparation and read-only index ordering.
 #[inline(always)]
 fn resolve_varying<T, E: Extract<T>>(
     records: &[T],
@@ -289,7 +299,7 @@ fn resolve_varying<T, E: Extract<T>>(
     if matches!(sampled, Order::Ascending | Order::Descending { .. }) {
         return Err(sampled);
     }
-    let varying = scan_varying_bits(records, candidate, extractor);
+    let varying = extractor.scan_varying_bits(records, candidate);
     if varying == 0 {
         return Err(Order::Ascending);
     }
@@ -306,27 +316,42 @@ fn resolve_varying<T, E: Extract<T>>(
 /// did.
 ///
 /// A small tile finishes by stable insertion; another tile gets one
-/// swap per four records. A longer input first insertion-sorts one tile of keys in a
-/// local buffer, and scales that window's swap count to the whole input as the
-/// budget for the records.
-/// A window that needs no swaps says nothing about the rest, so the records are
-/// not touched. A pass that runs out of budget leaves `records` a stable
-/// permutation of its input.
+/// swap per four records. Before shifting records or allocating a tile-sized key
+/// buffer, inputs longer than 64 records screen a 64-key stack sample against the
+/// same 1/4 swap ratio so random and skewed inputs reject without heap traffic or
+/// wasted record moves, and multi-tile inputs with a sorted prefix (`sorted_tail`)
+/// confirm the rest of the probe window without allocating.
 fn insertion_probe<T, E: Extract<T>>(
     records: &mut [T],
     extractor: &mut E,
     tile_len: usize,
 ) -> bool {
-    // A failed limited pass on a small leaf would scan varying bits only to
-    // select comparison finishing again. Keep its result unit-returning, so
-    // stable direct insertion discards the unused count inside SIMD dispatch.
+    const HEAD_PROBE_LEN: usize = 64;
     if records.len() <= insertion_limit::<T>().min(tile_len) {
         extractor.finish_insertion(records);
         return true;
     }
     let probe_len = tile_len.max(2).min(records.len());
-    // Bound failed probes without changing the unlimited insertion leaf.
     let probe_budget = probe_len / 4;
+    if probe_len > HEAD_PROBE_LEN {
+        let mut head = [E::Value::from_usize(0); HEAD_PROBE_LEN];
+        for (slot, record) in head.iter_mut().zip(&records[..HEAD_PROBE_LEN]) {
+            *slot = extractor.key(record);
+        }
+        match Direct.insertion_sort(&mut head, HEAD_PROBE_LEN / 4) {
+            None => return false,
+            Some(0)
+                if probe_len < records.len()
+                    && extractor.confirm_ascending(
+                        &records[HEAD_PROBE_LEN..probe_len],
+                        head[HEAD_PROBE_LEN - 1],
+                    ) =>
+            {
+                return false;
+            }
+            Some(_) => {}
+        }
+    }
     if probe_len == records.len() {
         return extractor.insertion_sort(records, probe_budget).is_some();
     }
@@ -438,13 +463,7 @@ fn confirm_order<T, E: Extract<T>>(records: &[T], extractor: &mut E) -> Order {
         // endpoints. Equal endpoints require a constant middle.
         let last = extractor.key(last);
         if current == last {
-            let anchor = current.to_u128();
-            return if middle.chunks(64).all(|block| {
-                block
-                    .iter()
-                    .fold(0, |diff, r| diff | (extractor.key(r).to_u128() ^ anchor))
-                    == 0
-            }) {
+            return if extractor.confirm_equal(middle, current) {
                 Order::Ascending
             } else {
                 Order::Unsorted
@@ -452,24 +471,19 @@ fn confirm_order<T, E: Extract<T>>(records: &[T], extractor: &mut E) -> Order {
         }
         ascending = current < last;
     }
+    let tail = tail.as_slice();
     if ascending {
         // The prefix is already encoded and checked; scan only the remaining suffix.
-        let tail = tail.as_slice();
         return if extractor.confirm_ascending(tail, current) {
             Order::Ascending
         } else {
             Order::Unsorted
         };
     }
-    for record in tail {
-        let after = extractor.key(record);
-        if current < after {
-            return Order::Unsorted;
-        }
-        strict &= current != after;
-        current = after;
+    match extractor.confirm_descending(tail, current, strict) {
+        Some(strict) => Order::Descending { strict },
+        None => Order::Unsorted,
     }
-    Order::Descending { strict }
 }
 
 /// Finishes a strictly descending array: every key is distinct, so one
@@ -597,6 +611,18 @@ impl<T, E: Extract<T>> Sorter<'_, T, E> {
                     records,
                     KeyDigit::new(&mut *self.extractor, digit.shift),
                     |digit| &mut *digit.extractor,
+                    self.scratch,
+                    self.tile_len,
+                    required,
+                );
+                (ends, split)
+            }
+            NodePlan::Packed(digit) => {
+                let split = Split::packed(digit, varying);
+                let ends = split.partition(
+                    records,
+                    PackedKey::new(&mut *self.extractor, digit),
+                    |packed| &mut *packed.extractor,
                     self.scratch,
                     self.tile_len,
                     required,
@@ -811,10 +837,7 @@ mod tests {
 
     #[test]
     fn variation_stays_within_candidate() {
-        assert_eq!(
-            scan_varying_bits(&[0u64, u64::MAX], 0xff, &mut Direct),
-            0xff
-        );
+        assert_eq!(Direct.scan_varying_bits(&[0u64, u64::MAX], 0xff), 0xff);
     }
 
     #[test]
@@ -827,12 +850,12 @@ mod tests {
                     .iter()
                     .fold(0, |bits, key| bits | (key ^ records[0]));
                 assert_eq!(
-                    scan_varying_bits(&records, candidate, &mut Direct),
+                    Direct.scan_varying_bits(&records, candidate),
                     expected & candidate
                 );
             }
             let narrow = alloc::vec![17u8; len];
-            assert_eq!(scan_varying_bits(&narrow, u8::MAX as u128, &mut Direct), 0);
+            assert_eq!(Direct.scan_varying_bits(&narrow, u8::MAX as u128), 0);
         }
     }
 
@@ -971,7 +994,7 @@ mod tests {
                 calls += 1;
                 *k
             });
-            assert_eq!(scan_varying_bits(&keys, mask, &mut ext), mask);
+            assert_eq!(ext.scan_varying_bits(&keys, mask), mask);
             assert!(calls < keys.len(), "read all {calls} records");
         }
         assert_early_stop(false, &[true]);

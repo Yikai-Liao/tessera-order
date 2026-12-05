@@ -4,7 +4,7 @@
 //! The executor receives a complete decision, not sample layout or cost-model steps.
 
 use crate::engine::block;
-use crate::engine::key::{Digit, Extract, Unsigned, bit_len};
+use crate::engine::key::{Digit, Extract, PackedDigit, Unsigned, bit_len};
 
 /// Initial split width; also the block engine's tuned width.
 const SPLIT_BITS: usize = 8;
@@ -62,98 +62,142 @@ impl<V: Unsigned> KeySample<V> {
     }
 
     /// Counts occupied top-digit buckets without a radix-sized bitmap.
-    /// Above this digit keys are constant, so sorted sample projections are ordered.
-    /// Inconsistent extractors may overestimate occupancy; no safety relies on it.
-    fn top_digit_occupancy(&self, digit: Digit) -> usize {
-        let mask = digit.mask::<V>();
+    /// Above and between the selected varying bits keys are constant, so sorted
+    /// sample projections remain monotonically ordered.
+    fn top_digit_occupancy(&self, digit: PackedDigit) -> usize {
         self.keys[..self.len]
-            .chunk_by(|a, b| (*a & mask) == (*b & mask))
+            .chunk_by(|a, b| digit.extract(*a) == digit.extract(*b))
             .count()
     }
 }
 
-/// Chooses an initial width targeting half-tile children, then widens if needed.
+/// Chooses an initial width over actual varying bits targeting half-tile
+/// children, then widens concentrated distributions while floor scratch stays
+/// within four times the input size (preventing 4,096-bucket L2 thrash on
+/// medium 64k nodes while allowing 1,024-bucket one-pass splits on signed floats).
 fn choose_split_digit<V: Unsigned>(
     len: usize,
-    top: usize,
+    record_bytes: usize,
     varying: u128,
     tile_len: usize,
     sample: &KeySample<V>,
-) -> Digit {
+) -> PackedDigit {
+    let total_bits = varying.count_ones() as usize;
     let tile_records = tile_len.max(64);
     let target = (tile_records / 2).max(1);
     let children = (len / target).max(2);
     let bits = (children - 1).ilog2() + 1;
     // Wider fan-out increased page/TLB pressure in the 10M measurements.
-    let mut width = (bits as usize).clamp(3, SPLIT_BITS).min(top).max(1);
+    let mut width = (bits as usize).clamp(3, SPLIT_BITS).min(total_bits).max(1);
+    let floors = block::block_floors(record_bytes);
 
-    // Widen a concentrated top window until a quarter of its buckets are sampled.
-    while width < top && width + 2 <= MAX_SPLIT_BITS {
-        // At larger widths the sample cannot fill a quarter of the buckets.
-        if (1usize << width) <= 4 * sample.len {
-            let probe = Digit {
-                shift: top - width,
-                width,
-            };
-
-            if sample.top_digit_occupancy(probe) * 4 >= 1usize << width {
-                break;
-            }
+    // Widen a concentrated top digit until sampled occupancy meets the child
+    // target or a quarter of the buckets, keeping `2 * 2^wider * floors <= 4 * len`.
+    while width < total_bits && width + 2 <= MAX_SPLIT_BITS {
+        let wider = (width + 2).min(total_bits);
+        if (1usize << wider).saturating_mul(floors) > 2usize.saturating_mul(len) {
+            break;
         }
-        // Clamp to the highest varying bit, or `top - width` underflows: a
-        // 9-bit node would widen to 10 bits.
-        let wider = (width + 2).min(top);
-        // Bits no key varies in cannot occupy another bucket.
-        let added = ((1u128 << (wider - width)) - 1) << (top - wider);
-        if varying & added == 0 {
+        let probe = PackedDigit::top_bits(varying, width);
+        let occ = sample.top_digit_occupancy(probe);
+        if occ >= children || occ * 4 >= (1usize << width) {
+            break;
+        }
+        if (1usize << width) > 4 * sample.len && occ * 2 >= sample.len {
             break;
         }
         width = wider;
     }
-    Digit {
-        shift: top - width,
-        width,
-    }
+    PackedDigit::top_bits(varying, width)
 }
 
 /// Returns the two runs the top varying bit already holds, as the end of the
 /// first run and whether it holds the bit.
 ///
-/// A node is two runs when it reads `0*1*` or `1*0*` in that bit; the second
-/// form is one rotation away from the first. Any other arrangement answers at
-/// the first record that breaks the pattern, which unordered inputs reach
-/// within a pair or two.
+/// Unordered inputs reject within the first few records; long ordered prefixes
+/// (`sorted_tail`, `bimodal`) scan 64 native keys per branch without
+/// re-evaluating keys.
 fn two_runs<T, E: Extract<T>>(
     records: &[T],
-    bit: u128,
+    bit_pos: usize,
     extractor: &mut E,
 ) -> Option<(usize, bool)> {
-    let mut holds = records
-        .iter()
-        .map(|record| extractor.key(record).to_u128() & bit != 0);
-    let first = holds.next()?;
-    // The record that breaks the first run starts the second one.
-    let boundary = 1 + holds.position(|held| held != first)?;
-    holds.all(|held| held != first).then_some((boundary, first))
+    if records.is_empty() {
+        return None;
+    }
+    let bit = E::Value::from_usize(1) << E::Value::from_usize(bit_pos);
+    let zero = E::Value::from_usize(0);
+    let first = (extractor.key(&records[0]) & bit) != zero;
+    let early = records.len().min(8);
+    let mut boundary = None;
+    for (idx, record) in records[1..early].iter().enumerate() {
+        if ((extractor.key(record) & bit) != zero) != first {
+            boundary = Some(1 + idx);
+            break;
+        }
+    }
+    let mut pos = if let Some(b) = boundary { b + 1 } else { early };
+    if boundary.is_none() {
+        while pos < records.len() {
+            let end = (pos + 64).min(records.len());
+            let mut mask64 = 0u64;
+            for (j, record) in records[pos..end].iter().enumerate() {
+                let held = (extractor.key(record) & bit) != zero;
+                mask64 |= u64::from(held != first) << j;
+            }
+            if mask64 != 0 {
+                let off = mask64.trailing_zeros() as usize;
+                let rem = end - pos - off;
+                if (mask64 >> off) != (u64::MAX >> (64 - rem)) {
+                    return None;
+                }
+                boundary = Some(pos + off);
+                pos = end;
+                break;
+            }
+            pos = end;
+        }
+    }
+    let boundary = boundary?;
+    while pos < records.len() {
+        let end = (pos + 64).min(records.len());
+        let mut wrong = 0u64;
+        for (j, record) in records[pos..end].iter().enumerate() {
+            let held = (extractor.key(record) & bit) != zero;
+            wrong |= u64::from(held == first) << j;
+        }
+        if wrong != 0 {
+            return None;
+        }
+        pos = end;
+    }
+    Some((boundary, first))
 }
 
 /// A node's partition decision, consumed by either execution path.
-/// Sampling and ordered-run recognition belong here, not in the scheduler.
+/// Contiguous windows keep the lean [`Digit`] classifier; gapped or sparse bit
+/// sets use [`PackedDigit`].
 pub(super) enum NodePlan<V> {
     Equal(V),
     Runs { boundary: usize, set: bool },
     Digit(Digit),
+    Packed(PackedDigit),
 }
 
-/// One digit that covers every remaining difference leaves finished
-/// buckets, so no sample or run check can select a cheaper partition.
-pub(super) fn complete_digit(varying: u128) -> Option<Digit> {
-    let low = varying.trailing_zeros() as usize;
-    let span = bit_len(varying) - low;
-    (span <= SPLIT_BITS).then_some(Digit {
-        shift: low,
-        width: span,
-    })
+impl<V> NodePlan<V> {
+    fn from_packed(packed: PackedDigit) -> Self {
+        match packed.as_window() {
+            Some(digit) => Self::Digit(digit),
+            None => Self::Packed(packed),
+        }
+    }
+}
+
+/// One digit that covers every remaining difference leaves finished buckets,
+/// so no sample or run check can select a cheaper partition.
+pub(super) fn complete_digit(varying: u128) -> Option<PackedDigit> {
+    (varying != 0 && (varying.count_ones() as usize) <= SPLIT_BITS)
+        .then(|| PackedDigit::from_mask(varying))
 }
 
 /// Chooses a partition for a nonconstant node larger than its tile budget.
@@ -163,21 +207,26 @@ pub(super) fn plan_node<T, E: Extract<T>>(
     tile_len: usize,
     extractor: &mut E,
 ) -> NodePlan<E::Value> {
-    if let Some(digit) = complete_digit(varying) {
-        return NodePlan::Digit(digit);
+    if let Some(packed) = complete_digit(varying) {
+        return NodePlan::from_packed(packed);
     }
     let sample = (records.len() >= 4 * tile_len).then(|| KeySample::collect(records, extractor));
     if let Some(equal) = sample.as_ref().and_then(KeySample::mode) {
         return NodePlan::Equal(equal);
     }
     let top = bit_len(varying);
-    if let Some((boundary, set)) = two_runs(records, 1u128 << (top - 1), extractor) {
+    if let Some((boundary, set)) = two_runs(records, top - 1, extractor) {
         NodePlan::Runs { boundary, set }
     } else {
         let sample = sample.unwrap_or_else(|| KeySample::collect(records, extractor));
-        NodePlan::Digit(choose_split_digit(
+        if records.len() >= 2 * tile_len
+            && let Some(equal) = sample.mode()
+        {
+            return NodePlan::Equal(equal);
+        }
+        NodePlan::from_packed(choose_split_digit(
             records.len(),
-            top,
+            core::mem::size_of::<T>(),
             varying,
             tile_len,
             &sample,
@@ -212,7 +261,10 @@ mod tests {
                     .collect();
                 buckets.sort_unstable();
                 buckets.dedup();
-                assert_eq!(sample.top_digit_occupancy(digit), buckets.len());
+                assert_eq!(
+                    sample.top_digit_occupancy(PackedDigit::from_mask(digit.mask::<u128>())),
+                    buckets.len()
+                );
             }
         }
     }
@@ -224,16 +276,16 @@ mod tests {
         let records: Vec<u64> = (0..65536).collect();
         let sample = KeySample::collect(&records, &mut Direct);
         assert_eq!(
-            choose_split_digit(records.len(), 16, 0xffff, 512, &sample).width,
+            choose_split_digit(records.len(), 8, 0xffff, 512, &sample).width,
             8
         );
     }
 
     #[test]
-    fn concentrated_windows_do_not_widen_over_constant_bits() {
-        // Two clusters 2^63 apart, each uniform over 2^40 keys: every window
-        // below the top bit up to bit 40 holds the same two values, so a wider
-        // digit adds empty buckets, and with them block scratch, but no split.
+    fn concentrated_windows_pack_varying_bits_without_empty_buckets() {
+        // Two clusters 2^63 apart, each uniform over 2^40 keys: packing the top
+        // varying bits skips the 23 constant bits between bit 63 and bit 39 so
+        // an 8-bit split populates all 256 buckets without widening.
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
         let records: Vec<u64> = (0..65536)
             .map(|_| {
@@ -245,9 +297,8 @@ mod tests {
             .collect();
         let varying = (1u128 << 63) | ((1 << 40) - 1);
         let sample = KeySample::collect(&records, &mut Direct);
-        assert_eq!(
-            choose_split_digit(records.len(), 64, varying, 512, &sample).width,
-            8
-        );
+        let chosen = choose_split_digit(records.len(), 8, varying, 512, &sample);
+        assert_eq!(chosen.width, 8);
+        assert_eq!(chosen.mask, (1u128 << 63) | (0x7fu128 << 33));
     }
 }

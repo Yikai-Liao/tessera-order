@@ -89,6 +89,12 @@ const BLOCK_SCALE: usize = 2;
 /// handful of records per block.
 const BLOCK_RECORDS_FLOOR: usize = 32;
 
+/// Minimum records per physical block from the byte and record floors.
+#[inline]
+pub(crate) fn block_floors(record_bytes: usize) -> usize {
+    (BLOCK_BYTES_FLOOR / record_bytes.max(1)).max(BLOCK_RECORDS_FLOOR)
+}
+
 /// Block size in records for `buckets` scratch buckets and `directory_bytes`
 /// of live metadata per full input block.
 ///
@@ -113,7 +119,7 @@ pub(super) fn block_size(
     directory_bytes: usize,
 ) -> usize {
     let balanced = balanced_size(len, record_bytes, buckets, directory_bytes);
-    let floors = (BLOCK_BYTES_FLOOR / record_bytes).max(BLOCK_RECORDS_FLOOR);
+    let floors = block_floors(record_bytes);
     balanced.saturating_mul(BLOCK_SCALE).max(floors).max(1)
 }
 
@@ -306,6 +312,82 @@ impl<T> Buffers<T> {
     }
 }
 
+/// Pass setup and completion need state that scatter does not. Passing
+/// `buckets` and `refill` as separate exclusive references also gives LLVM
+/// `noalias` guarantees across raw record copies into output blocks.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn scatter_loop<T, C, F: FnMut(&mut C, &T) -> usize>(
+    input_ptr: *mut T,
+    input_len: usize,
+    block_size: usize,
+    first_offset: usize,
+    buckets: &mut [BucketWriter<T>],
+    refill: &mut Refill<'_, T>,
+    mut state: C,
+    mut classify: F,
+) -> C {
+    debug_assert!(buckets.len().is_power_of_two());
+    let last_bucket = buckets.len() - 1;
+    let mut begin = first_offset;
+    while refill.position.input * block_size < input_len {
+        let input = refill.position.input;
+        let begin_record = input * block_size;
+        // SAFETY: this block's unread records still occupy their original
+        // input range. Only fully read input blocks can become outputs.
+        let source = unsafe { input_ptr.add(begin_record) };
+        let length = block_size.min(input_len - begin_record);
+        let mut write = |offset: usize| {
+            // SAFETY: only the initialized, unread suffix is read. Blocks
+            // become output only after all of their input records are read.
+            // Borrow the actual live record. Never materialize a second T:
+            // it may own a String, Box, Rc, or other non-Copy payload.
+            // This borrow ends before the bitwise move below.
+            let b = classify(&mut state, unsafe { &*source.add(offset) }) & last_bucket;
+            // SAFETY: there is one writer per bucket and the bucket count
+            // is a power of two, so the mask keeps the index in bounds;
+            // the check would otherwise run once per record in the hot loop.
+            let bucket = unsafe { buckets.get_unchecked_mut(b) };
+            let next = bucket.next;
+            let end = bucket.end;
+            // SAFETY: next is an unused cell of a reserved output block;
+            // source and destination may overlap, so use ptr::copy.
+            let next = unsafe {
+                ptr::copy(source.add(offset), next, 1);
+                next.add(1)
+            };
+            bucket.next = next;
+            trace::emit(|| Event::Scatter {
+                input: begin_record + offset,
+                bucket: b,
+                physical: refill.writer_physical[b] as usize,
+                // SAFETY: both cursors delimit the same reserved block.
+                slot: block_size - unsafe { end.offset_from(next) } as usize - 1,
+            });
+            if next == end {
+                *bucket = refill.next_block(b);
+            }
+        };
+        // Four records per bucket-cursor reload. Measured cheaper than one
+        // record at a time on 8 byte records; the size scaling keeps the
+        // reload amortization for wider records without spilling cursors.
+        let group =
+            (4 * core::mem::size_of::<usize>() / core::mem::size_of::<T>().max(1)).clamp(1, 4);
+        let complete = begin + (length - begin) / group * group;
+        for start in (begin..complete).step_by(group) {
+            for offset in 0..group {
+                write(start + offset);
+            }
+        }
+        for offset in complete..length {
+            write(offset);
+        }
+        refill.position.input += 1;
+        begin = 0;
+    }
+    state
+}
+
 /// The state of one block partition over an input slice.
 ///
 /// Scatter reads contiguous input and links each bucket's output blocks.
@@ -468,88 +550,31 @@ impl<'a, 'w, T> Partition<'a, 'w, T> {
         }
     }
 
-    // Pass setup and completion need state that scatter does not.
-    // Keep their optimization regions separate so that state does not force
-    // digit masks and bucket cursors out of registers in the hot loop.
-    #[inline(never)]
     fn scatter<C, F: FnMut(&mut C, &T) -> usize>(
         &mut self,
         first_offset: usize,
-        mut state: C,
-        mut classify: F,
+        state: C,
+        classify: F,
     ) -> C {
-        let input_ptr = self.input;
-        let input_len = self.input_len;
-        let block_size = self.block_size;
-        let buckets = self.buffers.writers.as_mut_slice();
         let mut refill = Refill {
-            input: input_ptr,
-            block_size,
+            input: self.input,
+            block_size: self.block_size,
             scratch_blocks: self.scratch_blocks,
             full_blocks: self.block_count - self.scratch_blocks,
             position: &mut self.position,
             block_links: self.buffers.block_links.as_mut_slice(),
             writer_physical: self.buffers.writer_physical.as_mut_slice(),
         };
-        debug_assert!(buckets.len().is_power_of_two());
-        let last_bucket = buckets.len() - 1;
-        let mut begin = first_offset;
-        while refill.position.input * block_size < input_len {
-            let input = refill.position.input;
-            let begin_record = input * block_size;
-            // SAFETY: this block's unread records still occupy their original
-            // input range. Only fully read input blocks can become outputs.
-            let source = unsafe { input_ptr.add(begin_record) };
-            let length = block_size.min(input_len - begin_record);
-            let mut write = |offset: usize| {
-                // SAFETY: only the initialized, unread suffix is read. Blocks
-                // become output only after all of their input records are read.
-                // Borrow the actual live record. Never materialize a second T:
-                // it may own a String, Box, Rc, or other non-Copy payload.
-                // This borrow ends before the bitwise move below.
-                let b = classify(&mut state, unsafe { &*source.add(offset) }) & last_bucket;
-                // SAFETY: there is one writer per bucket and the bucket count
-                // is a power of two, so the mask keeps the index in bounds;
-                // the check would otherwise run once per record in the hot loop.
-                let bucket = unsafe { buckets.get_unchecked_mut(b) };
-                let next = bucket.next;
-                let end = bucket.end;
-                // SAFETY: next is an unused cell of a reserved output block;
-                // source and destination may overlap, so use ptr::copy.
-                let next = unsafe {
-                    ptr::copy(source.add(offset), next, 1);
-                    next.add(1)
-                };
-                bucket.next = next;
-                trace::emit(|| Event::Scatter {
-                    input: begin_record + offset,
-                    bucket: b,
-                    physical: refill.writer_physical[b] as usize,
-                    // SAFETY: both cursors delimit the same reserved block.
-                    slot: block_size - unsafe { end.offset_from(next) } as usize - 1,
-                });
-                if next == end {
-                    *bucket = refill.next_block(b);
-                }
-            };
-            // Four records per bucket-cursor reload. Measured cheaper than one
-            // record at a time on 8 byte records; the size scaling keeps the
-            // reload amortization for wider records without spilling cursors.
-            let group =
-                (4 * core::mem::size_of::<usize>() / core::mem::size_of::<T>().max(1)).clamp(1, 4);
-            let complete = begin + (length - begin) / group * group;
-            for start in (begin..complete).step_by(group) {
-                for offset in 0..group {
-                    write(start + offset);
-                }
-            }
-            for offset in complete..length {
-                write(offset);
-            }
-            refill.position.input += 1;
-            begin = 0;
-        }
-        state
+        scatter_loop(
+            self.input,
+            self.input_len,
+            self.block_size,
+            first_offset,
+            self.buffers.writers.as_mut_slice(),
+            &mut refill,
+            state,
+            classify,
+        )
     }
 }
 

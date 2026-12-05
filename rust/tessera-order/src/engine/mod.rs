@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Complete ordering and distribution operations for the algorithm layer.
+//! Complete ordering operations for the algorithm layer.
 //!
-//! Callers sort a slice, place one ranked record or distribute cached digits.
-//! The engine owns planning, scratch, stable movement and restoration: each
-//! operation returns or unwinds with every record back in its slice.
+//! Callers choose an extractor (`Direct` or `ByKey`) and invoke one of the
+//! engine's complete ordering entry points. The engine owns planning, scratch,
+//! stable movement and restoration: each operation returns or unwinds with
+//! every record back in its slice.
 
 mod block;
 mod distribution;
@@ -25,8 +26,8 @@ pub use key::RadixKey;
 #[cfg(feature = "trace")]
 pub use trace::{Event, partition as trace_partition, plan_tile, top_window};
 
-pub(crate) use distribution::{MAX_PARTITION_BUCKETS, distribute};
-pub(crate) use key::{ByKey, Direct, Unsigned, bit_len};
+pub(crate) use distribution::sort_cached;
+pub(crate) use key::{ByKey, Direct};
 #[cfg(feature = "rayon")]
 pub(crate) use refine::parallel::{argsort as par_argsort, sort as par_sort};
-pub(crate) use refine::{argsort, order_by_cached_indices, select_nth, sort};
+pub(crate) use refine::{argsort, select_nth, sort};

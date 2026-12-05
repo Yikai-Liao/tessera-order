@@ -27,10 +27,10 @@ pub(in crate::engine) fn top_window(remaining: u128, width: usize) -> (Digit, u1
 
 /// Finishes in one or two flat passes, otherwise partitions the highest digit.
 /// Two-pass plans minimize table slots by checking at most `width` split points;
-/// when direct-key SIMD MSD finishing is available and one top digit already
-/// provides at least one bucket per record with fewer table slots than the
-/// two-pass split, prefer that single MSD pass. Longer plans inspect actual
-/// children instead of predicting their work.
+/// when direct-key SIMD MSD finishing is available and one top digit's varying
+/// bits already provide at least one bucket per record with fewer table slots
+/// than the two-pass split, prefer that single MSD pass. Longer plans inspect
+/// actual children instead of predicting their work.
 pub(in crate::engine) fn plan_digits(
     varying: u128,
     width: usize,
@@ -63,7 +63,8 @@ pub(in crate::engine) fn plan_digits(
         }
     }
     let msd_slots = 1usize << high.width;
-    if simd_msd && msd_slots >= len && slots > msd_slots {
+    let msd_varying = 1usize << ((varying & window).count_ones() as usize);
+    if simd_msd && msd_varying >= len && slots > msd_slots {
         return TilePlan::Msd(high);
     }
     TilePlan::Lsd { digits, passes: 2 }
@@ -71,7 +72,7 @@ pub(in crate::engine) fn plan_digits(
 
 /// Chooses the widest cursor table that fits beside the tile, capped by
 /// record count to avoid clearing mostly empty buckets on wide records.
-fn tile_digit_bits(len: usize, record_bytes: usize) -> usize {
+pub(in crate::engine) fn tile_digit_bits(len: usize, record_bytes: usize) -> usize {
     let tile_bytes = len.saturating_mul(record_bytes);
     // The widest table that still fits beside the records.
     let widest = (tile_bytes / core::mem::size_of::<Cursor>()).max(1).ilog2() as usize;

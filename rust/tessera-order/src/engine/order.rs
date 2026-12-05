@@ -31,29 +31,26 @@ pub(crate) fn scan_varying_bits<T, E: Extract<T>>(
     candidate: u128,
     extractor: &mut E,
 ) -> u128 {
-    if candidate == 0 {
+    if candidate == 0 || records.len() < 2 {
         return 0;
     }
     let first = extractor.key(&records[0]);
-    let (mut union, mut intersection) = (first, first);
+    let mut varying = E::Value::from_usize(0);
     let mut index = 1;
     let mut batch = 64;
     while index < records.len() {
         let end = index + batch.min(records.len() - index);
         for record in &records[index..end] {
-            let key = extractor.key(record);
-            union |= key;
-            intersection = intersection & key;
+            varying |= extractor.key(record) ^ first;
         }
-        let seen = union.to_u128() ^ intersection.to_u128();
-        if seen & candidate == candidate {
+        if varying.to_u128() & candidate == candidate {
             break;
         }
         index = end;
         // Early witnesses stay cheap; long scans get vectorizable stretches.
         batch = batch.saturating_mul(2);
     }
-    (union.to_u128() ^ intersection.to_u128()) & candidate
+    varying.to_u128() & candidate
 }
 
 /// Holds a moved-out record while insertion shifts predecessors right,
@@ -181,6 +178,55 @@ pub(crate) fn confirm_ascending<T, E: Extract<T>>(
             (before <= after).then_some(after)
         })
         .is_some()
+}
+
+/// Confirms non-increasing keys after `previous`, tracking whether every pair is strict.
+#[inline]
+pub(crate) fn confirm_descending<T, E: Extract<T>>(
+    records: &[T],
+    extractor: &mut E,
+    mut previous: E::Value,
+    mut strict: bool,
+) -> Option<bool> {
+    let (chunks, tail) = records.as_chunks::<4>();
+    for chunk in chunks {
+        let mut ordered = true;
+        for record in chunk {
+            let current = extractor.key(record);
+            ordered &= previous >= current;
+            strict &= previous != current;
+            previous = current;
+        }
+        if !ordered {
+            return None;
+        }
+    }
+    for record in tail {
+        let current = extractor.key(record);
+        if previous < current {
+            return None;
+        }
+        strict &= previous != current;
+        previous = current;
+    }
+    Some(strict)
+}
+
+/// Confirms that every record in `records` encodes to `anchor`.
+#[inline]
+pub(crate) fn confirm_equal<T, E: Extract<T>>(
+    records: &[T],
+    extractor: &mut E,
+    anchor: E::Value,
+) -> bool {
+    let zero = E::Value::from_usize(0);
+    records.chunks(64).all(|block| {
+        let mut diff = zero;
+        for record in block {
+            diff |= extractor.key(record) ^ anchor;
+        }
+        diff == zero
+    })
 }
 
 #[cfg(test)]

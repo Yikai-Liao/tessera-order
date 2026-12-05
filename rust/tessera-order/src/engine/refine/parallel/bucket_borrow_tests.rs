@@ -11,18 +11,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 fn sort_group<T: Send, E: Extract<T> + Clone + Send>(records: &mut [T], extractor: E) {
     let mut scratch = Workspace::new();
     let mut child_scratch = Workspace::new();
-    let mut visit = |_: usize,
-                     _: core::ops::Range<usize>,
-                     bucket: &mut [T],
-                     digit: &mut KeyDigit<E, E::Value>| {
-        let required = Requirement::All;
-        Sorter::<T, E> {
-            scratch: &mut child_scratch,
-            extractor: &mut digit.extractor,
-            tile_len: tile_capacity::<T>(TILE_BYTES),
-        }
-        .sort_child(bucket, 3, required);
-    };
+    let mut visit =
+        |_: usize, _: core::ops::Range<usize>, bucket: &mut [T], digit: &mut KeyDigit<E>| {
+            let required = Requirement::All;
+            Sorter::<T, E> {
+                scratch: &mut child_scratch,
+                extractor: &mut digit.extractor,
+                tile_len: tile_capacity::<T>(TILE_BYTES),
+            }
+            .sort_child(bucket, 3, required);
+        };
     let digit = KeyDigit::new(extractor, 2);
     block::partition(records, 1, digit, &mut scratch.block, &mut visit);
 }
@@ -319,13 +317,13 @@ fn parallel_preparation_preserves_order_ties_and_send_only() {
 
         let mut asc = mk(&|i| i as u64);
         assert!(matches!(
-            confirm_order_parallel(&mut asc, &mut ext),
+            confirm_order_parallel(&mut asc[..], &mut ext),
             Order::Ascending
         ));
 
         let mut strict_desc = mk(&|i| (len - i) as u64);
         assert!(matches!(
-            confirm_order_parallel(&mut strict_desc, &mut ext),
+            confirm_order_parallel(&mut strict_desc[..], &mut ext),
             Order::Descending { strict: true }
         ));
         assert_eq!(
@@ -346,7 +344,7 @@ fn parallel_preparation_preserves_order_ties_and_send_only() {
 
         let mut tied_desc = mk(&|i| ((len - i) / 2) as u64);
         assert!(matches!(
-            confirm_order_parallel(&mut tied_desc, &mut ext),
+            confirm_order_parallel(&mut tied_desc[..], &mut ext),
             Order::Descending { strict: false }
         ));
 
@@ -358,7 +356,7 @@ fn parallel_preparation_preserves_order_ties_and_send_only() {
             (len - rank) as u64
         });
         assert!(matches!(
-            confirm_order_parallel(&mut seam_tie, &mut ext),
+            confirm_order_parallel(&mut seam_tie[..], &mut ext),
             Order::Descending { strict: false }
         ));
         assert_eq!(
@@ -376,14 +374,11 @@ fn parallel_preparation_preserves_order_ties_and_send_only() {
 
         let mut constant = mk(&|_| 42);
         assert!(matches!(
-            confirm_order_parallel(&mut constant, &mut ext),
+            confirm_order_parallel(&mut constant[..], &mut ext),
             Order::Ascending
         ));
         assert_eq!(
-            scan_varying_waves(&mut constant, u128::from(u64::MAX), ext.clone(), |e, r| {
-                e.key(r)
-            })
-            .0,
+            scan_varying_parallel(&mut constant[..], u128::from(u64::MAX), &ext).0,
             0
         );
 
@@ -422,28 +417,28 @@ fn parallel_preparation_preserves_order_ties_and_send_only() {
         let mut prefix_inv = mk(&|i| i as u64);
         prefix_inv.swap(0, 1);
         assert!(matches!(
-            confirm_order_parallel(&mut prefix_inv, &mut ext),
+            confirm_order_parallel(&mut prefix_inv[..], &mut ext),
             Order::Unsorted
         ));
 
         let mut seam_inv = mk(&|i| i as u64);
         seam_inv[mid].0.set(0);
         assert!(matches!(
-            confirm_order_parallel(&mut seam_inv, &mut ext),
+            confirm_order_parallel(&mut seam_inv[..], &mut ext),
             Order::Unsorted
         ));
 
         // Late witness past the initial probe and first wave.
         let mut late = mk(&|_| 0x100);
         late[len - 1].0.set(0x105);
-        let (varying, scanned) = scan_varying_waves(&mut late, 0xff, ext.clone(), |e, r| e.key(r));
+        let (varying, scanned) = scan_varying_parallel(&mut late[..], 0xff, &ext);
         assert_eq!(varying, 0x5);
         assert_eq!(scanned, len);
 
         // Early exit stops before scanning the full slice without pinning probe length.
         let mut early = mk(&|_| 0);
         early[1].0.set(0xff);
-        let (varying, scanned) = scan_varying_waves(&mut early, 0xff, ext.clone(), |e, r| e.key(r));
+        let (varying, scanned) = scan_varying_parallel(&mut early[..], 0xff, &ext);
         assert_eq!(varying, 0xff);
         assert!(scanned >= 2 && scanned < len);
     });

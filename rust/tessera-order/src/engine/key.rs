@@ -4,14 +4,15 @@
 //!
 //! [`RadixKey`] maps each supported key to an unsigned integer whose order is
 //! the key order. [`Extract`] computes that integer for a record, either from a
-//! user key function ([`ByKey`]) or from the record itself ([`Direct`]), and
-//! selects the scan an insertion pass uses.
+//! user key function ([`ByKey`]), from a deterministic packed word
+//! ([`PrefixWord`]), or from the record itself ([`Direct`]), and selects the
+//! scans and leaf finishers an ordering pass uses.
 
 use crate::engine::block::Classify;
 use crate::engine::portable_simd::SimdKey;
 use core::cmp::Reverse;
 use core::num::NonZero;
-use core::ops::{BitAnd, BitOrAssign, Not, Shl, Shr};
+use core::ops::{BitAnd, BitOrAssign, BitXor, Not, Shl, Shr};
 use fearless_simd::Simd;
 
 /// A key type that Tessera can sort by.
@@ -142,6 +143,7 @@ pub trait Unsigned:
     + Ord
     + BitAnd<Output = Self>
     + BitOrAssign
+    + BitXor<Output = Self>
     + Shl<Output = Self>
     + Shr<Output = Self>
     + Not<Output = Self>
@@ -151,6 +153,7 @@ pub trait Unsigned:
     fn from_u128(value: u128) -> Self;
     fn to_usize(self) -> usize;
     fn to_u128(self) -> u128;
+    fn wrapping_shr_u32(self, shift: u32) -> Self;
 }
 
 macro_rules! unsigned {
@@ -161,6 +164,7 @@ macro_rules! unsigned {
             #[inline] fn from_u128(value: u128) -> Self { value as Self }
             #[inline] fn to_usize(self) -> usize { self as usize }
             #[inline] fn to_u128(self) -> u128 { self as u128 }
+            #[inline] fn wrapping_shr_u32(self, shift: u32) -> Self { self.wrapping_shr(shift) }
         }
         impl RadixKey for $ty {
             type Encoded = Self;
@@ -385,41 +389,50 @@ const SMALL_WINDOW_BITS: usize = 8;
 /// Buckets such a window can hold.
 const SMALL_WINDOW_BUCKETS: usize = 1 << SMALL_WINDOW_BITS;
 
-/// Computes the encoded key of a record.
+/// Computes the encoded key of a record and owns its scan and leaf primitives.
 ///
-/// `ByKey` calls a user key function, `Direct` encodes the record itself, and
+/// `ByKey` calls a user key function, `PrefixWord` extracts a deterministic
+/// packed prefix from an index word, `Direct` encodes the record itself, and
 /// `KeyHalf` narrows another extractor to one 64-bit half of a 128-bit key.
 ///
 /// # Safety
 ///
-/// If `DIRECT` is present, `T` must be a sealed [`RadixKey`] type and `key`
-/// must be its deterministic, panic-free encoded-key projection starting at
-/// [`DirectKeys::shift`]. Tile scatter may recompute that projection after
-/// ownership transfer has started. The counting functions must operate on the
-/// complete record encoding and preserve its bits outside the requested window.
-/// A projection need not identify the complete record: counting callers must
-/// establish that all complete encodings agree outside the translated window.
+/// - If [`Self::DETERMINISTIC`] is `true`, `key` must be deterministic and
+///   panic-free for every record value so tile scatter may recompute
+///   classifications without caching bucket IDs after ownership transfer starts.
+/// - If [`Self::DIRECT`] is present, [`Self::DETERMINISTIC`] must be `true`,
+///   `T` must be a sealed [`RadixKey`] type, and `key` must be its encoded-key
+///   projection starting at [`DirectKeys::shift`]. The counting function must
+///   operate on the complete record encoding and preserve its bits outside the
+///   requested window; counting callers establish agreement outside that window.
 pub(crate) unsafe trait Extract<T> {
-    /// Present only for sealed native-key records, including narrowed keys.
-    /// This one capability lets tiles recompute classification and lets a
-    /// window covering all full-record variation finish by counting/refilling.
-    /// User callbacks keep the default: their keys do not identify payloads.
+    /// Whether `key` is deterministic and panic-free, allowing uncached scatter.
+    const DETERMINISTIC: bool = Self::DIRECT.is_some();
+
+    /// Present only for sealed native-key records, where equal encodings imply
+    /// bit-identical records and a covering window can finish by count/refill.
     const DIRECT: Option<DirectKeys<T>> = None;
 
     /// The encoded key type.
     type Value: Unsigned;
 
     /// Mask of bits that may vary in keys produced by this extractor.
-    /// Padded keys (tuples, byte arrays) and narrow-range keys (`bool`, `char`)
-    /// exclude their guaranteed-constant bits so the root variation scan still
-    /// stops early once every varying bit has taken both states.
     const KEY_MASK: u128 = u128::MAX >> (128 - Self::Value::BITS);
 
     /// Returns the encoded key of `record`.
     fn key(&mut self, record: &T) -> Self::Value;
 
-    /// Returns whether `previous` and the keys of `records` are in ascending
-    /// order. `previous` is the already encoded key of the preceding record.
+    /// Returns the index of the first descending adjacent pair in `records`.
+    #[inline]
+    fn first_inversion(&mut self, records: &[T]) -> Option<usize>
+    where
+        Self: Sized,
+    {
+        crate::engine::order::by_key(records, self)
+    }
+
+    /// Returns whether `previous` and the keys of `records` are non-decreasing.
+    #[inline]
     fn confirm_ascending(&mut self, records: &[T], previous: Self::Value) -> bool
     where
         Self: Sized,
@@ -427,9 +440,40 @@ pub(crate) unsafe trait Extract<T> {
         crate::engine::order::confirm_ascending(records, self, previous)
     }
 
+    /// Returns `Some(strict)` when `previous` and `records` are non-increasing.
+    #[inline]
+    fn confirm_descending(
+        &mut self,
+        records: &[T],
+        previous: Self::Value,
+        strict: bool,
+    ) -> Option<bool>
+    where
+        Self: Sized,
+    {
+        crate::engine::order::confirm_descending(records, self, previous, strict)
+    }
+
+    /// Returns whether every record in `records` encodes to `anchor`.
+    #[inline]
+    fn confirm_equal(&mut self, records: &[T], anchor: Self::Value) -> bool
+    where
+        Self: Sized,
+    {
+        crate::engine::order::confirm_equal(records, self, anchor)
+    }
+
+    /// Scans varying bits within `candidate`, stopping early once saturated.
+    #[inline]
+    fn scan_varying_bits(&mut self, records: &[T], candidate: u128) -> u128
+    where
+        Self: Sized,
+    {
+        crate::engine::order::scan_varying_bits(records, candidate, self)
+    }
+
     /// Sorts `records` stably by insertion, without a swap limit.
-    ///
-    /// Direct extraction selects its scan once for the whole pass.
+    #[inline]
     fn finish_insertion(&mut self, records: &mut [T])
     where
         Self: Sized,
@@ -438,22 +482,32 @@ pub(crate) unsafe trait Extract<T> {
     }
 
     /// Sorts `records` stably by insertion within `budget` swaps.
-    ///
-    /// Returns the number of swaps, or `None` once the budget runs out; the
-    /// records are then a stable permutation of their input. Direct extraction
-    /// selects its scan once for the whole pass.
+    #[inline]
     fn insertion_sort(&mut self, records: &mut [T], budget: usize) -> Option<usize>
     where
         Self: Sized,
     {
         crate::engine::order::insertion_loop(records, budget, self, crate::engine::order::by_key)
     }
+
+    /// Whether SIMD MSD finishing supports this extractor on the active CPU.
+    #[inline]
+    fn can_finish_msd(&self) -> bool {
+        false
+    }
+
+    /// Finishes MSD-partitioned records in place when bounded by `largest`.
+    #[inline]
+    fn finish_msd(&mut self, _records: &mut [T], _largest: usize) -> bool {
+        false
+    }
 }
 
 /// Lends an extractor to an operation that takes its classification state by
 /// value, such as a block pass, without changing its scans or caching policy.
-// SAFETY: forwards the extraction and full-record counting capability unchanged.
+// SAFETY: forwards deterministic scatter and full-record counting unchanged.
 unsafe impl<T, E: Extract<T>> Extract<T> for &mut E {
+    const DETERMINISTIC: bool = E::DETERMINISTIC;
     const DIRECT: Option<DirectKeys<T>> = E::DIRECT;
     type Value = E::Value;
     const KEY_MASK: u128 = E::KEY_MASK;
@@ -464,8 +518,33 @@ unsafe impl<T, E: Extract<T>> Extract<T> for &mut E {
     }
 
     #[inline]
+    fn first_inversion(&mut self, records: &[T]) -> Option<usize> {
+        (**self).first_inversion(records)
+    }
+
+    #[inline]
     fn confirm_ascending(&mut self, records: &[T], previous: Self::Value) -> bool {
         (**self).confirm_ascending(records, previous)
+    }
+
+    #[inline]
+    fn confirm_descending(
+        &mut self,
+        records: &[T],
+        previous: Self::Value,
+        strict: bool,
+    ) -> Option<bool> {
+        (**self).confirm_descending(records, previous, strict)
+    }
+
+    #[inline]
+    fn confirm_equal(&mut self, records: &[T], anchor: Self::Value) -> bool {
+        (**self).confirm_equal(records, anchor)
+    }
+
+    #[inline]
+    fn scan_varying_bits(&mut self, records: &[T], candidate: u128) -> u128 {
+        (**self).scan_varying_bits(records, candidate)
     }
 
     #[inline]
@@ -477,6 +556,16 @@ unsafe impl<T, E: Extract<T>> Extract<T> for &mut E {
     fn insertion_sort(&mut self, records: &mut [T], budget: usize) -> Option<usize> {
         (**self).insertion_sort(records, budget)
     }
+
+    #[inline]
+    fn can_finish_msd(&self) -> bool {
+        (**self).can_finish_msd()
+    }
+
+    #[inline]
+    fn finish_msd(&mut self, records: &mut [T], largest: usize) -> bool {
+        (**self).finish_msd(records, largest)
+    }
 }
 
 /// Number of bits needed to represent `value`; 0 for 0.
@@ -485,8 +574,8 @@ pub(crate) fn bit_len(value: u128) -> usize {
     (u128::BITS - value.leading_zeros()) as usize
 }
 
-/// One pass worth of key bits: `width` bits starting at `shift`.
-#[derive(Clone, Copy)]
+/// One pass worth of contiguous key bits: `width` bits starting at `shift`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Digit {
     pub(crate) shift: usize,
     pub(crate) width: usize,
@@ -499,31 +588,217 @@ impl Digit {
     }
 }
 
-/// Classifies records by the key digit that starts at bit `shift`.
-///
-/// The partition keeps the digit's low bits; bits above the key width count
-/// as zero.
-#[derive(Clone)]
-pub(crate) struct KeyDigit<E, V> {
-    pub extractor: E,
-    shift: V,
+/// Precomputed parallel-suffix bit gather (`compress`) over a 64-bit word.
+#[derive(Clone, Copy)]
+pub(crate) struct Swar64 {
+    mask: u64,
+    mv: [u64; 6],
 }
 
-impl<E, V: Unsigned> KeyDigit<E, V> {
-    /// Classifies by the digit at `shift`, which must be below the key width.
-    pub(crate) fn new(extractor: E, shift: usize) -> Self {
-        assert!(shift < V::BITS);
-        Self {
-            extractor,
-            shift: V::from_usize(shift),
+impl Swar64 {
+    const fn new(mut m: u64) -> Self {
+        let mask = m;
+        let mut mk = !m << 1;
+        let mut mv = [0u64; 6];
+        let mut i = 0;
+        while i < 6 {
+            let mut mp = mk ^ (mk << 1);
+            mp ^= mp << 2;
+            mp ^= mp << 4;
+            mp ^= mp << 8;
+            mp ^= mp << 16;
+            mp ^= mp << 32;
+            let move_bits = mp & m;
+            mv[i] = move_bits;
+            m = (m ^ move_bits) | (move_bits >> (1 << i));
+            mk &= !mp;
+            i += 1;
+        }
+        Self { mask, mv }
+    }
+
+    #[inline(always)]
+    fn extract(self, val: u64) -> usize {
+        let mut x = val & self.mask;
+        let mut t = x & self.mv[0];
+        x = (x ^ t) | (t >> 1);
+        t = x & self.mv[1];
+        x = (x ^ t) | (t >> 2);
+        t = x & self.mv[2];
+        x = (x ^ t) | (t >> 4);
+        t = x & self.mv[3];
+        x = (x ^ t) | (t >> 8);
+        t = x & self.mv[4];
+        x = (x ^ t) | (t >> 16);
+        t = x & self.mv[5];
+        x = (x ^ t) | (t >> 32);
+        x as usize
+    }
+}
+
+/// Extracts up to 16 order-preserving varying bit positions into `0..2^width`.
+#[derive(Clone, Copy)]
+pub(crate) struct PackedDigit {
+    pub(crate) mask: u128,
+    pub(crate) width: usize,
+    kind: PackedKind,
+}
+
+#[derive(Clone, Copy)]
+enum PackedKind {
+    Window {
+        shift: u32,
+    },
+    TwoRuns {
+        shift_hi: u32,
+        shift_lo: u32,
+        width_lo: u32,
+        mask_lo: usize,
+    },
+    Swar {
+        lo: Swar64,
+        hi: Swar64,
+        lo_width: u32,
+    },
+}
+
+impl PackedDigit {
+    /// Builds an extractor for the exact non-empty bit set `mask` (`<= 16` set bits).
+    pub(crate) fn from_mask(mask: u128) -> Self {
+        let width = mask.count_ones() as usize;
+        assert!((1..=16).contains(&width));
+        let shift_lo = mask.trailing_zeros();
+        let width_lo = (mask >> shift_lo).trailing_ones();
+        let kind = if width_lo as usize == width {
+            PackedKind::Window { shift: shift_lo }
+        } else {
+            let low_run = ((1u128 << width_lo) - 1) << shift_lo;
+            let rem = mask ^ low_run;
+            let shift_hi = rem.trailing_zeros();
+            let width_hi = (rem >> shift_hi).trailing_ones();
+            if (width_lo + width_hi) as usize == width {
+                PackedKind::TwoRuns {
+                    shift_hi,
+                    shift_lo,
+                    width_lo,
+                    mask_lo: (1usize << width_lo) - 1,
+                }
+            } else {
+                PackedKind::Swar {
+                    lo: Swar64::new(mask as u64),
+                    hi: Swar64::new((mask >> 64) as u64),
+                    lo_width: (mask as u64).count_ones(),
+                }
+            }
+        };
+        Self { mask, width, kind }
+    }
+
+    /// Selects the highest `max_bits` (`<= 16`) set bits of a nonzero `varying`.
+    pub(crate) fn top_bits(varying: u128, max_bits: usize) -> Self {
+        assert!(varying != 0 && (1..=16).contains(&max_bits));
+        let total = varying.count_ones() as usize;
+        let mask = if total <= max_bits {
+            varying
+        } else {
+            let mut selected = 0u128;
+            let mut rem = varying;
+            for _ in 0..max_bits {
+                let bit = 1u128 << (u128::BITS - 1 - rem.leading_zeros());
+                selected |= bit;
+                rem ^= bit;
+            }
+            selected
+        };
+        Self::from_mask(mask)
+    }
+
+    /// Returns a contiguous [`Digit`] when `self` has no interior constant gaps.
+    #[inline]
+    pub(crate) fn as_window(&self) -> Option<Digit> {
+        match self.kind {
+            PackedKind::Window { shift } => Some(Digit {
+                shift: shift as usize,
+                width: self.width,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Packs `self.width` bits of `key` into `0..(1 << self.width)`.
+    #[inline(always)]
+    pub(crate) fn extract<V: Unsigned>(&self, key: V) -> usize {
+        let bucket_mask = (1usize << self.width) - 1;
+        match self.kind {
+            PackedKind::Window { shift } => key.wrapping_shr_u32(shift).to_usize() & bucket_mask,
+            PackedKind::TwoRuns {
+                shift_hi,
+                shift_lo,
+                width_lo,
+                mask_lo,
+            } => {
+                let hi = key.wrapping_shr_u32(shift_hi).to_usize();
+                let lo = key.wrapping_shr_u32(shift_lo).to_usize() & mask_lo;
+                ((hi << width_lo) | lo) & bucket_mask
+            }
+            PackedKind::Swar { lo, hi, lo_width } => {
+                if V::BITS <= 64 || hi.mask == 0 {
+                    lo.extract(key.to_u128() as u64) & bucket_mask
+                } else {
+                    let raw = key.to_u128();
+                    ((hi.extract((raw >> 64) as u64) << lo_width) | lo.extract(raw as u64))
+                        & bucket_mask
+                }
+            }
         }
     }
 }
 
-impl<T, E: Extract<T>> Classify<T> for KeyDigit<E, E::Value> {
+/// Classifies records by the contiguous key digit starting at bit `shift`.
+#[derive(Clone)]
+pub(crate) struct KeyDigit<E> {
+    pub extractor: E,
+    shift: u32,
+}
+
+impl<E> KeyDigit<E> {
+    /// Classifies by the digit at `shift`.
+    pub(crate) fn new(extractor: E, shift: usize) -> Self {
+        assert!(shift < u128::BITS as usize);
+        Self {
+            extractor,
+            shift: shift as u32,
+        }
+    }
+}
+
+impl<T, E: Extract<T>> Classify<T> for KeyDigit<E> {
     #[inline]
     fn bucket(&mut self, record: &T) -> usize {
-        (self.extractor.key(record) >> self.shift).to_usize()
+        self.extractor
+            .key(record)
+            .wrapping_shr_u32(self.shift)
+            .to_usize()
+    }
+}
+
+/// Classifies records by non-contiguous varying bits (`PackedDigit`).
+#[derive(Clone)]
+pub(crate) struct PackedKey<E> {
+    pub extractor: E,
+    digit: PackedDigit,
+}
+
+impl<E> PackedKey<E> {
+    pub(crate) fn new(extractor: E, digit: PackedDigit) -> Self {
+        Self { extractor, digit }
+    }
+}
+
+impl<T, E: Extract<T>> Classify<T> for PackedKey<E> {
+    #[inline]
+    fn bucket(&mut self, record: &T) -> usize {
+        self.digit.extract(self.extractor.key(record))
     }
 }
 
@@ -589,6 +864,78 @@ unsafe impl<T, K: RadixKey, F: FnMut(&T) -> K> Extract<T> for ByKey<F> {
     }
 }
 
+/// Extracts the packed key prefix above `shift` unique source-index bits.
+///
+/// Equal prefixes carry strictly ascending `source_index` bits throughout
+/// stable partitioning and counting passes, so total `usize` order matches
+/// stable prefix order on ascending checks, insertion and SIMD MSD leaves,
+/// without claiming bijective full-record key counting.
+#[derive(Clone, Copy)]
+pub(crate) struct PrefixWord {
+    shift: u32,
+}
+
+impl PrefixWord {
+    pub(crate) fn new(shift: usize) -> Self {
+        assert!(shift < usize::BITS as usize);
+        Self {
+            shift: shift as u32,
+        }
+    }
+}
+
+// SAFETY: `word >> shift` is deterministic, pure integer arithmetic and never
+// panics, so uncached tile scatter produces disjoint bucket slots. `DIRECT`
+// remains `None` so distinct `source_index` payloads are never overwritten.
+unsafe impl Extract<usize> for PrefixWord {
+    const DETERMINISTIC: bool = true;
+    type Value = usize;
+
+    #[inline]
+    fn key(&mut self, record: &usize) -> usize {
+        *record >> self.shift
+    }
+
+    #[inline]
+    fn first_inversion(&mut self, records: &[usize]) -> Option<usize> {
+        crate::engine::portable_simd::first_inversion(records)
+    }
+
+    #[inline]
+    fn confirm_ascending(&mut self, records: &[usize], previous: usize) -> bool {
+        records.first().is_none_or(|&first| {
+            previous <= (first >> self.shift)
+                && crate::engine::portable_simd::first_inversion(records).is_none()
+        })
+    }
+
+    #[inline]
+    fn scan_varying_bits(&mut self, records: &[usize], candidate: u128) -> u128 {
+        let shifted = (candidate & ((usize::MAX >> self.shift) as u128)) << self.shift;
+        crate::engine::portable_simd::scan_varying_bits(records, shifted) >> self.shift
+    }
+
+    #[inline]
+    fn finish_insertion(&mut self, records: &mut [usize]) {
+        crate::engine::portable_simd::finish_insertion(records);
+    }
+
+    #[inline]
+    fn insertion_sort(&mut self, records: &mut [usize], budget: usize) -> Option<usize> {
+        crate::engine::portable_simd::insertion_sort(records, budget)
+    }
+
+    #[inline]
+    fn can_finish_msd(&self) -> bool {
+        crate::engine::portable_simd::can_finish_msd::<usize>()
+    }
+
+    #[inline]
+    fn finish_msd(&mut self, records: &mut [usize], largest: usize) -> bool {
+        crate::engine::portable_simd::finish_msd(records, largest)
+    }
+}
+
 /// Uses the record itself as the key; deterministic and panic-free.
 #[derive(Clone, Copy)]
 pub(crate) struct Direct;
@@ -596,14 +943,23 @@ pub(crate) struct Direct;
 // SAFETY: sealed key encodings are deterministic, panic-free and bitwise
 // bijective. Counting uses that same complete encoding, with no projection.
 unsafe impl<K: RadixKey> Extract<K> for Direct {
+    const DETERMINISTIC: bool = true;
     const DIRECT: Option<DirectKeys<K>> = Some(DirectKeys {
         shift: 0,
         count: count_keys::<K>,
-        can_finish_msd: crate::engine::portable_simd::can_finish_msd::<K>,
-        finish_msd: crate::engine::portable_simd::finish_msd::<K>,
     });
     type Value = K::Encoded;
     const KEY_MASK: u128 = K::VARYING_MASK;
+
+    #[inline]
+    fn key(&mut self, record: &K) -> Self::Value {
+        record.encode()
+    }
+
+    #[inline]
+    fn first_inversion(&mut self, records: &[K]) -> Option<usize> {
+        crate::engine::portable_simd::first_inversion(records)
+    }
 
     #[inline]
     fn confirm_ascending(&mut self, records: &[K], previous: Self::Value) -> bool {
@@ -611,8 +967,23 @@ unsafe impl<K: RadixKey> Extract<K> for Direct {
     }
 
     #[inline]
-    fn key(&mut self, record: &K) -> Self::Value {
-        record.encode()
+    fn confirm_descending(
+        &mut self,
+        records: &[K],
+        previous: Self::Value,
+        strict: bool,
+    ) -> Option<bool> {
+        crate::engine::portable_simd::confirm_descending(records, previous, strict)
+    }
+
+    #[inline]
+    fn confirm_equal(&mut self, records: &[K], anchor: Self::Value) -> bool {
+        crate::engine::portable_simd::confirm_equal(records, anchor)
+    }
+
+    #[inline]
+    fn scan_varying_bits(&mut self, records: &[K], candidate: u128) -> u128 {
+        crate::engine::portable_simd::scan_varying_bits(records, candidate)
     }
 
     #[inline]
@@ -624,24 +995,29 @@ unsafe impl<K: RadixKey> Extract<K> for Direct {
     fn insertion_sort(&mut self, records: &mut [K], budget: usize) -> Option<usize> {
         crate::engine::portable_simd::insertion_sort(records, budget)
     }
+
+    #[inline]
+    fn can_finish_msd(&self) -> bool {
+        crate::engine::portable_simd::can_finish_msd::<K>()
+    }
+
+    #[inline]
+    fn finish_msd(&mut self, records: &mut [K], largest: usize) -> bool {
+        crate::engine::portable_simd::finish_msd(records, largest)
+    }
 }
 
-/// Counting and SIMD finishing access to the complete encoding of sealed native-key records.
+/// Bijective full-record counting access for sealed native-key records.
 ///
-/// Only [`Extract::DIRECT`] supplies it, so classification caching and
-/// direct-key finishing eligibility cannot disagree. Counting retains the shared
-/// bits outside its full-record window; an extractor's projection alone need not
-/// identify a record.
+/// Only [`Extract::DIRECT`] supplies it: counting retains the shared bits
+/// outside its full-record window, whereas an arbitrary projection need not
+/// identify the complete record.
 pub(crate) struct DirectKeys<T> {
     /// Position of the extractor's key bit 0 in the record's encoded key.
     shift: usize,
     /// Counts/fills a window in the full encoding, whose outside bits agree.
     /// The final flag selects parallel execution when the `rayon` feature is on.
     count: fn(&mut [T], usize, usize, bool),
-    /// Whether SIMD MSD finishing supports this key type on the active CPU.
-    pub(crate) can_finish_msd: fn() -> bool,
-    /// Finishes MSD-partitioned records in place when bounded by `largest`.
-    pub(crate) finish_msd: fn(&mut [T], usize) -> bool,
 }
 
 /// Finishes a slice by counting a small encoded-key window and decoding its runs.
@@ -721,15 +1097,15 @@ impl<K: RadixKey> KeyCounts<K> {
         assert!(width <= SMALL_WINDOW_BITS);
         let buckets = 1 << width;
         let mask = K::Encoded::from_usize(buckets - 1);
-        let shift = K::Encoded::from_usize(low);
+        let shift = low as u32;
         let mut summary = Self {
             low,
             buckets,
             counts: [0; SMALL_WINDOW_BUCKETS],
-            outside: records[0].encode() & !(mask << shift),
+            outside: records[0].encode() & !(mask << K::Encoded::from_usize(low)),
         };
         for &record in records {
-            summary.counts[((record.encode() >> shift) & mask).to_usize()] += 1;
+            summary.counts[(record.encode().wrapping_shr_u32(shift) & mask).to_usize()] += 1;
         }
         summary
     }
@@ -772,14 +1148,12 @@ impl<K: RadixKey> KeyCounts<K> {
 #[derive(Clone)]
 pub(crate) struct KeyHalf<E, const SHIFT: usize>(pub E);
 
-// SAFETY: the inner extractor owns deterministic, panic-free direct extraction;
-// the wrapping projection cannot panic and translates only the window offset.
-// Counting retains the inner functions over complete record encodings. Its
-// callers must establish agreement outside the translated window.
+// SAFETY: the inner extractor owns deterministic, panic-free extraction when
+// `E::DETERMINISTIC` holds; the wrapping projection cannot panic and translates
+// only the window offset. Counting retains the inner functions over complete
+// record encodings, and its callers establish agreement outside the window.
 unsafe impl<T, E: Extract<T>, const SHIFT: usize> Extract<T> for KeyHalf<E, SHIFT> {
-    // Root narrowing establishes that the omitted half is constant; count/fill
-    // preserves it through the inner functions rather than reconstructing it
-    // from this projection.
+    const DETERMINISTIC: bool = E::DETERMINISTIC;
     const DIRECT: Option<DirectKeys<T>> = match E::DIRECT {
         Some(direct) => Some(DirectKeys {
             shift: direct.shift + SHIFT,
@@ -799,6 +1173,76 @@ unsafe impl<T, E: Extract<T>, const SHIFT: usize> Extract<T> for KeyHalf<E, SHIF
 mod tests {
     use super::*;
     use alloc::vec::Vec;
+
+    fn reference_pext(value: u128, mask: u128) -> usize {
+        let mut out = 0usize;
+        let mut bit_index = 0usize;
+        for pos in 0..128 {
+            if (mask >> pos) & 1 != 0 {
+                out |= (((value >> pos) & 1) as usize) << bit_index;
+                bit_index += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn packed_digit_matches_reference_across_window_gapped_and_swar_masks() {
+        let masks: &[u128] = &[
+            0xff << 12,
+            (1u128 << 63) | (0x7f << 33),
+            0x5555_5555_5555_5555 & (((1u128 << 24) - 1) << 40),
+            (1u128 << 127) | (1u128 << 95) | (0x7 << 40) | 0b101,
+            (1u128 << 120) | 1,
+            0x0101_0101_0101_0101,
+        ];
+        assert!(PackedDigit::from_mask(masks[0]).as_window().is_some());
+        assert!(PackedDigit::from_mask(masks[1]).as_window().is_none());
+        assert!(PackedDigit::from_mask(masks[2]).as_window().is_none());
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u128;
+        for &mask in masks {
+            let packed = PackedDigit::from_mask(mask);
+            for _ in 0..64 {
+                seed = seed
+                    .wrapping_mul(0x2545_f491_4f6c_dd1d_9e37_79b9_7f4a_7c15)
+                    .wrapping_add(1);
+                assert_eq!(packed.extract(seed), reference_pext(seed, mask));
+                if mask >> 64 == 0 {
+                    assert_eq!(
+                        packed.extract(seed as u64),
+                        reference_pext(seed & u64::MAX as u128, mask)
+                    );
+                }
+            }
+        }
+        let top = PackedDigit::top_bits(0x5555_5555_5555_5555, 8);
+        assert_eq!(top.width, 8);
+        assert_eq!(top.mask, 0x5555u128 << 48);
+    }
+
+    #[test]
+    fn prefix_word_preserves_ties_and_simd_scans() {
+        let shift = 16usize;
+        let mut ext = PrefixWord::new(shift);
+        let words: Vec<usize> = (0..130).map(|i| ((i / 3) << shift) | i).collect();
+        assert!(ext.confirm_ascending(&words[1..], words[0] >> shift));
+        assert_eq!(ext.first_inversion(&words), None);
+        let expected_var = words
+            .iter()
+            .fold(0usize, |acc, &w| acc | ((w >> shift) ^ (words[0] >> shift)))
+            as u128;
+        assert_eq!(
+            ext.scan_varying_bits(&words, u64::MAX as u128),
+            expected_var
+        );
+
+        // Non-strictly descending prefixes keep ascending source_index ties.
+        let desc: Vec<usize> = (0..90).map(|i| ((30 - i / 3) << shift) | i).collect();
+        assert_eq!(
+            ext.confirm_descending(&desc[1..], desc[0] >> shift, true),
+            Some(false)
+        );
+    }
 
     // This enumerates the arithmetic classification rule, not record movement.
     // Miri exercises Rank through the engine's ownership and recovery fixtures.

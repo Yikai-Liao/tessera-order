@@ -11,7 +11,7 @@
 //! The same generic code serves every key width and every backend.
 
 use super::key::RadixKey;
-use crate::engine::key::Direct;
+use crate::engine::key::{Direct, Unsigned};
 use fearless_simd::prelude::*;
 use fearless_simd::{Level, Simd, dispatch, u8x16, u16x8};
 
@@ -56,6 +56,16 @@ pub trait SimdKey: Copy {
         unreachable!("max_lane called on scalar SimdKey")
     }
 
+    /// Broadcasts `value` in [`Self::load_encoded`] representation across all lanes.
+    fn splat_encoded<S: Simd>(_simd: S, _value: Self) -> Self::Vec<S> {
+        unreachable!("splat_encoded called on scalar SimdKey")
+    }
+
+    /// Bitwise OR of all lanes' unsigned bit patterns, zero-extended to `u128`.
+    fn reduce_or_u128<S: Simd>(_vec: Self::Vec<S>) -> u128 {
+        unreachable!("reduce_or_u128 called on scalar SimdKey")
+    }
+
     /// Loads [`Self::lanes`] keys into a vector whose native integer order
     /// matches `Self`'s key order. Only called when `lanes > 1`.
     fn load_encoded<S: Simd>(_simd: S, _slice: &[Self]) -> Self::Vec<S> {
@@ -87,6 +97,11 @@ const MSD_STREAMS: usize = 4;
 
 /// Shared eligibility rule for both planning and finishing: require a real SIMD
 /// backend (never scalar `Fallback` emulation) with at least [`MSD_MIN_LANES`].
+#[inline(always)]
+fn zero_vec<S: Simd, K: SimdKey>(simd: S) -> K::Vec<S> {
+    K::Vec::<S>::splat(simd, <K::Vec<S> as SimdBase<S>>::Element::from(false))
+}
+
 #[inline(always)]
 fn msd_supported<S: Simd, K: SimdKey>(simd: S) -> bool {
     !simd.level().is_fallback() && K::lanes::<S>() >= MSD_MIN_LANES
@@ -289,11 +304,226 @@ pub(crate) fn confirm_ascending<K: RadixKey>(values: &[K], previous: K::Encoded)
     if values.len() < SIMD_MIN {
         return crate::engine::order::confirm_ascending(values, &mut Direct, previous);
     }
-    previous <= values[0].encode() && first_inversion(values).is_none()
+    previous <= values[0].encode() && first_inversion_simd(values).is_none()
+}
+
+/// Confirms non-increasing direct keys after `previous`, returning `Some(strict)`.
+#[inline]
+pub(crate) fn confirm_descending<K: RadixKey>(
+    values: &[K],
+    previous: K::Encoded,
+    strict: bool,
+) -> Option<bool> {
+    if values.len() < SIMD_MIN {
+        return crate::engine::order::confirm_descending(values, &mut Direct, previous, strict);
+    }
+    let first = values[0].encode();
+    if previous < first {
+        return None;
+    }
+    confirm_descending_simd(values, strict && previous != first)
+}
+
+#[inline(never)]
+fn confirm_descending_simd<K: RadixKey>(values: &[K], strict: bool) -> Option<bool> {
+    dispatch!(Level::new(), simd => confirm_descending_with(simd, values, strict))
+}
+
+#[inline(always)]
+fn confirm_descending_with<S: Simd, K: RadixKey>(
+    simd: S,
+    values: &[K],
+    mut strict: bool,
+) -> Option<bool> {
+    let lanes = K::lanes::<S>();
+    if lanes == 1 || values.len() < SIMD_MIN {
+        return crate::engine::order::confirm_descending(
+            &values[1..],
+            &mut Direct,
+            values[0].encode(),
+            strict,
+        );
+    }
+    let peel = PEEL.min(values.len() - 1);
+    let mut prev = values[0].encode();
+    for &val in &values[1..=peel] {
+        let cur = val.encode();
+        if prev < cur {
+            return None;
+        }
+        strict &= prev != cur;
+        prev = cur;
+    }
+    let rest = &values[peel..];
+    let pairs = rest.len().saturating_sub(1);
+    let block_len = 4 * lanes;
+    let mut index = 0;
+    while index + block_len <= pairs {
+        let block = &rest[index..=index + block_len];
+        let l0 = K::load_encoded(simd, &block[..lanes]);
+        let r0 = K::load_encoded(simd, &block[1..1 + lanes]);
+        let l1 = K::load_encoded(simd, &block[lanes..2 * lanes]);
+        let r1 = K::load_encoded(simd, &block[lanes + 1..2 * lanes + 1]);
+        let l2 = K::load_encoded(simd, &block[2 * lanes..3 * lanes]);
+        let r2 = K::load_encoded(simd, &block[2 * lanes + 1..3 * lanes + 1]);
+        let l3 = K::load_encoded(simd, &block[3 * lanes..4 * lanes]);
+        let r3 = K::load_encoded(simd, &block[3 * lanes + 1..4 * lanes + 1]);
+        if ((r0.simd_gt(l0) | r1.simd_gt(l1)) | (r2.simd_gt(l2) | r3.simd_gt(l3))).to_bitmask() != 0
+        {
+            return None;
+        }
+        if strict
+            && ((l0.simd_eq(r0) | l1.simd_eq(r1)) | (l2.simd_eq(r2) | l3.simd_eq(r3))).to_bitmask()
+                != 0
+        {
+            strict = false;
+        }
+        index += block_len;
+    }
+    while index + lanes <= pairs {
+        let l = K::load_encoded(simd, &rest[index..index + lanes]);
+        let r = K::load_encoded(simd, &rest[index + 1..index + 1 + lanes]);
+        if r.simd_gt(l).to_bitmask() != 0 {
+            return None;
+        }
+        if strict && l.simd_eq(r).to_bitmask() != 0 {
+            strict = false;
+        }
+        index += lanes;
+    }
+    while index < pairs {
+        let (l, r) = (rest[index].encode(), rest[index + 1].encode());
+        if l < r {
+            return None;
+        }
+        strict &= l != r;
+        index += 1;
+    }
+    Some(strict)
+}
+
+/// Confirms that every key in `values` has the same encoding as `anchor`.
+#[inline]
+pub(crate) fn confirm_equal<K: RadixKey>(values: &[K], anchor: K::Encoded) -> bool {
+    if values.len() < SIMD_MIN {
+        return crate::engine::order::confirm_equal(values, &mut Direct, anchor);
+    }
+    confirm_equal_simd(values, K::decode(anchor))
+}
+
+#[inline(never)]
+fn confirm_equal_simd<K: RadixKey>(values: &[K], anchor: K) -> bool {
+    dispatch!(Level::new(), simd => confirm_equal_with(simd, values, anchor))
+}
+
+#[inline(always)]
+fn confirm_equal_with<S: Simd, K: RadixKey>(simd: S, values: &[K], anchor: K) -> bool {
+    let lanes = K::lanes::<S>();
+    if lanes == 1 || values.len() < SIMD_MIN {
+        return crate::engine::order::confirm_equal(values, &mut Direct, anchor.encode());
+    }
+    let anchor_v = K::splat_encoded(simd, anchor);
+    let zero_v = zero_vec::<S, K>(simd);
+    let block_len = 4 * lanes;
+    let mut index = 0;
+    while index + block_len <= values.len() {
+        let block = &values[index..index + block_len];
+        let d0 = K::load_encoded(simd, &block[..lanes]) ^ anchor_v;
+        let d1 = K::load_encoded(simd, &block[lanes..2 * lanes]) ^ anchor_v;
+        let d2 = K::load_encoded(simd, &block[2 * lanes..3 * lanes]) ^ anchor_v;
+        let d3 = K::load_encoded(simd, &block[3 * lanes..4 * lanes]) ^ anchor_v;
+        if ((d0 | d1) | (d2 | d3)).simd_ne(zero_v).to_bitmask() != 0 {
+            return false;
+        }
+        index += block_len;
+    }
+    while index + lanes <= values.len() {
+        let d = K::load_encoded(simd, &values[index..index + lanes]) ^ anchor_v;
+        if d.simd_ne(zero_v).to_bitmask() != 0 {
+            return false;
+        }
+        index += lanes;
+    }
+    let anchor_enc = anchor.encode();
+    values[index..].iter().all(|v| v.encode() == anchor_enc)
+}
+
+/// Scans varying bits within `candidate` for direct keys, stopping once saturated.
+#[inline]
+pub(crate) fn scan_varying_bits<K: RadixKey>(values: &[K], candidate: u128) -> u128 {
+    if candidate == 0 || values.len() < 2 {
+        return 0;
+    }
+    if values.len() < SIMD_MIN {
+        return crate::engine::order::scan_varying_bits(values, candidate, &mut Direct);
+    }
+    scan_varying_simd(values, candidate)
+}
+
+#[inline(never)]
+fn scan_varying_simd<K: RadixKey>(values: &[K], candidate: u128) -> u128 {
+    dispatch!(Level::new(), simd => scan_varying_with(simd, values, candidate))
+}
+
+#[inline(always)]
+fn scan_varying_with<S: Simd, K: RadixKey>(simd: S, values: &[K], candidate: u128) -> u128 {
+    let lanes = K::lanes::<S>();
+    if lanes == 1 || values.len() < SIMD_MIN {
+        return crate::engine::order::scan_varying_bits(values, candidate, &mut Direct);
+    }
+    let first = values[0];
+    let first_enc = first.encode().to_u128();
+    let anchor_v = K::splat_encoded(simd, first);
+    let mut acc_v = zero_vec::<S, K>(simd);
+    let mut scalar_bits = 0u128;
+    let block_len = 4 * lanes;
+    let mut index = 1;
+    let mut batch = block_len.max(64);
+    while index < values.len() {
+        let end = index + batch.min(values.len() - index);
+        let (mut a0, mut a1, mut a2, mut a3) = (
+            zero_vec::<S, K>(simd),
+            zero_vec::<S, K>(simd),
+            zero_vec::<S, K>(simd),
+            zero_vec::<S, K>(simd),
+        );
+        while index + block_len <= end {
+            let block = &values[index..index + block_len];
+            a0 |= K::load_encoded(simd, &block[..lanes]) ^ anchor_v;
+            a1 |= K::load_encoded(simd, &block[lanes..2 * lanes]) ^ anchor_v;
+            a2 |= K::load_encoded(simd, &block[2 * lanes..3 * lanes]) ^ anchor_v;
+            a3 |= K::load_encoded(simd, &block[3 * lanes..4 * lanes]) ^ anchor_v;
+            index += block_len;
+        }
+        acc_v |= (a0 | a1) | (a2 | a3);
+        while index + lanes <= end {
+            acc_v |= K::load_encoded(simd, &values[index..index + lanes]) ^ anchor_v;
+            index += lanes;
+        }
+        while index < end {
+            scalar_bits |= values[index].encode().to_u128() ^ first_enc;
+            index += 1;
+        }
+        let seen = (K::reduce_or_u128::<S>(acc_v) | scalar_bits) & candidate;
+        if seen == candidate {
+            return candidate;
+        }
+        batch = batch.saturating_mul(2);
+    }
+    (K::reduce_or_u128::<S>(acc_v) | scalar_bits) & candidate
 }
 
 /// Offset of the first adjacent pair that descends in key order.
-fn first_inversion<K: RadixKey>(values: &[K]) -> Option<usize> {
+#[inline]
+pub(crate) fn first_inversion<K: RadixKey>(values: &[K]) -> Option<usize> {
+    if values.len() < SIMD_MIN {
+        return crate::engine::order::by_key(values, &mut Direct);
+    }
+    first_inversion_simd(values)
+}
+
+#[inline(never)]
+fn first_inversion_simd<K: RadixKey>(values: &[K]) -> Option<usize> {
     dispatch!(Level::new(), simd => first_inversion_with(simd, values))
 }
 
@@ -375,11 +605,20 @@ fn scan_pairs<S: Simd, K: RadixKey>(simd: S, values: &[K]) -> Option<usize> {
 }
 
 macro_rules! integer_key {
-    ($($ty:ty),* $(,)?) => {$(
+    ($(($ty:ty, $uty:ty)),* $(,)?) => {$(
         impl SimdKey for $ty {
             type Vec<S: Simd> = <Self as SimdIntElement>::Native<S>;
             #[inline(always)] fn lanes<S: Simd>() -> usize { Self::Vec::<S>::LEN }
             #[inline(always)] fn max_lane<S: Simd>() -> Self { Self::MAX }
+            #[inline(always)] fn splat_encoded<S: Simd>(simd: S, value: Self) -> Self::Vec<S> {
+                Self::Vec::<S>::splat(simd, value)
+            }
+            #[inline(always)] fn reduce_or_u128<S: Simd>(vec: Self::Vec<S>) -> u128 {
+                let mut lanes = [0 as Self; 64];
+                let out = &mut lanes[..Self::Vec::<S>::LEN];
+                vec.store_slice(out);
+                out.iter().fold(0u128, |acc, &lane| acc | u128::from(lane as $uty))
+            }
             #[inline(always)]
             fn load_encoded<S: Simd>(simd: S, slice: &[Self]) -> Self::Vec<S> {
                 Self::Vec::<S>::from_slice(simd, slice)
@@ -391,7 +630,16 @@ macro_rules! integer_key {
         }
     )*};
 }
-integer_key!(u8, u16, u32, u64, i8, i16, i32, i64);
+integer_key!(
+    (u8, u8),
+    (u16, u16),
+    (u32, u32),
+    (u64, u64),
+    (i8, u8),
+    (i16, u16),
+    (i32, u32),
+    (i64, u64),
+);
 
 macro_rules! pointer_key {
     ($(($ptr:ty, $fixed:ty)),* $(,)?) => {$(
@@ -399,6 +647,12 @@ macro_rules! pointer_key {
             type Vec<S: Simd> = <$fixed as SimdKey>::Vec<S>;
             #[inline(always)] fn lanes<S: Simd>() -> usize { <$fixed as SimdKey>::lanes::<S>() }
             #[inline(always)] fn max_lane<S: Simd>() -> $fixed { <$fixed as SimdKey>::max_lane::<S>() }
+            #[inline(always)] fn splat_encoded<S: Simd>(simd: S, value: Self) -> Self::Vec<S> {
+                <$fixed as SimdKey>::splat_encoded(simd, value as $fixed)
+            }
+            #[inline(always)] fn reduce_or_u128<S: Simd>(vec: Self::Vec<S>) -> u128 {
+                <$fixed as SimdKey>::reduce_or_u128::<S>(vec)
+            }
             #[inline(always)]
             fn load_encoded<S: Simd>(simd: S, slice: &[Self]) -> Self::Vec<S> {
                 const { assert!(size_of::<$ptr>() == size_of::<$fixed>() && align_of::<$ptr>() == align_of::<$fixed>()) }
@@ -436,6 +690,12 @@ macro_rules! float_key {
             type Vec<S: Simd> = <<Self as SimdFloatElement>::Native<S> as SimdFloat<S>>::Bits;
             #[inline(always)] fn lanes<S: Simd>() -> usize { <Self as SimdFloatElement>::Native::<S>::LEN }
             #[inline(always)] fn max_lane<S: Simd>() -> $u { <$u>::MAX }
+            #[inline(always)] fn splat_encoded<S: Simd>(simd: S, value: Self) -> Self::Vec<S> {
+                value.encode().simd_into(simd)
+            }
+            #[inline(always)] fn reduce_or_u128<S: Simd>(vec: Self::Vec<S>) -> u128 {
+                <$u as SimdKey>::reduce_or_u128::<S>(vec)
+            }
             #[inline(always)]
             fn load_encoded<S: Simd>(simd: S, slice: &[Self]) -> Self::Vec<S> {
                 let sign: Self::Vec<S> = ((1 as $u) << (<$u>::BITS - 1)).simd_into(simd);
@@ -474,6 +734,14 @@ impl<K: RadixKey> SimdKey for core::cmp::Reverse<K> {
     fn max_lane<S: Simd>() -> <Self::Vec<S> as SimdBase<S>>::Element {
         K::max_lane::<S>()
     }
+    #[inline(always)]
+    fn splat_encoded<S: Simd>(simd: S, value: Self) -> Self::Vec<S> {
+        !K::splat_encoded(simd, value.0)
+    }
+    #[inline(always)]
+    fn reduce_or_u128<S: Simd>(vec: Self::Vec<S>) -> u128 {
+        K::reduce_or_u128::<S>(vec)
+    }
 
     #[inline(always)]
     fn load_encoded<S: Simd>(simd: S, slice: &[Self]) -> Self::Vec<S> {
@@ -508,11 +776,32 @@ mod tests {
     }
 
     fn check_sorted_scans<K: RadixKey>(mut values: Vec<K>) {
-        if let Some(first) = values.first() {
+        if let Some(&first) = values.first() {
             assert!(confirm_ascending(&values, first.encode()));
             if let Some(larger) = values.iter().find(|value| value.encode() > first.encode()) {
                 assert!(!confirm_ascending(&values, larger.encode()));
             }
+            let equal: Vec<K> = vec![first; values.len()];
+            assert!(confirm_equal(&equal, first.encode()));
+            let expected_var = values.iter().fold(0u128, |acc, v| {
+                acc | (v.encode().to_u128() ^ first.encode().to_u128())
+            }) & K::VARYING_MASK;
+            assert_eq!(scan_varying_bits(&values, K::VARYING_MASK), expected_var);
+            assert_eq!(scan_varying_bits(&equal, K::VARYING_MASK), 0);
+
+            let mut desc = values.clone();
+            desc.reverse();
+            let expected_strict = desc
+                .windows(2)
+                .all(|pair| pair[0].encode() > pair[1].encode());
+            assert_eq!(
+                confirm_descending(&desc, desc[0].encode(), false),
+                Some(false)
+            );
+            assert_eq!(
+                confirm_descending(&desc[1..], desc[0].encode(), true),
+                Some(expected_strict)
+            );
         }
         for level in msd_levels() {
             // Reuse the scan fixtures for SIMD finishing's encoded load/store,
@@ -603,6 +892,42 @@ mod tests {
             check!(
                 u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize
             );
+        }
+    }
+
+    #[test]
+    fn descending_and_equal_detect_interior_violations() {
+        let lengths: &[usize] = if cfg!(miri) {
+            &[65, 71]
+        } else {
+            &[63, 64, 65, 97, 131]
+        };
+        for &len in lengths {
+            let strict_desc: Vec<i64> = (0..len as i64).rev().collect();
+            assert_eq!(
+                confirm_descending(&strict_desc[1..], strict_desc[0].encode(), true),
+                Some(true)
+            );
+            for pos in 0..len - 1 {
+                if cfg!(miri) && ![0, 4, 35, len - 2].contains(&pos) {
+                    continue;
+                }
+                let mut tied = strict_desc.clone();
+                tied[pos + 1] = tied[pos];
+                assert_eq!(
+                    confirm_descending(&tied[1..], tied[0].encode(), true),
+                    Some(false)
+                );
+                let mut asc_pair = strict_desc.clone();
+                asc_pair.swap(pos, pos + 1);
+                assert_eq!(
+                    confirm_descending(&asc_pair[1..], asc_pair[0].encode(), true),
+                    None
+                );
+                let mut almost_equal = vec![-7.5f64; len];
+                almost_equal[pos] = -0.0;
+                assert!(!confirm_equal(&almost_equal, (-7.5f64).encode()));
+            }
         }
     }
 
@@ -873,7 +1198,6 @@ mod tests {
     }
 
     fn check_msd<K: RadixKey>(level: Level, mut keys: Vec<K>, largest: usize, eligible: bool) {
-        use crate::engine::key::Unsigned;
         let encoded = |keys: &[K]| {
             keys.iter()
                 .map(|k| k.encode().to_u128())

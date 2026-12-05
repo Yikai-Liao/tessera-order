@@ -183,6 +183,54 @@ pub(crate) fn confirm_ascending<T, E: Extract<T>>(
         .is_some()
 }
 
+/// Confirms non-increasing keys after `previous`, tracking whether every pair is strict.
+#[inline]
+pub(crate) fn confirm_descending<T, E: Extract<T>>(
+    records: &[T],
+    extractor: &mut E,
+    mut previous: E::Value,
+    mut strict: bool,
+) -> Option<bool> {
+    let (chunks, tail) = records.as_chunks::<4>();
+    for chunk in chunks {
+        let mut ordered = true;
+        for record in chunk {
+            let current = extractor.key(record);
+            ordered &= previous >= current;
+            strict &= previous != current;
+            previous = current;
+        }
+        if !ordered {
+            return None;
+        }
+    }
+    for record in tail {
+        let current = extractor.key(record);
+        if previous < current {
+            return None;
+        }
+        strict &= previous != current;
+        previous = current;
+    }
+    Some(strict)
+}
+
+/// Confirms that every record in `records` encodes to `anchor`.
+#[inline]
+pub(crate) fn confirm_equal<T, E: Extract<T>>(
+    records: &[T],
+    extractor: &mut E,
+    anchor: E::Value,
+) -> bool {
+    let anchor = anchor.to_u128();
+    records.chunks(64).all(|block| {
+        block
+            .iter()
+            .fold(0, |diff, r| diff | (extractor.key(r).to_u128() ^ anchor))
+            == 0
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

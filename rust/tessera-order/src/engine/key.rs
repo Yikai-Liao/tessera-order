@@ -418,13 +418,55 @@ pub(crate) unsafe trait Extract<T> {
     /// Returns the encoded key of `record`.
     fn key(&mut self, record: &T) -> Self::Value;
 
+    /// Returns the index of the first descending adjacent pair in `records`.
+    #[inline(always)]
+    fn first_inversion(&mut self, records: &[T]) -> Option<usize>
+    where
+        Self: Sized,
+    {
+        crate::engine::order::by_key(records, self)
+    }
+
     /// Returns whether `previous` and the keys of `records` are in ascending
     /// order. `previous` is the already encoded key of the preceding record.
+    #[inline(always)]
     fn confirm_ascending(&mut self, records: &[T], previous: Self::Value) -> bool
     where
         Self: Sized,
     {
         crate::engine::order::confirm_ascending(records, self, previous)
+    }
+
+    /// Returns `Some(strict)` when `previous` and `records` are non-increasing.
+    #[inline(always)]
+    fn confirm_descending(
+        &mut self,
+        records: &[T],
+        previous: Self::Value,
+        strict: bool,
+    ) -> Option<bool>
+    where
+        Self: Sized,
+    {
+        crate::engine::order::confirm_descending(records, self, previous, strict)
+    }
+
+    /// Returns whether every record in `records` encodes to `anchor`.
+    #[inline(always)]
+    fn confirm_equal(&mut self, records: &[T], anchor: Self::Value) -> bool
+    where
+        Self: Sized,
+    {
+        crate::engine::order::confirm_equal(records, self, anchor)
+    }
+
+    /// Scans varying bits within `candidate`, stopping early once saturated.
+    #[inline(always)]
+    fn scan_varying_bits(&mut self, records: &[T], candidate: u128) -> u128
+    where
+        Self: Sized,
+    {
+        crate::engine::order::scan_varying_bits(records, candidate, self)
     }
 
     /// Sorts `records` stably by insertion, without a swap limit.
@@ -463,9 +505,34 @@ unsafe impl<T, E: Extract<T>> Extract<T> for &mut E {
         (**self).key(record)
     }
 
-    #[inline]
+    #[inline(always)]
+    fn first_inversion(&mut self, records: &[T]) -> Option<usize> {
+        (**self).first_inversion(records)
+    }
+
+    #[inline(always)]
     fn confirm_ascending(&mut self, records: &[T], previous: Self::Value) -> bool {
         (**self).confirm_ascending(records, previous)
+    }
+
+    #[inline(always)]
+    fn confirm_descending(
+        &mut self,
+        records: &[T],
+        previous: Self::Value,
+        strict: bool,
+    ) -> Option<bool> {
+        (**self).confirm_descending(records, previous, strict)
+    }
+
+    #[inline(always)]
+    fn confirm_equal(&mut self, records: &[T], anchor: Self::Value) -> bool {
+        (**self).confirm_equal(records, anchor)
+    }
+
+    #[inline(always)]
+    fn scan_varying_bits(&mut self, records: &[T], candidate: u128) -> u128 {
+        (**self).scan_varying_bits(records, candidate)
     }
 
     #[inline]
@@ -605,9 +672,34 @@ unsafe impl<K: RadixKey> Extract<K> for Direct {
     type Value = K::Encoded;
     const KEY_MASK: u128 = K::VARYING_MASK;
 
-    #[inline]
+    #[inline(always)]
+    fn first_inversion(&mut self, records: &[K]) -> Option<usize> {
+        crate::engine::portable_simd::first_inversion(records)
+    }
+
+    #[inline(always)]
     fn confirm_ascending(&mut self, records: &[K], previous: Self::Value) -> bool {
         crate::engine::portable_simd::confirm_ascending(records, previous)
+    }
+
+    #[inline(always)]
+    fn confirm_descending(
+        &mut self,
+        records: &[K],
+        previous: Self::Value,
+        strict: bool,
+    ) -> Option<bool> {
+        crate::engine::portable_simd::confirm_descending(records, previous, strict)
+    }
+
+    #[inline(always)]
+    fn confirm_equal(&mut self, records: &[K], anchor: Self::Value) -> bool {
+        crate::engine::portable_simd::confirm_equal(records, anchor)
+    }
+
+    #[inline(always)]
+    fn scan_varying_bits(&mut self, records: &[K], candidate: u128) -> u128 {
+        crate::engine::portable_simd::scan_varying_bits(records, candidate)
     }
 
     #[inline]

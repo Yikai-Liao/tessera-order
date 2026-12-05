@@ -36,8 +36,9 @@ The sample stride is at least 128 records, which bounds what an ordered input pa
 **Idea.** Run insertion sort with a **swap budget** and give up when the budget runs out.
 
 - An unsorted input of at most [the width-dependent insertion limit](tiles.md#three-leaves) is insertion-sorted without a budget; that is its leaf anyway.
-- An input that fits in one [tile](tiles.md) gets one swap per four records.
-- A larger input first insertion-sorts a copy of one tile's worth of keys. The swaps it needed, scaled to the whole input, become the budget, capped at one swap per four records. A window that needed no swaps proves nothing, because the inversions may be elsewhere, so the radix path continues.
+- Beyond 64 records, a 64-key stack prefix is checked first at the same one-swap-per-four-records rate, rejecting random and skewed inputs before moving records or allocating a key buffer.
+- An input that fits in one [tile](tiles.md) then gets one swap per four records.
+- A larger input confirms whether an already ordered prefix extends across the rest of the first tile without allocating; otherwise it insertion-sorts a copy of one tile's worth of keys and scales that swap count to the whole input, capped at one swap per four records. A window that needed no swaps proves nothing, because the inversions may be elsewhere, so the radix path continues.
 
 The quarter-record allowance is a work budget, not a test for any distribution: it limits how much a failed attempt can waste.
 

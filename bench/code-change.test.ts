@@ -86,6 +86,24 @@ test("shared code statistics exclude comments and tests and support commits and 
   await write({ "rust/tessera-sort/src/refine.rs": "fn legacy() {}\n" });
   const preRename = await commit("pre-rename layout");
   await assert.rejects(codeChange(preRename, "HEAD^", root), /Unsupported pre-rename revision/);
+
+  await rm(join(root, "rust/tessera-sort"), { recursive: true });
+  await write({
+    "rust/tessera-order/src/lib.rs": "mod engine;\npub fn sort() {}\n",
+    "rust/tessera-order/src/engine.rs": "fn legacy_engine() {}\n",
+  });
+  const preEngineRootOnly = await commit("post-rename pre-engine layout without engine dir");
+  await assert.rejects(
+    codeChange(preEngineRootOnly, base, root),
+    /Unsupported pre-engine-layout revision/,
+  );
+
+  await write({ "rust/tessera-order/src/engine/plan.rs": "fn legacy_plan() {}\n" });
+  const preEnginePartial = await commit("post-rename pre-engine layout without engine/mod.rs");
+  await assert.rejects(
+    codeChange(preEnginePartial, base, root),
+    /Unsupported pre-engine-layout revision/,
+  );
 });
 
 test("figure trace instrumentation is not production code", async () => {

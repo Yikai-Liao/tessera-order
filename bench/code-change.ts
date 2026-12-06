@@ -20,6 +20,7 @@ export interface CodeChange {
 
 const LIBRARY = "rust/tessera-order";
 const SOURCE_DIR = `${LIBRARY}/src/`;
+const ENGINE_ROOT = `${SOURCE_DIR}engine/mod.rs`;
 // Every module under engine/ counts except figure instrumentation (trace) and the module root.
 const ENGINE = /^rust\/tessera-order\/src\/(engine\/(?!mod\.rs$|trace(?:\.rs$|\/)).*\.rs$)/;
 // These module roots declare children in scope but do not contribute lines.
@@ -38,7 +39,7 @@ export async function codeChange(
   const hash = currentRef === undefined ? null : await resolveCommit(root, currentRef);
   const temporary = await mkdtemp(join(tmpdir(), "tessera-code-"));
   async function snapshot(revision: string | null) {
-    const paths = (
+    const sourcePaths = (
       await git(
         revision
           ? ["ls-tree", "-r", "--name-only", "-z", revision, "--", SOURCE_DIR]
@@ -46,10 +47,11 @@ export async function codeChange(
       )
     )
       .split("\0")
-      .filter((path) => ENGINE.test(path) || MODULE_ROOT.test(path));
+      .filter(Boolean);
+    const paths = sourcePaths.filter((path) => ENGINE.test(path) || MODULE_ROOT.test(path));
     const files = new Map<string, string>();
-    if (!paths.length) {
-      if (revision) {
+    if (revision) {
+      if (!sourcePaths.length) {
         const legacy = await git([
           "ls-tree",
           "-r",
@@ -63,7 +65,13 @@ export async function codeChange(
           throw new Error(
             `Unsupported pre-rename revision ${revision.slice(0, 12)}: found rust/tessera-sort/ without ${SOURCE_DIR}`,
           );
+        return files;
       }
+      if (!sourcePaths.includes(ENGINE_ROOT) || !paths.some((path) => ENGINE.test(path)))
+        throw new Error(
+          `Unsupported pre-engine-layout revision ${revision.slice(0, 12)}: found ${SOURCE_DIR} without ${ENGINE_ROOT} engine modules`,
+        );
+    } else if (!paths.length) {
       return files;
     }
     const tree = join(temporary, revision ?? "working");

@@ -70,7 +70,7 @@ Node samples choose partitions; they never certify ownership, equality of actual
 | Stage | Rule and rationale | Code owner |
 |---|---|---|
 | Order probe, budgeted insertion, varying bits, constant and flat inputs | [Routing an input](../explain/routing.md) | `refine.rs` |
-| Child order, equality, run and top-digit partitions, counted window | [Nodes and tiles](../explain/routing.md#nodes-and-tiles) | `refine.rs`, `refine/plan.rs` |
+| Child order, equality, run, contiguous and two-run packed (`key::PackedRuns`) top-digit partitions, counted window | [Nodes and tiles](../explain/routing.md#nodes-and-tiles) | `refine.rs`, `refine/plan.rs` |
 | Stable block partition, completion ledger, block size | [The block partition](../explain/block-partition.md) | `block.rs`, `block/` |
 | Tile leaves, digit planning, cached bucket IDs | [Finishing tiles](../explain/tiles.md) | `tile.rs`, `tile/plan.rs` |
 | Key encoding and digit meaning; varying-bit scans | [Keys as unsigned integers](../explain/keys.md) | `key.rs`; `order.rs` |

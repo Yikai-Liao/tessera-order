@@ -89,6 +89,12 @@ const BLOCK_SCALE: usize = 2;
 /// handful of records per block.
 const BLOCK_RECORDS_FLOOR: usize = 32;
 
+/// Smallest block size permitted by the byte and record floors.
+#[inline]
+pub(crate) fn block_floors(record_bytes: usize) -> usize {
+    (BLOCK_BYTES_FLOOR / record_bytes.max(1)).max(BLOCK_RECORDS_FLOOR)
+}
+
 /// Block size in records for `buckets` scratch buckets and `directory_bytes`
 /// of live metadata per full input block.
 ///
@@ -113,7 +119,7 @@ pub(super) fn block_size(
     directory_bytes: usize,
 ) -> usize {
     let balanced = balanced_size(len, record_bytes, buckets, directory_bytes);
-    let floors = (BLOCK_BYTES_FLOOR / record_bytes).max(BLOCK_RECORDS_FLOOR);
+    let floors = block_floors(record_bytes);
     balanced.saturating_mul(BLOCK_SCALE).max(floors).max(1)
 }
 

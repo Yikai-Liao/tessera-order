@@ -314,3 +314,86 @@ fn partial_child_failure_restores_records_and_releases_workspace() {
         }
     }
 }
+
+#[test]
+fn packed_two_run_node_splits_preserve_order_and_stability() {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let len = if cfg!(miri) { 128 } else { 20_000 };
+    let bimodal: Vec<u64> = (0..len)
+        .map(|_| (next_u64() & (1 << 63)) | (next_u64() & ((1 << 40) - 1)))
+        .collect();
+    let complete_two_run: Vec<u64> = (0..len)
+        .map(|_| (next_u64() & (0xf << 60)) | (next_u64() & 0xf))
+        .collect();
+    let mut ascending = bimodal.clone();
+    ascending.sort();
+    let mut descending = ascending.clone();
+    descending.reverse();
+    let equal = alloc::vec![(1u64 << 63) | 7; len];
+
+    for input in [&bimodal, &complete_two_run, &ascending, &descending, &equal] {
+        let mut expected: Vec<(u64, usize)> = input.iter().copied().zip(0..len).collect();
+        expected.sort_by_key(|record| record.0);
+
+        let mut direct = input.clone();
+        sort_with_tile_bytes(&mut direct, Direct, 512);
+        assert_eq!(
+            direct,
+            expected.iter().map(|record| record.0).collect::<Vec<_>>()
+        );
+
+        let mut keyed: Vec<(u64, usize)> = input.iter().copied().zip(0..len).collect();
+        sort_with_tile_bytes(&mut keyed, ByKey(|record: &(u64, usize)| record.0), 512);
+        assert_eq!(keyed, expected);
+    }
+
+    // Cross-half u128 two-run keys spanning bit 127 and bits 0..40.
+    let wide_len = if cfg!(miri) { 96 } else { 10_000 };
+    let wide: Vec<(u128, usize)> = (0..wide_len)
+        .map(|id| {
+            let hi = u128::from(next_u64() & 1) << 127;
+            let lo = u128::from(next_u64() & ((1 << 40) - 1));
+            (hi | lo, id)
+        })
+        .collect();
+    let mut expected_wide = wide.clone();
+    expected_wide.sort_by_key(|record| record.0);
+    let mut actual_wide = wide;
+    sort_with_tile_bytes(
+        &mut actual_wide,
+        ByKey(|record: &(u128, usize)| record.0),
+        1024,
+    );
+    assert_eq!(actual_wide, expected_wide);
+
+    #[cfg(all(feature = "rayon", not(miri)))]
+    {
+        // Exceed MIN_PARALLEL_BYTES (1 MiB) so parallel::sort_root executes NodePlan::Packed.
+        let par_len = 140_000;
+        let par_input: Vec<u64> = (0..par_len)
+            .map(|_| (next_u64() & (1 << 63)) | (next_u64() & ((1 << 40) - 1)))
+            .collect();
+        let mut expected_par = par_input.clone();
+        expected_par.sort();
+        let mut actual_par = par_input.clone();
+        crate::par_sort(&mut actual_par);
+        assert_eq!(actual_par, expected_par);
+
+        let mut keyed_par: Vec<(u64, usize)> = par_input
+            .iter()
+            .copied()
+            .take(70_000)
+            .zip(0..70_000)
+            .collect();
+        let mut expected_keyed_par = keyed_par.clone();
+        expected_keyed_par.sort_by_key(|record| record.0);
+        crate::par_sort_by_key(&mut keyed_par, |record| record.0);
+        assert_eq!(keyed_par, expected_keyed_par);
+    }
+}

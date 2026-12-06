@@ -486,7 +486,7 @@ pub(crate) fn bit_len(value: u128) -> usize {
 }
 
 /// One pass worth of key bits: `width` bits starting at `shift`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Digit {
     pub(crate) shift: usize,
     pub(crate) width: usize,
@@ -496,6 +496,117 @@ impl Digit {
     #[inline]
     pub(crate) fn mask<V: Unsigned>(self) -> V {
         (V::from_usize((1usize << self.width) - 1)) << V::from_usize(self.shift)
+    }
+}
+
+/// Two separated non-empty bit runs consumed together in one node pass.
+///
+/// `high` sits strictly above `low`, and every bit between them is constant in
+/// the node's varying mask, so concatenating them preserves key order.
+/// Stored as `u8` fields (4 bytes) so `NodePlan<V>` keeps its baseline size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PackedRuns {
+    high_shift: u8,
+    high_width: u8,
+    low_shift: u8,
+    low_width: u8,
+}
+
+impl PackedRuns {
+    /// Selects up to `max_bits` highest set bits of `varying` when they form
+    /// exactly two separated runs (`high` strictly above `low`).
+    pub(crate) fn from_top_bits(varying: u128, max_bits: usize) -> Option<Self> {
+        if varying == 0 || max_bits < 2 {
+            return None;
+        }
+        let top = bit_len(varying);
+        let hi_width = (varying << (u128::BITS as usize - top)).leading_ones() as usize;
+        if hi_width >= max_bits {
+            return None;
+        }
+        let hi_shift = top - hi_width;
+        let rem = varying & ((1u128 << hi_shift) - 1);
+        if rem == 0 {
+            return None;
+        }
+        let lo_top = bit_len(rem);
+        let lo_avail = (rem << (u128::BITS as usize - lo_top)).leading_ones() as usize;
+        let need = max_bits - hi_width;
+        let lo_width = if need <= lo_avail {
+            need
+        } else if rem.count_ones() as usize == lo_avail {
+            lo_avail
+        } else {
+            return None;
+        };
+        Some(Self {
+            high_shift: hi_shift as u8,
+            high_width: hi_width as u8,
+            low_shift: (lo_top - lo_width) as u8,
+            low_width: lo_width as u8,
+        })
+    }
+
+    #[inline]
+    pub(crate) const fn high(self) -> Digit {
+        Digit {
+            shift: self.high_shift as usize,
+            width: self.high_width as usize,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn low(self) -> Digit {
+        Digit {
+            shift: self.low_shift as usize,
+            width: self.low_width as usize,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn width(self) -> usize {
+        self.high_width as usize + self.low_width as usize
+    }
+
+    #[inline]
+    pub(crate) const fn mask(self) -> u128 {
+        (((1u128 << self.high_width) - 1) << self.high_shift)
+            | (((1u128 << self.low_width) - 1) << self.low_shift)
+    }
+}
+
+/// Classifies records by two separated key bit runs packed in significance order.
+#[derive(Clone)]
+pub(crate) struct KeyRuns<E, V> {
+    pub extractor: E,
+    high_shift: V,
+    low_shift: V,
+    low_width: usize,
+    low_mask: usize,
+}
+
+impl<E, V: Unsigned> KeyRuns<E, V> {
+    /// Classifies by two separated runs whose shifts lie below the key width.
+    pub(crate) fn new(extractor: E, runs: PackedRuns) -> Self {
+        let high = runs.high();
+        let low = runs.low();
+        assert!(high.shift < V::BITS && low.shift < V::BITS);
+        Self {
+            extractor,
+            high_shift: V::from_usize(high.shift),
+            low_shift: V::from_usize(low.shift),
+            low_width: low.width,
+            low_mask: (1usize << low.width) - 1,
+        }
+    }
+}
+
+impl<T, E: Extract<T>> Classify<T> for KeyRuns<E, E::Value> {
+    #[inline]
+    fn bucket(&mut self, record: &T) -> usize {
+        let key = self.extractor.key(record);
+        (((key >> self.high_shift).to_usize()) << self.low_width)
+            | ((key >> self.low_shift).to_usize() & self.low_mask)
     }
 }
 
@@ -911,6 +1022,71 @@ mod tests {
                         assert_eq!(*top_bits[digit].get_or_insert(bit), bit);
                         previous = digit;
                     }
+                }
+            }
+        }
+    }
+
+    fn reference_pext(value: u128, mask: u128) -> usize {
+        (0..128)
+            .filter(|&pos| (mask >> pos) & 1 != 0)
+            .enumerate()
+            .fold(0, |out, (idx, pos)| {
+                out | (((value >> pos) & 1) as usize) << idx
+            })
+    }
+
+    #[test]
+    fn packed_runs_select_and_extract_match_reference() {
+        assert_eq!(PackedRuns::from_top_bits(0, 8), None);
+        assert_eq!(PackedRuns::from_top_bits(0xff << 12, 8), None);
+        assert_eq!(PackedRuns::from_top_bits(0x5555_5555_5555_5555, 8), None);
+        assert_eq!(
+            PackedRuns::from_top_bits((1u128 << 63) | (1u128 << 40) | 1, 8),
+            None
+        );
+
+        let bimodal = PackedRuns::from_top_bits((1u128 << 63) | ((1u128 << 40) - 1), 8).unwrap();
+        assert_eq!(core::mem::size_of::<PackedRuns>(), 4);
+        assert_eq!(
+            bimodal.high(),
+            Digit {
+                shift: 63,
+                width: 1
+            }
+        );
+        assert_eq!(
+            bimodal.low(),
+            Digit {
+                shift: 33,
+                width: 7
+            }
+        );
+
+        let cases = [
+            bimodal,
+            PackedRuns::from_top_bits((0b11u128 << 62) | (0b111u128 << 10), 8).unwrap(),
+            PackedRuns::from_top_bits((1u128 << 63) | (0xffu128 << 32) | 1, 8).unwrap(),
+            PackedRuns::from_top_bits((1u128 << 127) | 1, 8).unwrap(),
+            PackedRuns::from_top_bits((0xfu128 << 120) | (0xfu128 << 20), 8).unwrap(),
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u128;
+        for runs in cases {
+            let mask = runs.mask();
+            let bucket_mask = (1usize << runs.width()) - 1;
+            let mut c128 = KeyRuns::new(Direct, runs);
+            let mut c64 = (mask >> 64 == 0).then(|| KeyRuns::new(Direct, runs));
+            for _ in 0..64 {
+                seed = seed
+                    .wrapping_mul(0x2545_f491_4f6c_dd1d_9e37_79b9_7f4a_7c15)
+                    .wrapping_add(1);
+                assert_eq!(c128.bucket(&seed) & bucket_mask, reference_pext(seed, mask));
+                if let Some(c64) = c64.as_mut() {
+                    let k64 = seed as u64;
+                    assert_eq!(
+                        c64.bucket(&k64) & bucket_mask,
+                        reference_pext(u128::from(k64), mask)
+                    );
                 }
             }
         }

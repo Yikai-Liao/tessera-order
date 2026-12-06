@@ -306,17 +306,18 @@ fn resolve_varying<T, E: Extract<T>>(
 /// did.
 ///
 /// A small tile finishes by stable insertion; another tile gets one
-/// swap per four records. A longer input first insertion-sorts one tile of keys in a
-/// local buffer, and scales that window's swap count to the whole input as the
-/// budget for the records.
-/// A window that needs no swaps says nothing about the rest, so the records are
-/// not touched. A pass that runs out of budget leaves `records` a stable
-/// permutation of its input.
+/// swap per four records. Before shifting records or allocating a tile-sized key
+/// buffer, inputs longer than 64 records screen a 64-key stack prefix against the
+/// same 1/4 swap ratio so random and skewed inputs reject without heap traffic or
+/// wasted record moves, and multi-tile inputs with a sorted prefix confirm the
+/// rest of the probe window in place without allocating.
+/// A pass that runs out of budget leaves `records` a stable permutation of its input.
 fn insertion_probe<T, E: Extract<T>>(
     records: &mut [T],
     extractor: &mut E,
     tile_len: usize,
 ) -> bool {
+    const HEAD_PROBE_LEN: usize = 64;
     // A failed limited pass on a small leaf would scan varying bits only to
     // select comparison finishing again. Keep its result unit-returning, so
     // stable direct insertion discards the unused count inside SIMD dispatch.
@@ -327,6 +328,32 @@ fn insertion_probe<T, E: Extract<T>>(
     let probe_len = tile_len.max(2).min(records.len());
     // Bound failed probes without changing the unlimited insertion leaf.
     let probe_budget = probe_len / 4;
+    if probe_len > HEAD_PROBE_LEN {
+        let mut head = [E::Value::from_usize(0); HEAD_PROBE_LEN];
+        for (slot, record) in head.iter_mut().zip(&records[..HEAD_PROBE_LEN]) {
+            *slot = extractor.key(record);
+        }
+        // Use scalar insertion on the 64-key stack buffer so rejecting ~10 random
+        // keys does not pay runtime SIMD dispatch.
+        match crate::engine::order::insertion_loop(
+            &mut head,
+            HEAD_PROBE_LEN / 4,
+            &mut Direct,
+            crate::engine::order::by_key,
+        ) {
+            None => return false,
+            Some(0)
+                if probe_len < records.len()
+                    && extractor.confirm_ascending(
+                        &records[HEAD_PROBE_LEN..probe_len],
+                        head[HEAD_PROBE_LEN - 1],
+                    ) =>
+            {
+                return false;
+            }
+            Some(_) => {}
+        }
+    }
     if probe_len == records.len() {
         return extractor.insertion_sort(records, probe_budget).is_some();
     }

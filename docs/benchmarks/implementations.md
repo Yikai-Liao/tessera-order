@@ -8,7 +8,9 @@ pageClass: performance-page
 import ImplementationComparison from "../.vitepress/theme/components/ImplementationComparison.vue";
 </script>
 
-How Tessera compares with other Rust and C++ implementations of the same operation, on the same inputs and the same kind of machine. The summary gives each operation's main result; the sections after it break each result down by input length, input pattern, element type and memory.
+How Tessera compares with other Rust, C++ and Go implementations of the same operation, on the same inputs and the same kind of machine.
+
+The generated summary below gives each operation's current standing; the figures break it down by input length, input pattern, element type and memory. [Engine evidence](../design/evidence.md#landed-with-open-losses) tracks retained measured losses. Parallel sorting, argsort and cached-key sorting have [their own memory bounds](../../conformance/semantics.md#space).
 
 <ImplementationComparison />
 

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { diffLines } from "diff";
 import { command } from "./process.ts";
-import { copyLibraryRevision, copySnapshot, libraryDirectory, resolveCommit } from "./workspace.ts";
+import { markdownTable } from "./summary.ts";
+import { copyLibraryRevision, copySnapshot, resolveCommit } from "./workspace.ts";
 
 export interface CodeChange {
   baseHash: string;
@@ -17,16 +18,13 @@ export interface CodeChange {
   files: { path: string; baseline: number; current: number; added: number; removed: number }[];
 }
 
-// Commits before the crate rename keep the library in `rust/tessera-sort`; files are keyed
-// by their path under `src/`, so a comparison across the rename matches them.
-const SOURCES = ["rust/tessera-order/src/", "rust/tessera-sort/src/"];
-// Every module under engine/ counts except figure instrumentation (trace) and the
-// module root. Pre-engine/ layouts kept the same modules at the top level, where
-// API files such as parallel.rs stay excluded.
-const ENGINE =
-  /^rust\/tessera-(?:order|sort)\/src\/((?:block|key|portable_simd|scan|unwind)(?:\.rs$|\/.*\.rs$)|engine\.rs$|engine\/(?!mod\.rs$|trace(?:\.rs$|\/)).*\.rs$)/;
+const LIBRARY = "rust/tessera-order";
+const SOURCE_DIR = `${LIBRARY}/src/`;
+const ENGINE_ROOT = `${SOURCE_DIR}engine/mod.rs`;
+// Every module under engine/ counts except figure instrumentation (trace) and the module root.
+const ENGINE = /^rust\/tessera-order\/src\/(engine\/(?!mod\.rs$|trace(?:\.rs$|\/)).*\.rs$)/;
 // These module roots declare children in scope but do not contribute lines.
-const MODULE_ROOT = /\/src\/(lib\.rs|engine\/mod\.rs)$/;
+const MODULE_ROOT = /^rust\/tessera-order\/src\/(lib\.rs|engine\/mod\.rs)$/;
 
 /** Compare core production lines from commits or the working tree; owns temporary snapshots. */
 export async function codeChange(
@@ -41,23 +39,53 @@ export async function codeChange(
   const hash = currentRef === undefined ? null : await resolveCommit(root, currentRef);
   const temporary = await mkdtemp(join(tmpdir(), "tessera-code-"));
   async function snapshot(revision: string | null) {
-    const paths = (
+    const sourcePaths = (
       await git(
         revision
-          ? ["ls-tree", "-r", "--name-only", "-z", revision, "--", ...SOURCES]
-          : ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", ...SOURCES],
+          ? ["ls-tree", "-r", "--name-only", "-z", revision, "--", SOURCE_DIR]
+          : ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", SOURCE_DIR],
       )
     )
       .split("\0")
-      .filter((path) => ENGINE.test(path) || MODULE_ROOT.test(path));
+      .filter(Boolean);
+    const paths = sourcePaths.filter((path) => ENGINE.test(path) || MODULE_ROOT.test(path));
     const files = new Map<string, string>();
-    if (!paths.length) return files;
+    if (revision) {
+      if (!sourcePaths.length) {
+        const legacy = await git([
+          "ls-tree",
+          "-r",
+          "--name-only",
+          "-z",
+          revision,
+          "--",
+          "rust/tessera-sort/",
+        ]);
+        if (legacy.length)
+          throw new Error(
+            `Unsupported pre-rename revision ${revision.slice(0, 12)}: found rust/tessera-sort/ without ${SOURCE_DIR}`,
+          );
+        return files;
+      }
+      if (!sourcePaths.includes(ENGINE_ROOT) || !paths.some((path) => ENGINE.test(path)))
+        throw new Error(
+          `Unsupported pre-engine-layout revision ${revision.slice(0, 12)}: found ${SOURCE_DIR} without ${ENGINE_ROOT} engine modules`,
+        );
+    } else if (!paths.length) {
+      return files;
+    }
     const tree = join(temporary, revision ?? "working");
     if (revision) await copyLibraryRevision(root, revision, tree);
     else {
       // Listed files whose library directory was deleted count as removed.
-      const library = await libraryDirectory(root).catch(() => null);
-      if (!library) return files;
+      const library = join(root, LIBRARY);
+      if (
+        !(await lstat(library).then(
+          () => true,
+          () => false,
+        ))
+      )
+        return files;
       await copySnapshot(library, tree, root);
     }
     const excluded: string[] = [];
@@ -123,18 +151,25 @@ export function codeTable(
   options: { baseline: string; current: string; details?: boolean },
 ) {
   const signed = (value: number) => `${value > 0 ? "+" : value < 0 ? "−" : ""}${Math.abs(value)}`;
-  const cell = (text: string) => text.replaceAll("|", "\\|").replace(/[\r\n]/g, " ");
   const row = (
     label: string,
     value: Pick<CodeChange, "baseline" | "current" | "added" | "removed">,
-  ) =>
-    `| ${label} | ${value.baseline} | ${value.current} | ${value.added} | ${value.removed} | ${signed(value.current - value.baseline)} |`;
-  return [
-    `| Production LOC | ${cell(options.baseline)} | ${cell(options.current)} | Added | Removed | Net |`,
-    "|---|---:|---:|---:|---:|---:|",
-    row("Core engine", change),
-    ...change.files
-      .filter((file) => options.details || file.added || file.removed)
-      .map((file) => row(`\`${cell(file.path)}\``, file)),
-  ].join("\n");
+  ) => [
+    label,
+    value.baseline,
+    value.current,
+    value.added,
+    value.removed,
+    signed(value.current - value.baseline),
+  ];
+  return markdownTable(
+    ["Production LOC", options.baseline, options.current, "Added", "Removed", "Net"],
+    [
+      row("Core engine", change),
+      ...change.files
+        .filter((file) => options.details || file.added || file.removed)
+        .map((file) => row(`\`${file.path}\``, file)),
+    ],
+    [1, 2, 3, 4, 5],
+  );
 }

@@ -2,19 +2,18 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { marker } from "../bench/continuous/marker.ts";
+import { marker } from "../bench/continuous/github.ts";
+import { createTempDir } from "../bench/test-git.ts";
 
 const cli = fileURLToPath(new URL("./index.ts", import.meta.url));
 
 /** Exercise the real command and gh boundary with paginated API fixtures. */
 async function fixture(t: { after: (cleanup: () => Promise<void>) => void }, responses: object) {
-  const root = await mkdtemp(join(tmpdir(), "tessera-status-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await createTempDir(t, "tessera-status-");
   const bin = join(root, "bin");
   await mkdir(bin);
   await writeFile(join(root, "responses.json"), JSON.stringify(responses));
@@ -84,6 +83,14 @@ function commit(sha: string, html_url = "commit-url") {
   return { sha, html_url, commit: { committer: { date: "2026-11-15T00:00:00Z" } } };
 }
 
+const pull = (merge_commit_sha: string | null = null) => ({
+  number: 49,
+  state: "open",
+  head: { sha: "current" },
+  merge_commit_sha,
+  html_url: "pr-url",
+});
+
 test("status pins remote refs and reads all feedback pages", async (t) => {
   const f = await fixture(t, {
     "commits/main": commit("current"),
@@ -149,13 +156,7 @@ test("PR status joins merge workflows without accepting stale comments", async (
     user: { login },
   });
   const f = await fixture(t, {
-    "pulls/49": {
-      number: 49,
-      state: "open",
-      head: { sha: "current" },
-      merge_commit_sha: "merge",
-      html_url: "pr-url",
-    },
+    "pulls/49": pull("merge"),
     "commits/current/check-runs?per_page=100": [
       {
         check_runs: [
@@ -215,13 +216,7 @@ test("missing workflows never become a clean verdict", async (t) => {
 test("main has no automatic benchmark, while an unmeasured PR is still missing", async (t) => {
   const responses = {
     "commits/main": commit("current"),
-    "pulls/49": {
-      number: 49,
-      state: "open",
-      head: { sha: "current" },
-      merge_commit_sha: null,
-      html_url: "pr-url",
-    },
+    "pulls/49": pull(),
     "commits/current/check-runs?per_page=100": [{ check_runs: [] }],
     "actions/runs?head_sha=current&per_page=100": [{ workflow_runs: [] }],
     "issues/49/comments?per_page=100": [[]],

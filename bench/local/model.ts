@@ -10,7 +10,7 @@ import {
   revisionSampling,
 } from "../catalog.ts";
 import { type GoBuild, readGoBuild } from "../go-build.ts";
-import { type Plan, parsePlan, planExecutions, planOperations } from "../plan.ts";
+import { type Plan, parsePlan, planExecutions } from "../plan.ts";
 import { summarizeRatios } from "../statistics.ts";
 import type { BuildProvenance } from "../workspace.ts";
 
@@ -36,12 +36,6 @@ export function revisionThreads(plan: Plan, language: "rust" | "go" = "rust"): n
       "Revision comparisons of a serial-only operation measure only serial executions",
     );
   return Math.max(1, ...planExecutions(plan).map((execution) => executionThreads(execution) ?? 1));
-}
-
-/** Whether a plan measures any operation other than full sorting, which needs the harness's
- * `operations` feature in both builds; baselines before 0.2 do not compile with it. */
-export function isOperation(plan: Plan) {
-  return planOperations(plan).some((operation) => operation.kind !== "sort");
 }
 
 /** Whether a plan measures any parallel entry point, which needs Rayon in both builds. */
@@ -107,9 +101,6 @@ export interface RevisionPair {
     binaryPaths: { baseline: string; current: string };
     binaries: { baseline: string; current: string };
   };
-  rustc?: string;
-  flags?: string;
-  configuration: string;
   cases: string[];
 }
 

@@ -2,34 +2,17 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { continuous } from "../catalog.ts";
+import { createTempDir } from "../test-git.ts";
 import { writePaired } from "./fixtures/paired.ts";
-import { baseHash, fixture, hash } from "./fixtures/report.ts";
-import { pairedBmf } from "./paired.ts";
+import { baseHash, cloudReportFor, hash } from "./fixtures/report.ts";
 
 test("submission archives ratios on the PR branch without resetting its Head", async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), "tessera-submission-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  const directory = await createTempDir(t, "tessera-submission-");
   const runs = await writePaired(directory);
-  const report = fixture();
-  report.testbed.name = continuous.testbed;
-  report.branch.name = "pr-7";
-  report.branch.head.start_point = null;
-  report.results = [
-    Object.entries(pairedBmf(runs)).map(([name, values]) => ({
-      benchmark: { name, uuid: name },
-      measures: [
-        {
-          measure: { name: "paired-time-ratio", uuid: "ratio" },
-          metric: { uuid: name, value: values["paired-time-ratio"].value },
-        },
-      ],
-    })),
-  ];
+  const report = cloudReportFor(runs, { branch: "pr-7" });
   await writeFile(join(directory, "cloud.json"), JSON.stringify(report));
   const bin = join(directory, "bin");
   await mkdir(bin);
@@ -65,6 +48,6 @@ process.stdout.write(fs.readFileSync(path.join(process.env.SUBMISSION_FIXTURE, "
   });
   assert.equal(child.status, 0, child.stderr);
   const args = JSON.parse(await readFile(join(directory, "args.json"), "utf8")) as string[];
-  assert.equal(args[args.indexOf("--branch") + 1], "pr-7");
+  assert.ok(args.includes("--branch=pr-7") || args[args.indexOf("--branch") + 1] === "pr-7");
   assert.ok(!args.some((arg) => arg.startsWith("--start-point")));
 });

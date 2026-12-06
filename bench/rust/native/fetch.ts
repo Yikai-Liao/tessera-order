@@ -2,29 +2,17 @@
 
 import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { x as extract } from "tar";
-import { type NativeSource, nativeSources, treeHash } from "./sources.ts";
+import { type NativeSource, nativeSources, treeHash, verifySource } from "./sources.ts";
 
 /** Fetch, hash-check and install one pinned source on the destination filesystem. */
 export async function fetchNativeSource(vendor: string, name: string, source: NativeSource) {
   const target = join(vendor, name);
-  const stamp = join(target, ".tessera-source.json");
-  try {
-    const state = JSON.parse(await readFile(stamp, "utf8"));
-    if (
-      Object.entries(source).every(
-        ([key, value]) => JSON.stringify(state[key]) === JSON.stringify(value),
-      ) &&
-      state.tree_sha256 === (await treeHash(target))
-    )
-      return "verified";
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
+  if (await verifySource(target, source)) return "verified";
   if (
     !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/.test(source.repository) ||
     !/^[a-f0-9]{40}$/.test(source.commit)

@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
-import { continuous } from "../catalog.ts";
 import { loadPlan } from "../plan.ts";
+import { createTempDir } from "../test-git.ts";
 import { mockGitHub } from "./fixtures/github.ts";
 import { pairedRun, writePaired } from "./fixtures/paired.ts";
-import { baseHash, fixture, hash } from "./fixtures/report.ts";
+import { baseHash, cloudReportFor, fixture, hash } from "./fixtures/report.ts";
 import { publishReport } from "./index.ts";
-import { pairedBmf, readPaired } from "./paired.ts";
+import { readPaired } from "./paired.ts";
 
 async function publication(
   t: TestContext,
@@ -21,25 +20,13 @@ async function publication(
   selection?: Parameters<typeof writePaired>[2],
   count?: number,
 ) {
-  const dir = await mkdtemp(join(tmpdir(), "tessera-paired-report-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dir = await createTempDir(t, "tessera-paired-report-");
   const runs = await writePaired(dir, ratio ?? 1.2, selection, count);
   if (cloud) {
-    const report = fixture();
-    report.testbed.name = continuous.testbed;
-    report.branch.name = "pr-7";
-    report.results = [
-      Object.entries(pairedBmf(runs)).map(([name, metric]) => ({
-        benchmark: { name, uuid: name },
-        measures: [
-          {
-            measure: { name: "paired-time-ratio", uuid: "ratio" },
-            metric: { uuid: name, value: metric["paired-time-ratio"].value },
-          },
-        ],
-      })),
-    ];
-    await writeFile(join(dir, "bencher.json"), JSON.stringify(report));
+    await writeFile(
+      join(dir, "bencher.json"),
+      JSON.stringify(cloudReportFor(runs, { branch: "pr-7" })),
+    );
   }
   const summaries: string[] = [];
   let id = 40;
@@ -101,6 +88,21 @@ async function publication(
   };
 }
 
+const checkRuns = (action: Awaited<ReturnType<typeof publication>>) =>
+  action.requests.filter(
+    (request) => request.method === "PATCH" && request.path.includes("/check-runs/"),
+  );
+const checkConclusions = (action: Awaited<ReturnType<typeof publication>>) =>
+  checkRuns(action).map((request) => request.body.conclusion);
+const publishedImages = (action: Awaited<ReturnType<typeof publication>>) =>
+  action.requests
+    .filter((request) => request.path.endsWith("/git/trees"))
+    .flatMap((request) => request.body.tree as { content: string }[]);
+const commentPosts = (action: Awaited<ReturnType<typeof publication>>) =>
+  action.requests.filter(
+    (request) => request.method === "POST" && request.path.endsWith("/issues/7/comments"),
+  );
+
 test("a precise sub-threshold change is no alert, not statistical equivalence", async (t) => {
   const action = await publication(t, false, false, 1.04);
   await publishReport(action);
@@ -108,9 +110,8 @@ test("a precise sub-threshold change is no alert, not statistical equivalence", 
   assert.match(action.summaries[0], /no regression alert/);
   assert.match(action.summaries[0], /\| Core engine \| 100 \| 94 \| 4 \| 10 \| −6 \|/);
   assert.doesNotMatch(action.summaries[0], /Overall run time|geometric mean|\*\*All cases\*\*/);
-  const check = action.requests.find((request) => request.method === "PATCH")!;
   assert.match(
-    (check.body.output as { summary: string }).summary,
+    (checkRuns(action)[0].body.output as { summary: string }).summary,
     /\| Core engine \| 100 \| 94 \| 4 \| 10 \| −6 \|/,
   );
   assert.match(action.summaries[0], /!\[Changes against main\]/);
@@ -124,12 +125,7 @@ test("a precise sub-threshold change is no alert, not statistical equivalence", 
 test("improvements publish successful configured checks", async (t) => {
   const action = await publication(t, true, false, 0.8);
   await publishReport(action);
-  assert.deepEqual(
-    action.requests
-      .filter((request) => request.method === "PATCH")
-      .map((request) => request.body.conclusion),
-    ["success"],
-  );
+  assert.deepEqual(checkConclusions(action), ["success"]);
   assert.match(action.summaries[0], /0.8000×/);
   assert.match(action.summaries[0], /\| Core engine \| 100 \| 94 \| 4 \| 10 \| −6 \|/);
   assert.match(action.summaries[0], /\[!TIP\]/);
@@ -142,13 +138,7 @@ test("improvements publish successful configured checks", async (t) => {
 test("raw paired samples drive configured checks and the existing shared chart", async (t) => {
   const action = await publication(t);
   await publishReport(action);
-  const checks = action.requests.filter(
-    (request) => request.method === "PATCH" && request.path.includes("/check-runs/"),
-  );
-  assert.deepEqual(
-    checks.map((request) => request.body.conclusion),
-    ["failure"],
-  );
+  assert.deepEqual(checkConclusions(action), ["failure"]);
   const body = action.summaries[0];
   assert.match(body, /\| Core engine \| 100 \| 94 \| 4 \| 10 \| −6 \|/);
   assert.match(body, /\[!CAUTION\]/);
@@ -158,18 +148,11 @@ test("raw paired samples drive configured checks and the existing shared chart",
   assert.doesNotMatch(body, /1.20 ns|0.800 ns/);
   assert.match(body, /\| sort \|/);
   assert.match(body, /\| par_sort · 4 threads \|/);
-  const images = action.requests
-    .filter((request) => request.path.endsWith("/git/trees"))
-    .flatMap((request) => request.body.tree as { content: string }[]);
+  const images = publishedImages(action);
   assert.equal(images.length, 2);
   assert.match(images[0].content, /20/);
   assert.doesNotMatch(body, /Portable SIMD|Adjacent A\/B|Cloud archival runs separately/);
-  assert.equal(
-    action.requests.filter(
-      (request) => request.method === "POST" && request.path.endsWith("/issues/7/comments"),
-    ).length,
-    1,
-  );
+  assert.equal(commentPosts(action).length, 1);
 });
 
 test("source analysis failure preserves measured alerts, figures and checks", async (t) => {
@@ -184,10 +167,7 @@ test("source analysis failure preserves measured alerts, figures and checks", as
   assert.match(action.summaries[0], /\[!TIP\]/);
   assert.match(action.summaries[0], /0.8000×/);
   assert.match(action.summaries[0], /!\[Changes against main\]/);
-  assert.equal(
-    action.requests.find((request) => request.method === "PATCH")!.body.conclusion,
-    "success",
-  );
+  assert.deepEqual(checkConclusions(action), ["success"]);
 });
 
 test("unchanged engine source reports zero without reviving the runtime overview", async (t) => {
@@ -215,13 +195,7 @@ test("missing shards fail the configured build", async (t) => {
   const action = await publication(t);
   await rm(join(action.inputs.artifacts, "paired-1"), { recursive: true });
   await assert.rejects(publishReport(action), /could not be validated/);
-  const checks = action.requests.filter(
-    (request) => request.method === "PATCH" && request.path.includes("/check-runs/"),
-  );
-  assert.deepEqual(
-    checks.map((request) => request.body.conclusion),
-    ["failure"],
-  );
+  assert.deepEqual(checkConclusions(action), ["failure"]);
   assert.match(action.summaries[0], /Missing measurement shards/);
 });
 
@@ -229,19 +203,13 @@ test("Cloud failure retains ratio tables and does not change performance checks"
   const action = await publication(t, false);
   await publishReport(action);
   assert.match(action.summaries[0], /1.2000×/);
-  assert.deepEqual(
-    action.requests
-      .filter((request) => request.method === "PATCH")
-      .map((request) => request.body.conclusion),
-    ["failure"],
-  );
+  assert.deepEqual(checkConclusions(action), ["failure"]);
 });
 
 test("Cloud contents cannot override performance evidence", async (t) => {
   const action = await publication(t);
   const path = join(action.inputs.artifacts, "bencher.json");
   const report = fixture();
-  report.testbed.name = continuous.testbed;
   report.branch.name = "pr-7";
   report.results = [[]];
   await writeFile(path, JSON.stringify(report));
@@ -252,12 +220,7 @@ test("Cloud contents cannot override performance evidence", async (t) => {
 test("superseded PR results stay in checks and summary, not a new comment", async (t) => {
   const action = await publication(t, true, true);
   await publishReport(action);
-  assert.equal(
-    action.requests.filter(
-      (request) => request.method === "POST" && request.path.endsWith("/issues/7/comments"),
-    ).length,
-    0,
-  );
+  assert.equal(commentPosts(action).length, 0);
   assert.equal(action.summaries.length, 1);
 });
 
@@ -280,10 +243,7 @@ test("missing Cloud history metadata cannot discard a valid measured verdict", a
   await publishReport(action);
   assert.match(action.summaries[0], /0.8000×/);
   assert.match(action.summaries[0], /!\[PR benchmark history\]/);
-  const check = action.requests.find(
-    (request) => request.method === "PATCH" && request.path.includes("/check-runs/"),
-  )!;
-  assert.equal(check.body.conclusion, "success");
+  assert.deepEqual(checkConclusions(action), ["success"]);
 });
 
 test("a changed inventory without shared history retains both current figures", async (t) => {
@@ -310,10 +270,7 @@ test("a changed inventory without shared history retains both current figures", 
     fetchHistory: async () =>
       new Response(JSON.stringify([previous]), { headers: { "content-type": "application/json" } }),
   });
-  const images = action.requests
-    .filter((request) => request.path.endsWith("/git/trees"))
-    .flatMap((request) => request.body.tree as { content: string }[]);
-  assert.equal(images.length, 2);
+  assert.equal(publishedImages(action).length, 2);
   assert.match(action.summaries[0], /!\[PR benchmark history\]/);
 });
 

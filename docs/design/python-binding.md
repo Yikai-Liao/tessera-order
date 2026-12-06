@@ -1,108 +1,64 @@
 # Python binding design
 
-Status: accepted, not started. This page records the decisions to implement; when the binding exists, its code and tests replace the sections they make true.
+The PyO3 binding in `python/` exposes Tessera's stable ordering to Python. [Releasing](../../RELEASING.md) owns package versions, tags and publication; `__version__` reports the Python package version and `__core_version__` the embedded Rust crate version.
 
-The binding wraps the Rust crate and does not wait for the C++ implementation. It has its own package version and `python/vX.Y.Z` tags.
+## Public contract
 
-## First release
+All functions accept `a`, `axis=-1` and keyword-only `descending=None`, `key=None`, `threads=1`. The three partition functions also require `kth` after `a`.
 
-Support `list`, standard-library `array.array`, and one-dimensional numeric `numpy.ndarray`. The API follows NumPy's function names and keywords, so a NumPy caller switches by changing the module; NumPy's `sort` and `argsort` keywords also match the [Python array API standard](https://data-apis.org/array-api/latest/). The first release provides two functions:
+The API deliberately exposes the six Tessera operations directly instead of mirroring NumPy's `kind`, `order`, `stable` and `out` keywords. Tessera always provides stable ordering, structured-field ordering is supplied through `key=`, and mutation has explicit `*_inplace` functions; accepting inert NumPy options or adding a second output protocol would create compatibility surface without another ordering capability.
 
-| Function | NumPy counterpart | Result |
-|---|---|---|
-| `sort(a, axis=-1, kind=None, order=None, *, stable=None, descending=False, key=None, out=None)` | `numpy.sort` | A sorted copy; with `out=a`, `a` sorted in place |
-| `argsort(a, axis=-1, kind=None, order=None, *, stable=None, descending=False, key=None)` | `numpy.argsort` | An index sequence |
-
-Keywords keep their NumPy meaning, and every NumPy-accepted value is honored because a stable result is a legal result for each of them:
-
-- `stable=True` guarantees that equal keys keep their input order; `None` and `False` leave it unspecified, as in NumPy 2.0. Every call runs the stable Rust kernel, and `stable=False` claims no speed advantage. The keyword replaces separate stable and unstable functions.
-- `descending=True` sorts in descending order with NaN last, as in NumPy 2.5. It changes the key encoding and never reverses an ascending result.
-- `kind` accepts NumPy's values and selects no other kernel; `"stable"` and `"mergesort"` imply `stable=True`.
-- `order` must be `None`, because structured dtypes are deferred. `axis` accepts only values that address the single dimension.
-- `key` is Tessera's extension for lists, following Python's `sorted`; NumPy has no counterpart.
-- `out` follows NumPy's general output-array convention, because NumPy sorts in place only through the `ndarray.sort` method, which a binding cannot add. `out=a` sorts the input in place with the core's memory bound; another writable container of the same type, length and element type receives the result.
-
-Defer `partition(a, kth, ...)` and `argpartition(a, kth, ...)` until there is a design for NumPy's signatures, including an integer or a sequence of integers for `kth`. Rust exposes only single-rank selection. Stable sort or argsort is a correctness reference for several ranks but does not save refinement work. Equal keys would resolve as in a stable argsort, which is observable only in `argpartition` indices.
-
-These return and mutation rules are identical for all supported container families.
-
-| Input | `sort` output | `argsort` output |
-|---|---|---|
-| `list` | `list`, retaining original objects | `list[int]` |
-| `array.array` | `array.array` with the same typecode | `list[int]` |
-| `numpy.ndarray` | `ndarray` with the same dtype | `ndarray` with dtype `np.intp` |
-
-NumPy is optional. Importing the package and using lists or `array.array` must work without NumPy installed. No comparator fallback is provided. Unsupported keys, dtypes and layouts raise explicit exceptions.
-
-Document and benchmark the actual kernel. The `stable` keyword adds no unstable interface to the Rust crate.
-
-## Container adapters
-
-### Lists
-
-Numeric lists and arbitrary object lists with a numeric `key=` are supported. Save strong references to the original objects, extract each numeric key once, sort keys and original indices with Tessera, then apply the permutation to the original references. Preserve object identity, numeric subclasses, duplicate references and the order of equal keys under the stable contract. Never replace original Python numbers with newly constructed numbers just to apply a sort.
-
-On a successful call, each element's key is evaluated exactly once. No radix pass calls back into Python. Key extraction and validation finish before the binding writes to the list. A failing key or range check leaves the binding's writeback unstarted; callback side effects are not rolled back. Reentrant mutation of the source by a callback must be detected and given an explicit failure contract before implementation; do not overwrite a callback's edits using stale list positions.
-
-`key=` primarily serves lists in the first release. Array callers should compute numeric key arrays with array operations and use `argsort` to reorder associated columns or objects. Do not add `keys=`, `order=` or field-list APIs in the first release.
-
-### `array.array`
-
-Use the buffer protocol to access integer, `f` and `d` storage directly. Check buffer format, actual `itemsize`, dimensionality, contiguity, alignment, writability and byte order before dispatching once to a Rust numeric entry. Do not create an intermediate Python list or per-element Python numbers. Platform-dependent typecodes such as `l` and `L` must use their actual width. The exact supported typecode/width table is tested per platform; incompatible formats are rejected rather than reinterpreted.
-
-### NumPy
-
-Start with one-dimensional `int8/16/32/64`, `uint8/16/32/64`, and `float32/64`.
-
-| Layout | In-place sort | Sorted copy and argsort |
-|---|---|---|
-| Writable, contiguous, aligned, native-endian numeric buffer | Direct buffer | Supported |
-| Noncontiguous one-dimensional view, including negative stride | Reject | Read in logical view order |
-| Read-only numeric array | Reject | Supported |
-| Unaligned or non-native-endian numeric array | Reject | Convert into owned aligned/native working storage; preserve output dtype |
-| Multidimensional array | Deferred pending an `axis` contract; `axis=-1` on C-contiguous rows can loop over slices and sort each row independently | Deferred |
-| Object, string, complex or structured dtype | No direct sort | Extract a supported numeric key array, then argsort it |
-
-Indices for a view are relative to that view, not its backing array. Sorted copies preserve dtype, including byte order; any working-storage conversion and its cost are included in the interface's space and timing measurements. No noncontiguous input is silently treated as a contiguous slice.
-
-## Numeric semantics
-
-Python integers are arbitrary precision. Inspect the whole key range and use one lossless common representation from `i64`, `u64`, `i128` or `u128`. Raise `OverflowError` if none covers the full range, including a mixture of negative keys and unsigned values above `i128::MAX`. Never truncate or silently convert large integers to floating point.
-
-The first release rejects mixed integer/float key sets unless the caller explicitly normalizes them, for example with `key=float`. Strings, `Decimal`, `Fraction` and arbitrary comparison objects are not direct numeric keys.
-
-Python floating-point ordering is an adapter contract, distinct from the Rust API's bitwise `total_cmp` order:
-
-| Case | Python rule |
+| Function | Result |
 |---|---|
-| Ordinary numeric values | Numeric ascending or descending order |
-| NaN | Last in both directions |
-| `-0.0` and `+0.0` | Equal sorting keys |
-| NaNs, zeros and other equal keys in stable operations | Preserve input order |
-| Original values | Preserve bits, including NaN payloads |
+| `sort` | Sorted copy |
+| `sort_inplace` | Sorts input in place; returns `None` |
+| `argsort` | Stable source indices |
+| `partition` | Copy with requested ranks in sorted position |
+| `partition_inplace` | Partitions input in place; returns `None` |
+| `argpartition` | Source indices partitioned around requested ranks |
 
-Normalize only sorting keys; move the original values or object references. A float buffer can use the Rust by-key API with a library-owned unsigned key encoder, so no Python callback enters the radix loop and no full key copy is required just to normalize float order. `descending=True` changes key encoding; it must not reverse the sorted result. The NaN sentinel remains last in both directions. These rules match `numpy.sort` with `stable=True`, including `descending` as defined in NumPy 2.5.
+Supported containers are `list`, standard-library `array.array` and optional `numpy.ndarray`. Value copies preserve the container category and dtype/typecode; index results are `list[int]` for lists/arrays and `np.intp` ndarrays for NumPy. NumPy outputs retain shape except when `axis=None`, which returns a one-dimensional result. Lists preserve original object identities and equal-key order.
 
-## Binding and buffer safety
+- `axis` selects a lane. Lists and standard-library arrays accept `0` and `-1`; NumPy accepts `[-ndim, ndim)`. `None` uses logical C-order, including scalar and broadcast arrays. In-place operations reject `None` with `TypeError`. Invalid integer axes raise `ValueError`; booleans raise `TypeError`.
+- `kth` accepts an integer or sequence, with negative ranks counted from the lane end. Ranks are deduplicated; an empty sequence is a no-op. Out-of-bounds ranks, including ranks on empty lanes, raise `ValueError`; booleans raise `TypeError`. Requested ranks and equal-key stability match the sorted order without requiring a full sort.
+- `descending` accepts `None`/`False` for ascending and `True` for descending; other values raise `TypeError`. It changes key order rather than reversing the result. NaNs remain last in both directions, including partition ranks.
+- `key` is `None` or callable. Without a callable, lists accept numeric values; arrays accept signed/unsigned 8/16/32/64-bit integers and float32/64. A callable enables arbitrary list elements, array typecodes and NumPy dtypes, including structured, object and custom dtypes. Each successful call evaluates exactly one numeric key per element; radix passes never invoke Python.
+- `threads=1` uses the serial engine, `None` the Rayon global pool respecting `RAYON_NUM_THREADS`, and integers `>=2` a single cached pool of that width. Booleans raise `TypeError`; integers below one raise `ValueError`. Numeric lanes are visited serially; each lane's engine work can run in parallel.
 
-Use PyO3, rust-numpy and maturin. Keep three adapters: list extraction/reference writeback, standard buffer validation/access, and NumPy dtype/layout/borrow and output handling. They all call the same Rust Tessera crate. Container/type checks happen at entry, outside the sort loops.
+Importing the package and using lists/standard-library arrays never imports NumPy. Unsupported containers, dtypes, keys and layouts raise explicit exceptions; there is no comparator fallback. The package includes PEP 561 stubs.
 
-Buffer access needs a separate safety design. A Python buffer export does not by itself grant an exclusive Rust mutable reference. Audit the actual pinned PyO3/rust-numpy versions and their current APIs before implementing access; do not copy legacy `PyBuffer::as_slice`/`as_mut_slice` examples with known aliasing problems. Concentrate unsafe pointer-to-slice conversion in one small adapter with explicit layout, lifetime and aliasing invariants.
+## Numeric keys
 
-- Keep interpreter access while extracting Python keys and manipulating object references.
-- Rust-owned key/index buffers or copies may sort while detached from Python.
-- Direct external-buffer sorting initially keeps the GIL and requires no concurrent access through any alias for the call's duration.
-- The GIL cannot stop NumPy or C threads that already released it, and rust-numpy's borrow tracking cannot exclude every foreign alias. Validate what the binding can enforce and document the remaining caller obligation.
-- The first release requires a GIL-enabled access model. Use the selected PyO3 version's explicit GIL requirement (currently spelled `gil_used = true`) and verify behavior on free-threaded interpreters; do not advertise a free-threaded wheel until that access design has been validated separately.
+Python integers widen losslessly through `i64`, `u64`, `i128` and `u128`. Values outside those ranges, or negative keys mixed with unsigned values above `i128::MAX`, raise `OverflowError`. Mixed integer/float keys raise `TypeError` unless explicitly normalized, for example with `key=float`. Strings, `Decimal`, `Fraction` and arbitrary comparison objects are not numeric keys; extended-precision floating keys require explicit conversion.
 
-## Space and benchmarks
+Floating ordering differs from Rust's bitwise `total_cmp`: signed zeros are equal, all NaNs are last in either direction, equal keys retain source order, and movement preserves original bits including NaN payloads. The adapter normalizes only keys. Ordinary finite/infinite values use monotonic unsigned encodings; descending inverts that encoding, and NaNs use the maximum key in either direction. Slices without NaNs or mixed signed zeros can use the engine's direct SIMD path, including transparent `Reverse<T>` for descending order.
 
-Do not advertise O(√n) auxiliary memory for the whole package: contiguous numeric in-place sorting uses the core's O(√n) plus bounded adapter storage, a sorted copy adds O(n) output plus sorting scratch, argsort adds O(n) index output (record any key storage), and list sorting adds O(n) key/index/reference storage.
+## Dependency boundaries
 
-Measure the entire public call (extraction, allocation, conversion, sort, writeback) against `list.sort()` for numeric lists, `list.sort(key=...)` for keyed lists, and `ndarray.sort(kind="stable")`, `np.sort(..., kind="stable")` and `np.argsort(..., kind="stable")` for arrays, with A/A controls, validated equivalent semantics, reported unsupported cases and conversion costs visible. No speed claim follows from using Rust or radix sort; prioritize contiguous numeric buffers, then measure the net benefit for lists.
+PyO3 owns buffer exports and primitive type/alignment validation; rust-numpy supplies actual ndarray metadata; NumPy owns traversal, conversion, snapshots, dtype movement and overlap analysis. Tessera owns ordering and selection. The binding maintains no general buffer-format grammar, multidimensional layout engine or exact overlap solver.
 
-## Repository and release
+NumPy adapters use a base `ndarray.view` throughout, so subclass properties, indexing and buffer hooks cannot substitute another storage source. `moveaxis`, basic lane indexing and `ravel("C")` cover NumPy-supported dimensionality/axes, positive and negative strides, unaligned input and broadcast reads. NumPy `nditer` over a broadcast scalar streams coordinates with state bounded by dimensionality; basic indexing retains input-backed callback records in C order without iterating storage a callback may resize. Streaming lane views avoids retaining a view object for every lane. Typed Rust `ndarray` views are unnecessary and would add their element-stride/dimension constraints.
 
-The binding lives in `python/` (maturin project, unpublished PyO3 crate, `tessera_order` package with stubs and `py.typed`, tests) with benchmarks in `bench/python/`. The CI router treats Python independently of Rust and C++ and enables its checks only once the project manifests exist; Rust core changes then select Python validation without releasing it, and Python tags build only Python with the embedded core. Use a maturin wheel matrix for mainstream Linux, macOS and Windows, with NumPy present and absent. Wheel records name the package version, actual core version, source commit, ABI, Python version, toolchain and flags, and release verifies which core dependency source the wheels used (published versions for releases, the local core in development). Design the trusted publisher and install tests with the implementation.
+`buffer.rs` executes one aligned, native-endian, contiguous numeric lane through `PyUntypedBuffer`. Such writable in-place lanes sort directly in existing storage. NumPy converts other lanes to native aligned scratch and uses `copyto` for writeback, preserving destination byte order. Scalar NumPy inputs become one-dimensional lanes before export, avoiding PyO3 0.30's rejection of scalar buffers with null shape/strides. Standard-library arrays use base descriptors for storage and copying, including platform-dependent integer widths.
 
-Order of work: specify and test numeric encodings, return types and exceptions while auditing buffer exclusivity; implement `array.array` and NumPy numeric paths with argsort; implement list key extraction, identity-preserving writeback, `out=` handling and both functions; validate identity and repeated references, key-call counts, extraction failure and callback mutation, integer bounds, mixed-key rejection, float bits, stable descending order, NumPy keyword compatibility, read-only and noncontiguous views, dtype errors and NumPy-free imports; then measure, build wheels and publish independently. Multidimensional `axis` and structured-dtype or multicolumn sorting stay deferred until real use cases appear, and internal tile, digit and insertion parameters are not Python API.
+In-place NumPy operations require writable, non-overlapping storage. Contiguous arrays need no further proof. Other arrays use NumPy's exact `shares_memory` analysis between adjacent halves of each nontrivial axis; detected overlap raises `ValueError`.
+
+Callable-key paths own independent snapshots before extraction. NumPy-authorized opaque `void` views preserve complete record bytes, including padding; reference-bearing/custom dtypes use NumPy's lifecycle-aware operations. Per-lane `take` and `copyto` apply Tessera's indices without a custom record mover or high-dimensional advanced indexing. Standard-library array records use byte slicing/joining and `frombytes` to preserve signaling NaN bits that scalar conversion could change. Lists retain strong references to original objects.
+
+Single-rank selection delegates directly to the core. Multiple ranks refine disjoint slices around median requested ranks. This remains adapter code because the core's public interface exposes single-rank selection; a shared multi-rank API needs separate review.
+
+## Mutation, ownership and threads
+
+Callbacks may have side effects; failures never roll those effects back. Before writeback, adapters compare live input against snapshots and raise `ValueError` on detected changes. Lists check lengths around callbacks and element identities before writes; arrays compare base length/bytes; NumPy compares actual metadata and record bytes or dtype-aware fields/object identities. Writability is rechecked after callbacks. No array export survives a callback, allowing resize detection instead of export-induced failures.
+
+PyO3 pins numeric storage until all Rust borrows end. Adapters establish writable, disjoint lanes before mutable borrowing. Numeric kernels hold the GIL on the calling thread until Rayon workers join; workers use pure Rust and never acquire the GIL. Owned key/index ordering can detach from the GIL. Callers must exclude simultaneous foreign C-level access to the same storage, including NumPy operations that release the GIL.
+
+The module requires a GIL-enabled interpreter (`gil_used = true` and an import-time check when available). After POSIX `fork`, cached pools are replaced by child-local pools without dropping inherited parent pools; global-pool requests also become child-local when needed, respecting `RAYON_NUM_THREADS` or available parallelism.
+
+## Space and validation
+
+Contiguous native in-place sorting retains core O(√n) auxiliary data storage, or O(P√n) with P workers. Converted layouts add O(lane_len) numeric data scratch; traversal metadata is bounded by dimensions. Value copies add O(n) output, index operations add O(n) indices, and callable-key/list operations retain O(n) snapshots, keys, indices and movement storage. NumPy owns overlap-analysis and conversion workspace; the whole package does not claim the core's memory bound.
+
+The shared Rust engine verdict remains separate from Python call costs, including allocation, conversion and writeback. Installed Python public-call benchmarks comparing against standard-library and NumPy references are tracked in the [roadmap](../../ROADMAP.md#python-binding) (follow-up PR #352).
+
+The standalone Cargo package is excluded from the root workspace and built by maturin, targeting Python 3.9+ with NumPy optional at runtime. [CI](../development/ci.md) owns validation coverage; release wheel/sdist workflows and publication integration are tracked in the [roadmap](../../ROADMAP.md#python-binding) (follow-up PR #352).

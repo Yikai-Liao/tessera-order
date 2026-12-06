@@ -80,7 +80,7 @@ func TestOneSidedCutPreservesStablePrefixAndOutlier(t *testing.T) {
 	e := testKeyed[row, uint64](func(r *row) uint64 {
 		return r.key
 	})
-	refine(rows, &e, 4, tileBytes)
+	refine(rows, &e, 4)
 	for i, id := range []int{0, 1, 3, 4, 5} {
 		if rows[i].id != id {
 			t.Fatalf("row %d has id %d", i, rows[i].id)
@@ -124,7 +124,7 @@ func TestEndpointAndOneSidedCutsPreserveStablePositions(t *testing.T) {
 			}
 			expected := slices.Clone(indices)
 			slices.SortStableFunc(expected, compare)
-			refine(indices, &e, rank, tileBytes)
+			refine(indices, &e, rank)
 			assertStableSelection(t, indices, expected, rank, compare)
 		}
 	}
@@ -183,7 +183,7 @@ func TestSparseExceptionsAndRunsProjectStableMembership(t *testing.T) {
 			rotateLeft(keys[length/2:], 1)
 		}
 		compare := func(a, b wideRow) int { return compareKey(Uint128{Lo: keys[*a.id]}, Uint128{Lo: keys[*b.id]}) }
-		for _, rank := range []int{allRanks, 0, 5, 18, 93, 167, 180, length - 1} {
+		for _, rank := range []int{AllRanks, 0, 5, 18, 93, 167, 180, length - 1} {
 			rows := make([]wideRow, length)
 			for i := range rows {
 				id := i
@@ -192,7 +192,7 @@ func TestSparseExceptionsAndRunsProjectStableMembership(t *testing.T) {
 			want := slices.Clone(rows)
 			slices.SortStableFunc(want, compare)
 			e := testKeyed[wideRow, uint64](func(row *wideRow) uint64 { return keys[*row.id] })
-			refine(rows, &e, rank, tileBytes)
+			refine(rows, &e, rank)
 			assertStableSelection(t, rows, want, rank, compare)
 		}
 	}
@@ -232,7 +232,7 @@ func TestTileCachesOddSizedRecords(t *testing.T) {
 	e := testKeyed[odd, uint16](key)
 	var scratch tileScratch[odd]
 	var counts [maxDigitBuckets]uint16
-	countingPasses(&scratch, values, []Digit{{Width: maxTileDigitBits}}, &counts, &e)
+	countingPasses(&scratch, values, []digit{{width: maxTileDigitBits}}, &counts, &e)
 	if !slices.Equal(values, expected) {
 		t.Fatal("odd record layout changed stable scatter")
 	}

@@ -17,16 +17,15 @@ const (
 func DirectParallel[K any](records []K, op Serial) []int {
 	workers := runtime.GOMAXPROCS(0)
 	if op != Indices && useSerial(len(records), recordBytes[K](), workers) {
-		return Direct(records, op, allRanks)
+		return Direct(records, op, AllRanks)
 	}
-	codec := BindKey[K]()
-	return runParallel(records, extractor[K]{get: func(record *K) Uint128 { return codec.Encode(*record) }, direct: true, mask: codec.VaryingMask, bulk: codec.bulk}, op, workers)
+	return runParallel(records, directExtractor(BindKey[K]()), op, workers)
 }
 
 func KeyedParallel[T, K any](records []T, key func(*T) K, op Serial) []int {
 	workers := runtime.GOMAXPROCS(0)
 	if op != Indices && useSerial(len(records), recordBytes[T](), workers) {
-		return Keyed(records, key, op, allRanks)
+		return Keyed(records, key, op, AllRanks)
 	}
 	codec := BindKey[K]()
 	return runParallel(records, extractor[T]{get: func(record *T) Uint128 { return codec.Encode(key(record)) }, mask: codec.VaryingMask}, op, workers)

@@ -17,6 +17,25 @@ type Codec[K any] struct {
 	bulk        *directOps[K]
 }
 
+// Every codec produces the same encoded key. The engine is generic only in
+// records; key widths are facts in masks, not another type hierarchy.
+type extractor[T any] struct {
+	get    func(*T) Uint128
+	first  func([]T) int
+	direct bool
+	mask   Uint128
+	bulk   *directOps[T]
+}
+
+func directExtractor[K any](codec Codec[K]) extractor[K] {
+	return extractor[K]{
+		get:    func(record *K) Uint128 { return codec.Encode(*record) },
+		direct: true,
+		mask:   codec.VaryingMask,
+		bulk:   codec.bulk,
+	}
+}
+
 func newCodec[K any](width uint, encode func(K) Uint128) Codec[K] {
 	return Codec[K]{Width: width, VaryingMask: lowMask(width), Encode: encode}
 }
@@ -157,9 +176,8 @@ func (Int128) radixCodec() Codec[Int128] {
 
 func floatBits[U uint32 | uint64](raw U) Uint128 {
 	sign := ^U(0) ^ (^U(0) >> 1)
-	floatMask := sign - 1
 	if raw&sign != 0 {
-		return Uint128{Lo: uint64(raw ^ (floatMask | sign))}
+		return Uint128{Lo: uint64(^raw)}
 	}
 	return Uint128{Lo: uint64(raw ^ sign)}
 }
@@ -199,6 +217,18 @@ type byteArray interface {
 		[9]byte | [10]byte | [11]byte | [12]byte | [13]byte | [14]byte | [15]byte | [16]byte
 }
 
+// Fixed byte arrays use big-endian digits, with zeroes above the effective width.
+func packArray[A byteArray](value A) Uint128 {
+	var bits Uint128
+	for i := 0; i < max(len(value)-8, 0); i++ {
+		bits.Hi = bits.Hi<<8 | uint64(value[i])
+	}
+	for i := max(len(value)-8, 0); i < len(value); i++ {
+		bits.Lo = bits.Lo<<8 | uint64(value[i])
+	}
+	return bits
+}
+
 func byteArrayCodec[K byteArray]() Codec[K] {
 	var zero K
 	return newCodec(uint(len(zero))*8, packArray[K])
@@ -236,15 +266,20 @@ func (PairKey[A, B]) radixCodec() Codec[PairKey[A, B]] {
 	return codec
 }
 
-// Digit is one pass worth of bits starting at Shift.
-type Digit struct {
-	Shift, Width uint
+// digit is one pass worth of bits starting at shift.
+type digit struct {
+	shift, width uint
 }
 
-func (digit Digit) Mask() Uint128 {
-	return lowMask(digit.Width).lsh(digit.Shift)
+func coveringDigit(varying Uint128) digit {
+	low := trailingBits(varying)
+	return digit{shift: low, width: uint(varying.bitLen()) - low}
 }
 
-func (digit Digit) Bucket(encoded Uint128) uint {
-	return uint(encoded.rsh(digit.Shift).Lo & (uint64(1)<<digit.Width - 1))
+func (d digit) mask() Uint128 {
+	return lowMask(d.width).lsh(d.shift)
+}
+
+func (d digit) bucket(encoded Uint128) int {
+	return int(encoded.rsh(d.shift).Lo & (uint64(1)<<d.width - 1))
 }

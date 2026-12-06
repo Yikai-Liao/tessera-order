@@ -6,7 +6,7 @@ import "github.com/Yikai-Liao/tessera-order/go/tessera/internal/engine"
 
 // Sort stably sorts records that are themselves keys.
 func Sort[K any](records []K) {
-	engine.Direct(records, engine.Refine, -1)
+	engine.Direct(records, engine.Refine, engine.AllRanks)
 }
 
 // SortByKey stably sorts records by key. The callback may run repeatedly
@@ -14,7 +14,7 @@ func Sort[K any](records []K) {
 // propagates and leaves the slice contents unspecified. Use SortByCachedKey
 // when key is expensive.
 func SortByKey[T, K any](records []T, key func(*T) K) {
-	engine.Keyed(records, key, engine.Refine, -1)
+	engine.Keyed(records, key, engine.Refine, engine.AllRanks)
 }
 
 // SortByCachedKey stably sorts records after extracting each key once in
@@ -29,7 +29,7 @@ func SortByCachedKey[T, K any](records []T, key func(*T) K) {
 // Argsort returns source indices in stable key order without rearranging
 // records. Equal keys keep increasing indices.
 func Argsort[K any](records []K) []int {
-	return engine.Direct(records, engine.Indices, -1)
+	return engine.Direct(records, engine.Indices, engine.AllRanks)
 }
 
 // ArgsortByKey returns source indices in stable key order without rearranging
@@ -37,7 +37,7 @@ func Argsort[K any](records []K) []int {
 // and its record pointer is valid for the duration of that call. A key panic
 // propagates.
 func ArgsortByKey[T, K any](records []T, key func(*T) K) []int {
-	return engine.Keyed(records, key, engine.Indices, -1)
+	return engine.Keyed(records, key, engine.Indices, engine.AllRanks)
 }
 
 // SelectNth places the record of stable rank index at records[index] and

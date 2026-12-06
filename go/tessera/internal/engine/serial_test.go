@@ -8,8 +8,7 @@ import (
 )
 
 func testDirect[V any]() extractor[V] {
-	codec := BindKey[V]()
-	return extractor[V]{get: func(value *V) Uint128 { return codec.Encode(*value) }, direct: true, mask: codec.VaryingMask}
+	return directExtractor(BindKey[V]())
 }
 
 func testKeyed[T, V any](key func(*T) V) extractor[T] {
@@ -19,7 +18,7 @@ func testKeyed[T, V any](key func(*T) V) extractor[T] {
 
 func assertStableSelection[T comparable](t testing.TB, got, want []T, rank int, compare func(T, T) int) {
 	t.Helper()
-	if rank != allRanks {
+	if rank != AllRanks {
 		if got[rank] != want[rank] {
 			t.Fatalf("rank %d selected wrong stable record", rank)
 		}
@@ -79,7 +78,7 @@ func TestTileCachesChangingClassifications(t *testing.T) {
 	})
 	var scratch tileScratch[ownedRow]
 	var counts [maxDigitBuckets]uint16
-	countingPasses(&scratch, rows, []Digit{{Width: 4}}, &counts, &e)
+	countingPasses(&scratch, rows, []digit{{width: 4}}, &counts, &e)
 	checkOwners(t, rows, original)
 	expected := slices.Clone(original)
 	slices.SortStableFunc(expected, func(a, b ownedRow) int { return ((a.id + 1) * 7 & 15) - ((b.id + 1) * 7 & 15) })
@@ -119,13 +118,14 @@ func checkBlockBands(t *testing.T, rows []ownedRow) {
 	e := testKeyed[ownedRow, uint64](func(r *ownedRow) uint64 { return r.key })
 	var buffers blockBuffers[ownedRow]
 	seen := make([]int, 0, len(want))
-	got := partitionBlocks(rows, 3, 7, &buffers, blockClassifier{digit: Digit{Width: 3}}, &e,
-		func(bucket, start, end int, band []ownedRow) {
-			seen = append(seen, bucket)
-			if start != want[bucket]-len(band) || end != want[bucket] || !slices.Equal(band, expected[start:end]) {
-				t.Fatalf("bucket %d range [%d,%d)", bucket, start, end)
-			}
-		})
+	p := newPartition(rows, 8, 7, &buffers)
+	scatterBlocks(&p, blockClassifier{digit: digit{width: 3}}, &e)
+	got := completeSerial(&p, func(bucket, start, end int, band []ownedRow) {
+		seen = append(seen, bucket)
+		if start != want[bucket]-len(band) || end != want[bucket] || !slices.Equal(band, expected[start:end]) {
+			t.Fatalf("bucket %d range [%d,%d)", bucket, start, end)
+		}
+	})
 	var nonempty []int
 	start := 0
 	for bucket, end := range want {
@@ -158,7 +158,7 @@ func TestNodeRoutes(t *testing.T) {
 	if plan := planNode(rows[:], varying, 64, &e); !plan.mode || plan.equal != (Uint128{Lo: 3}) {
 		t.Fatalf("equality route = %+v", plan)
 	}
-	if plan := planNode(rows[:], Uint128{Lo: 0x700}, 64, &e); plan.digit != (Digit{8, 3}) {
+	if plan := planNode(rows[:], Uint128{Lo: 0x700}, 64, &e); plan.digit != (digit{8, 3}) {
 		t.Fatalf("complete digit route = %+v", plan)
 	}
 }
@@ -194,12 +194,12 @@ func TestTileDigitPlansMatchExhaustiveOracle(t *testing.T) {
 			}
 			cost := 0
 			var mask Uint128
-			for _, digit := range plan.digits[:plan.passes] {
-				cost += 1 << digit.Width
-				if mask.and(digit.Mask()) != (Uint128{}) {
+			for _, d := range plan.digits[:plan.passes] {
+				cost += 1 << d.width
+				if mask.and(d.mask()) != (Uint128{}) {
 					t.Fatal("overlapping digits")
 				}
-				mask = mask.or(digit.Mask())
+				mask = mask.or(d.mask())
 			}
 			if plan.passes != passes || cost != slots || mask.Lo&varying != varying {
 				t.Fatalf("digits for %x width %d = %+v, expected %d passes and %d slots", varying, width, plan, passes, slots)

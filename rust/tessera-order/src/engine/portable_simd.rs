@@ -11,7 +11,8 @@
 //! The same generic code serves every key width and every backend.
 
 use super::key::RadixKey;
-use crate::engine::key::Direct;
+use crate::engine::key::{Direct, Unsigned};
+use crate::engine::order;
 use fearless_simd::prelude::*;
 use fearless_simd::{Level, Simd, dispatch, u8x16, u16x8};
 
@@ -66,18 +67,6 @@ pub trait SimdKey: Copy {
     /// preserving exact bit patterns. Only called when `lanes > 1`.
     fn store_decoded<S: Simd>(_vec: Self::Vec<S>, _slice: &mut [Self]) {
         unreachable!("store_decoded called on scalar SimdKey")
-    }
-
-    /// Lane `i` is true iff `left[i]`'s encoded key exceeds `right[i]`'s,
-    /// for the first [`Self::lanes`] pairs. Both slices have exact length
-    /// [`Self::lanes`]; only called when `lanes > 1`.
-    #[inline(always)]
-    fn pair_gt<S: Simd>(
-        simd: S,
-        left: &[Self],
-        right: &[Self],
-    ) -> <Self::Vec<S> as SimdBase<S>>::Mask {
-        Self::load_encoded(simd, left).simd_gt(Self::load_encoded(simd, right))
     }
 }
 
@@ -292,7 +281,142 @@ pub(crate) fn confirm_ascending<K: RadixKey>(values: &[K], previous: K::Encoded)
     previous <= values[0].encode() && first_inversion(values).is_none()
 }
 
+/// Offset of the first adjacent descending pair, using scalar extraction on short slices.
+#[inline]
+pub(crate) fn first_inversion_slice<K: RadixKey>(values: &[K]) -> Option<usize> {
+    if values.len() < SIMD_MIN {
+        return order::by_key(values, &mut Direct);
+    }
+    first_inversion(values)
+}
+
+/// Confirms non-increasing direct keys after `previous`, tracking strictness.
+#[inline]
+pub(crate) fn confirm_descending<K: RadixKey>(
+    values: &[K],
+    previous: K::Encoded,
+    strict: bool,
+) -> Option<bool> {
+    if values.len() < SIMD_MIN {
+        return order::confirm_descending(values, &mut Direct, previous, strict);
+    }
+    let first = values[0].encode();
+    (previous >= first).then(|| confirm_descending_simd(values, strict && previous != first))?
+}
+
+#[inline(never)]
+fn confirm_descending_simd<K: RadixKey>(values: &[K], strict: bool) -> Option<bool> {
+    // SAFETY: `Reverse<K>` is `#[repr(transparent)]` over `K`.
+    let rev = unsafe {
+        core::slice::from_raw_parts(
+            values.as_ptr().cast::<core::cmp::Reverse<K>>(),
+            values.len(),
+        )
+    };
+    dispatch!(Level::new(), simd => {
+        if !strict {
+            return scan_pairs::<false, _, _>(simd, rev).is_none().then_some(false);
+        }
+        match scan_pairs::<true, _, _>(simd, rev) {
+            None => Some(true),
+            Some(i) if values[i].encode() < values[i + 1].encode() => None,
+            Some(i) => scan_pairs::<false, _, _>(simd, &rev[i + 1..]).is_none().then_some(false),
+        }
+    })
+}
+
+/// Confirms every direct key in `values` encodes equal to `anchor`.
+#[inline]
+pub(crate) fn confirm_equal<K: RadixKey>(values: &[K], anchor: K::Encoded) -> bool {
+    if values.len() < SIMD_MIN {
+        return order::confirm_equal_block(values, &mut Direct, anchor);
+    }
+    values[0].encode() == anchor && scan_bits_simd::<true, K>(values, K::VARYING_MASK) == 0
+}
+
+/// Scans candidate-masked bitwise differences across `values`.
+#[inline]
+pub(crate) fn scan_varying_bits<K: RadixKey>(values: &[K], candidate: u128) -> u128 {
+    if candidate == 0 || values.len() < 2 {
+        return 0;
+    }
+    if values.len() < SIMD_MIN {
+        return order::scan_varying_bits(values, candidate, &mut Direct);
+    }
+    scan_bits_simd::<false, K>(values, candidate)
+}
+
+#[inline(never)]
+fn scan_bits_simd<const ANY: bool, K: RadixKey>(values: &[K], candidate: u128) -> u128 {
+    dispatch!(Level::new(), simd => scan_bits_with::<ANY, _, K>(simd, values, candidate))
+}
+
+#[inline(always)]
+fn scan_bits_with<const ANY: bool, S: Simd, K: RadixKey>(
+    simd: S,
+    values: &[K],
+    candidate: u128,
+) -> u128 {
+    let lanes = K::lanes::<S>();
+    if lanes == 1 {
+        debug_assert!(!ANY || candidate == K::VARYING_MASK);
+        return if ANY {
+            u128::from(!order::confirm_equal(
+                &values[1..],
+                &mut Direct,
+                values[0].encode(),
+            ))
+        } else {
+            order::scan_varying_bits(values, candidate, &mut Direct)
+        };
+    }
+    let anchor = K::load_encoded(simd, &[values[0]; 64][..lanes]);
+    let (first, w) = (values[0].encode().to_u128(), size_of::<K>());
+    let (mut acc, mut tail, mut idx, mut batch) = (
+        K::Vec::<S>::splat(simd, false.into()),
+        0u128,
+        1,
+        (4 * lanes).max(64),
+    );
+    loop {
+        let end = idx + batch.min(values.len() - idx);
+        while idx + 4 * lanes <= end {
+            let b = &values[idx..idx + 4 * lanes];
+            acc |= ((K::load_encoded(simd, &b[..lanes]) ^ anchor)
+                | (K::load_encoded(simd, &b[lanes..2 * lanes]) ^ anchor))
+                | ((K::load_encoded(simd, &b[2 * lanes..3 * lanes]) ^ anchor)
+                    | (K::load_encoded(simd, &b[3 * lanes..]) ^ anchor));
+            idx += 4 * lanes;
+        }
+        for v in &values[idx..end] {
+            tail |= v.encode().to_u128() ^ first;
+        }
+        idx = end;
+        let mut seen = tail;
+        for lane in acc.to_bytes().as_slice().chunks_exact(w) {
+            let mut b = [0u8; 16];
+            let dst = if cfg!(target_endian = "little") {
+                &mut b[..w]
+            } else {
+                &mut b[16 - w..]
+            };
+            dst.copy_from_slice(lane);
+            seen |= if cfg!(target_endian = "little") {
+                u128::from_le_bytes(b)
+            } else {
+                u128::from_be_bytes(b)
+            };
+        }
+        seen &= candidate;
+        if idx == values.len() || (ANY && seen != 0) || seen == candidate {
+            return seen;
+        }
+        batch = batch.saturating_mul(2);
+    }
+}
+
 /// Offset of the first adjacent pair that descends in key order.
+#[inline(never)]
 fn first_inversion<K: RadixKey>(values: &[K]) -> Option<usize> {
     dispatch!(Level::new(), simd => first_inversion_with(simd, values))
 }
@@ -300,78 +424,77 @@ fn first_inversion<K: RadixKey>(values: &[K]) -> Option<usize> {
 /// Scan under an already dispatched backend.
 #[inline(always)]
 fn first_inversion_with<S: Simd, K: RadixKey>(simd: S, values: &[K]) -> Option<usize> {
-    if values.len() < SIMD_MIN {
-        return crate::engine::order::by_key(values, &mut Direct);
-    }
-    let peel = PEEL.min(values.len() - 1);
-    if let Some(index) = crate::engine::order::by_key(&values[..=peel], &mut Direct) {
-        return Some(index);
-    }
-    scan_pairs(simd, &values[peel..]).map(|offset| offset + peel)
+    scan_pairs::<false, _, _>(simd, values)
 }
 
-/// One scan for every direct encoding, using explicit fearless SIMD pairs.
+/// Scalar pair scan without closures so dispatched SIMD callers keep target features.
 #[inline(always)]
-fn scan_pairs<S: Simd, K: RadixKey>(simd: S, values: &[K]) -> Option<usize> {
-    let lanes = K::lanes::<S>();
-    if lanes == 1 {
-        return crate::engine::order::by_key(values, &mut Direct);
-    }
-    let pairs = values.len().saturating_sub(1);
-    let block_len = 4 * lanes;
-    let mut index = 0;
-    while index + block_len <= pairs {
-        // Combine four native comparison masks in SIMD registers so ordered
-        // blocks pay one bitmask extraction without recomputing on a hit.
-        // Write the four calls directly instead of `array::from_fn`, which
-        // crosses a non-target-feature boundary and drops AVX2 inlining.
-        let block = &values[index..=index + block_len];
-        let m0 = K::pair_gt(simd, &block[..lanes], &block[1..1 + lanes]);
-        let m1 = K::pair_gt(
-            simd,
-            &block[lanes..2 * lanes],
-            &block[lanes + 1..2 * lanes + 1],
-        );
-        let m2 = K::pair_gt(
-            simd,
-            &block[2 * lanes..3 * lanes],
-            &block[2 * lanes + 1..3 * lanes + 1],
-        );
-        let m3 = K::pair_gt(
-            simd,
-            &block[3 * lanes..4 * lanes],
-            &block[3 * lanes + 1..4 * lanes + 1],
-        );
-        if ((m0 | m1) | (m2 | m3)).to_bitmask() != 0 {
-            let masks = [m0, m1, m2, m3];
-            for (vector, &mask) in masks.iter().enumerate() {
-                let bits = mask.to_bitmask();
-                if bits != 0 {
-                    return Some(index + vector * lanes + bits.trailing_zeros() as usize);
-                }
-            }
+fn first_bad_scalar<const OR_EQUAL: bool, K: RadixKey>(values: &[K]) -> Option<usize> {
+    let mut prev = values.first()?.encode();
+    for (i, v) in values[1..].iter().enumerate() {
+        let cur = v.encode();
+        if if OR_EQUAL { prev >= cur } else { prev > cur } {
+            return Some(i);
         }
-        index += block_len;
-    }
-    while index + lanes <= pairs {
-        let bits = K::pair_gt(
-            simd,
-            &values[index..index + lanes],
-            &values[index + 1..index + 1 + lanes],
-        )
-        .to_bitmask();
-        if bits != 0 {
-            return Some(index + bits.trailing_zeros() as usize);
-        }
-        index += lanes;
-    }
-    while index < pairs {
-        if values[index].encode() > values[index + 1].encode() {
-            return Some(index);
-        }
-        index += 1;
+        prev = cur;
     }
     None
+}
+
+/// One scan for every direct encoding (`OR_EQUAL` also flags equal adjacent pairs).
+#[inline(always)]
+fn scan_pairs<const OR_EQUAL: bool, S: Simd, K: RadixKey>(simd: S, values: &[K]) -> Option<usize> {
+    let lanes = K::lanes::<S>();
+    let mut base = 0;
+    if values.len() >= SIMD_MIN && lanes > 1 {
+        let peel = PEEL.min(values.len() - 1);
+        if let Some(i) = first_bad_scalar::<OR_EQUAL, K>(&values[..=peel]) {
+            return Some(i);
+        }
+        let rest = &values[peel..];
+        let pairs = rest.len().saturating_sub(1);
+        let block_len = 4 * lanes;
+        let mut index = 0;
+        macro_rules! bad {
+            ($src:expr, $o:expr) => {{
+                let (l, r) = (
+                    K::load_encoded(simd, &$src[$o..$o + lanes]),
+                    K::load_encoded(simd, &$src[$o + 1..=$o + lanes]),
+                );
+                if OR_EQUAL { l.simd_ge(r) } else { l.simd_gt(r) }
+            }};
+        }
+        while index + block_len <= pairs {
+            // Combine four native comparison masks in SIMD registers without crossing
+            // a non-target-feature closure boundary; slice the block once so inner
+            // lane loads share a single bounds check.
+            let block = &rest[index..=index + block_len];
+            let (m0, m1, m2, m3) = (
+                bad!(block, 0),
+                bad!(block, lanes),
+                bad!(block, 2 * lanes),
+                bad!(block, 3 * lanes),
+            );
+            if ((m0 | m1) | (m2 | m3)).to_bitmask() != 0 {
+                for (v, m) in [m0, m1, m2, m3].into_iter().enumerate() {
+                    let bits = m.to_bitmask();
+                    if bits != 0 {
+                        return Some(peel + index + v * lanes + bits.trailing_zeros() as usize);
+                    }
+                }
+            }
+            index += block_len;
+        }
+        while index + lanes <= pairs {
+            let bits = bad!(rest, index).to_bitmask();
+            if bits != 0 {
+                return Some(peel + index + bits.trailing_zeros() as usize);
+            }
+            index += lanes;
+        }
+        base = peel + index;
+    }
+    first_bad_scalar::<OR_EQUAL, K>(&values[base..]).map(|i| base + i)
 }
 
 macro_rules! integer_key {
@@ -508,6 +631,25 @@ mod tests {
     }
 
     fn check_sorted_scans<K: RadixKey>(mut values: Vec<K>) {
+        if !values.is_empty() {
+            let full = K::VARYING_MASK;
+            let expected = crate::engine::order::scan_varying_bits(&values, full, &mut Direct);
+            assert_eq!(scan_varying_bits(&values, full), expected);
+            assert_eq!(confirm_equal(&values, values[0].encode()), expected == 0);
+        }
+        let mut desc = values.clone();
+        desc.reverse();
+        if let Some(df) = desc.first() {
+            let tied = desc.windows(2).any(|w| w[0].encode() == w[1].encode());
+            assert_eq!(
+                confirm_descending(&desc[1..], df.encode(), true),
+                Some(!tied)
+            );
+            assert_eq!(
+                confirm_descending(&desc[1..], df.encode(), false),
+                Some(false)
+            );
+        }
         if let Some(first) = values.first() {
             assert!(confirm_ascending(&values, first.encode()));
             if let Some(larger) = values.iter().find(|value| value.encode() > first.encode()) {

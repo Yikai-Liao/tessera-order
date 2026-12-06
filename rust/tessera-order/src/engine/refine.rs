@@ -25,7 +25,6 @@ mod spans;
 
 use crate::engine::tile;
 
-use crate::engine::order::scan_varying_bits;
 use crate::engine::thresholds::{TILE_BYTES, insertion_limit};
 use crate::engine::workspace::Workspace;
 use plan::{NodePlan, plan_node};
@@ -299,7 +298,7 @@ fn resolve_varying<T, E: Extract<T>>(
     if matches!(sampled, Order::Ascending | Order::Descending { .. }) {
         return Err(sampled);
     }
-    let varying = scan_varying_bits(records, candidate, extractor);
+    let varying = extractor.scan_varying_bits(records, candidate);
     if varying == 0 {
         return Err(Order::Ascending);
     }
@@ -475,13 +474,7 @@ fn confirm_order<T, E: Extract<T>>(records: &[T], extractor: &mut E) -> Order {
         // endpoints. Equal endpoints require a constant middle.
         let last = extractor.key(last);
         if current == last {
-            let anchor = current.to_u128();
-            return if middle.chunks(64).all(|block| {
-                block
-                    .iter()
-                    .fold(0, |diff, r| diff | (extractor.key(r).to_u128() ^ anchor))
-                    == 0
-            }) {
+            return if extractor.confirm_equal(middle, current) {
                 Order::Ascending
             } else {
                 Order::Unsorted
@@ -498,15 +491,9 @@ fn confirm_order<T, E: Extract<T>>(records: &[T], extractor: &mut E) -> Order {
             Order::Unsorted
         };
     }
-    for record in tail {
-        let after = extractor.key(record);
-        if current < after {
-            return Order::Unsorted;
-        }
-        strict &= current != after;
-        current = after;
-    }
-    Order::Descending { strict }
+    extractor
+        .confirm_descending(tail.as_slice(), current, strict)
+        .map_or(Order::Unsorted, |strict| Order::Descending { strict })
 }
 
 /// Finishes a strictly descending array: every key is distinct, so one
@@ -885,10 +872,7 @@ mod tests {
 
     #[test]
     fn variation_stays_within_candidate() {
-        assert_eq!(
-            scan_varying_bits(&[0u64, u64::MAX], 0xff, &mut Direct),
-            0xff
-        );
+        assert_eq!(Direct.scan_varying_bits(&[0u64, u64::MAX], 0xff), 0xff);
     }
 
     #[test]
@@ -901,12 +885,12 @@ mod tests {
                     .iter()
                     .fold(0, |bits, key| bits | (key ^ records[0]));
                 assert_eq!(
-                    scan_varying_bits(&records, candidate, &mut Direct),
+                    Direct.scan_varying_bits(&records, candidate),
                     expected & candidate
                 );
             }
             let narrow = alloc::vec![17u8; len];
-            assert_eq!(scan_varying_bits(&narrow, u8::MAX as u128, &mut Direct), 0);
+            assert_eq!(Direct.scan_varying_bits(&narrow, u8::MAX as u128), 0);
         }
     }
 
@@ -1045,7 +1029,7 @@ mod tests {
                 calls += 1;
                 *k
             });
-            assert_eq!(scan_varying_bits(&keys, mask, &mut ext), mask);
+            assert_eq!(ext.scan_varying_bits(&keys, mask), mask);
             assert!(calls < keys.len(), "read all {calls} records");
         }
         assert_early_stop(false, &[true]);

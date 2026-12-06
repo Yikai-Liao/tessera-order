@@ -143,15 +143,15 @@ impl SourceOrder {
         // Each disjoint inverted pair costs at least one deletion. Scan each
         // surviving run before writing its span to keep metadata off the hot loop.
         while index < len {
-            let mut previous = extractor.key(&records[index]);
             if let Some(last) = runs.last_mut() {
                 let source = last.end - 1;
                 let held = extractor.key(&records[source]);
-                if held > previous {
+                let next = extractor.key(&records[index]);
+                if held > next {
                     if removed.len() + 2 > limit {
                         return None;
                     }
-                    removed.extend([(held, source), (previous, index)]);
+                    removed.extend([(held, source), (next, index)]);
                     last.end -= 1;
                     if last.start == last.end {
                         runs.pop();
@@ -161,14 +161,9 @@ impl SourceOrder {
                 }
             }
             let start = index;
-            index += 1;
-            index += records[index..]
-                .iter()
-                .position(|r| {
-                    let next = extractor.key(r);
-                    core::mem::replace(&mut previous, next) > next
-                })
-                .unwrap_or(len - index);
+            index = extractor
+                .first_inversion(&records[start..])
+                .map_or(len, |offset| start + offset + 1);
             // A changing key can erase an inversion between its two probes.
             // Keep adjacent source intervals coalesced even in that case.
             if let Some(last) = runs.last_mut()

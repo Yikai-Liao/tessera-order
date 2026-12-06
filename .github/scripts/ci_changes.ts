@@ -26,6 +26,8 @@ const ROUTES: [RegExp, Lane[]][] = [
     [],
   ],
   [/^(python\/|\.github\/workflows\/python-ci\.yml$|\.github\/actions\/python-test\/)/, ["python"]],
+  // Installed-package pyperf fixtures are not inputs of the Rust or Go measurement jobs.
+  [/^bench\/python\//, []],
   [PLAN_THRESHOLDS, ["rust", "python", "benchmark", "benchmark_go", "docs"]],
   // The comparison worker imports this module through its local replace directive.
   [/^go\/tessera\//, ["go", "comparison", "benchmark_go"]],
@@ -38,7 +40,7 @@ const ROUTES: [RegExp, Lane[]][] = [
   [/^(docs\/|assets\/)|\.md$/, ["docs"]],
   // These workflows run independently of the automatic build/test pipeline.
   [
-    /^(\.github\/workflows\/(dco|pr-title|release|rust-release|go-release|bench-diagnostics|main-benchmarks)\.yml$|\.github\/actions\/push-benchmark-data\/)/,
+    /^(\.github\/workflows\/(dco|pr-title|release|rust-release|go-release|python-release|bench-diagnostics|main-benchmarks)\.yml$|\.github\/actions\/push-benchmark-data\/)/,
     [],
   ],
   // Tests and package metadata exercise Rust checks without changing PR measurements.
@@ -67,7 +69,7 @@ const ROUTES: [RegExp, Lane[]][] = [
   ],
   // Tooling that renders or reads results and never builds or times a sorting implementation.
   [
-    /\.test\.ts$|^bench\/(code-(change|source)\.ts$|continuous\/|report\/|local\/(report|counters|layout)\.ts$)|^\.github\/scripts\/|^tools\/(code|status|repository)\.ts$|^(biome|tsconfig)\.json$/,
+    /\.test\.ts$|^bench\/(code-(change|source)\.ts$|continuous\/|report\/|local\/(report|counters|layout)\.ts$)|^\.github\/scripts\/|^tools\/(code|status|repository|experiments)\.ts$|^(biome|tsconfig)\.json$/,
     [],
   ],
   [/^bench\/tracking\//, ["benchmark", "benchmark_go"]],

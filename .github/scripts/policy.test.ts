@@ -130,12 +130,13 @@ test("routing keeps library, comparison and revision checks with their owners", 
     "agents/openai.yaml",
     "references/design-deep-modules.md",
   );
-  checkIn({}, "tools", "status.ts", "code.ts", "repository.ts");
+  checkIn({}, "tools", "status.ts", "code.ts", "repository.ts", "experiments.ts");
   checkIn({}, "bench", "code-change.ts", "code-source.ts", "continuous/markdown.ts");
   checkIn({}, "bench", "local/report.ts", "continuous/index.test.ts", "rust/native/build.test.ts");
-  check({}, "bench/plans/diagnostics.toml", ".github/actions/push-benchmark-data/action.yml");
+  check({}, "bench/plans/diagnostics.toml", "bench/python/cases.py");
+  check({}, ".github/actions/push-benchmark-data/action.yml");
   checkIn({}, ".github", "dependabot.yml", "pull_request_template.md", "scripts/publish-report.ts");
-  for (const w of ["dco", "pr-title", "release", "rust-release", "go-release"])
+  for (const w of ["dco", "pr-title", "release", "rust-release", "go-release", "python-release"])
     check({}, `.github/workflows/${w}.yml`);
   for (const w of ["bench-diagnostics", "main-benchmarks"]) check({}, `.github/workflows/${w}.yml`);
 

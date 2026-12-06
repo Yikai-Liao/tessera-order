@@ -181,7 +181,7 @@ jobs:
           pattern: paired-*-${{ needs.prepare.outputs.artifact }}
           # A single download match extracts directly into the destination.
           path: ${{ fromJSON(needs.prepare.outputs.matrix).include[0].shard == '1/1' && format('{0}/paired/paired-1-{1}', runner.temp, needs.prepare.outputs.artifact) || format('{0}/paired', runner.temp) }}
-      - uses: bencherdev/bencher@7de3c69a85380826613050826b4bce062be2f07d # v0.6.16
+      - uses: bencherdev/bencher@c1af422ce465c0caec8070ec00e1966ba24c0ef1 # v0.6.19
         continue-on-error: true
         if: inputs.publish && inputs.reused-from == '' && needs.measure.result == 'success'
         with:

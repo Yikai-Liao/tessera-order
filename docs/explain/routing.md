@@ -109,7 +109,7 @@ A node may already consist of two runs separated by its top varying bit: all key
 Otherwise the node is split on the digit under its highest varying bit, with the [stable block partition](block-partition.md). The width is chosen in two steps:
 
 1. Aim for children of half a tile: enough bits for `n / (tile records / 2)` children, clamped to 3–8 bits. Wider splits measured slower on 10 million records because of page and TLB pressure.
-2. Check the key sample against the digit. If it hits fewer than a quarter of the digit's buckets, the keys are concentrated: widen by 2 bits and check again, up to 12 bits. Beyond 9 bits, 128 keys cannot fill a quarter of the buckets, so widening continues without the check. Widening stops at bits no key varies in, which would add empty buckets without separating any keys.
+2. When the highest varying bits form two separated runs across an interior constant gap, pack them into one order-preserving node pass and widen up to 12 bits within a `2 * len` minimum block-scratch cap while the sample hits fewer than both the target child count and a quarter of the buckets. Otherwise keep a contiguous top window and check the key sample against the digit: if it hits fewer than a quarter of the digit's buckets, widen by 2 bits and check again, up to 12 bits (beyond 9 bits, 128 keys cannot fill a quarter of the buckets, so widening continues without the check, stopping at bits no key varies in).
 
 While the partition completes, each child that fits a tile is finished at once, while its records are still in cache. Larger children are routed again afterwards.
 

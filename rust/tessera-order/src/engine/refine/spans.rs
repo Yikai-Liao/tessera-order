@@ -113,7 +113,7 @@ impl SourceOrder {
         record_bytes: usize,
     ) -> Option<Self> {
         let len = records.len();
-        if len < plan::KEY_SAMPLE_LEN || plan::complete_digit(varying).is_some() {
+        if len < plan::KEY_SAMPLE_LEN || plan::has_complete_split(varying) {
             return None;
         }
         let limit = Self::exception_limit::<E::Value>(len, record_bytes);

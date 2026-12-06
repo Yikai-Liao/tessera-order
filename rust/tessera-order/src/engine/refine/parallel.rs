@@ -324,8 +324,31 @@ impl<T: Send, E: Extract<T> + Clone + Send + Sync> Sorter<'_, T, E> {
                     required,
                 );
             }
+            NodePlan::Packed(runs) => {
+                self.partition_root_packed(records, varying, runs, shards, required);
+            }
             plan => self.execute_node(records, varying, plan, required),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn partition_root_packed(
+        &mut self,
+        records: &mut [T],
+        varying: u128,
+        runs: PackedRuns,
+        shards: usize,
+        required: Requirement,
+    ) {
+        let split = Split::packed(runs, varying);
+        self.partition_root(
+            records,
+            KeyRuns::new(self.extractor.clone(), runs),
+            split,
+            shards,
+            required,
+        );
     }
 
     /// Partitions the root by `classifier` across `shards`, finishing balanced

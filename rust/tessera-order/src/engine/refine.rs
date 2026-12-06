@@ -36,7 +36,7 @@ use alloc::vec::Vec;
 use crate::engine::block;
 use crate::engine::block::Classify;
 use crate::engine::key::{
-    self, Digit, Direct, Extract, KeyDigit, KeyHalf, Rank, Unsigned, bit_len,
+    self, Digit, Direct, Extract, KeyDigit, KeyHalf, KeyRuns, PackedRuns, Rank, Unsigned, bit_len,
 };
 
 /// Positions to finish in the current slice. Movement always completes every band.
@@ -92,6 +92,16 @@ impl Split {
         Self {
             radix: digit.width,
             candidate: varying & !digit.mask::<V>().to_u128(),
+            finished: None,
+        }
+    }
+
+    /// The split a packed two-run classification leaves: every child holds
+    /// both runs constant, so those bits leave the remaining candidate mask.
+    fn packed(runs: PackedRuns, varying: u128) -> Self {
+        Self {
+            radix: runs.width(),
+            candidate: varying & !runs.mask(),
             finished: None,
         }
     }
@@ -630,7 +640,44 @@ impl<T, E: Extract<T>> Sorter<'_, T, E> {
                 );
                 (ends, split)
             }
+            NodePlan::Packed(runs) => {
+                self.execute_packed_node(records, varying, runs, required);
+                return;
+            }
         };
+        self.refine_children(records, &ends, split, required);
+    }
+
+    /// Cold two-run packed node partition kept out of the contiguous node path.
+    #[cold]
+    #[inline(never)]
+    fn execute_packed_node(
+        &mut self,
+        records: &mut [T],
+        varying: u128,
+        runs: PackedRuns,
+        required: Requirement,
+    ) {
+        let split = Split::packed(runs, varying);
+        let ends = split.partition(
+            records,
+            KeyRuns::new(&mut *self.extractor, runs),
+            |runs| &mut *runs.extractor,
+            self.scratch,
+            self.tile_len,
+            required,
+        );
+        self.refine_children(records, &ends, split, required);
+    }
+
+    #[inline]
+    fn refine_children(
+        &mut self,
+        records: &mut [T],
+        ends: &[usize],
+        split: Split,
+        required: Requirement,
+    ) {
         let mut start = 0;
         for (bucket, &end) in ends.iter().enumerate() {
             if end - start > self.tile_len

@@ -598,7 +598,7 @@ pub(crate) struct Direct;
 unsafe impl<K: RadixKey> Extract<K> for Direct {
     const DIRECT: Option<DirectKeys<K>> = Some(DirectKeys {
         shift: 0,
-        count: count_keys::<K>,
+        count: Some(count_keys::<K>),
         can_finish_msd: crate::engine::portable_simd::can_finish_msd::<K>,
         finish_msd: crate::engine::portable_simd::finish_msd::<K>,
     });
@@ -632,12 +632,14 @@ unsafe impl<K: RadixKey> Extract<K> for Direct {
 /// direct-key finishing eligibility cannot disagree. Counting retains the shared
 /// bits outside its full-record window; an extractor's projection alone need not
 /// identify a record.
+type CountFn<T> = fn(&mut [T], usize, usize, bool);
+
 pub(crate) struct DirectKeys<T> {
     /// Position of the extractor's key bit 0 in the record's encoded key.
     shift: usize,
     /// Counts/fills a window in the full encoding, whose outside bits agree.
     /// The final flag selects parallel execution when the `rayon` feature is on.
-    count: fn(&mut [T], usize, usize, bool),
+    count: Option<CountFn<T>>,
     /// Whether SIMD MSD finishing supports this key type on the active CPU.
     pub(crate) can_finish_msd: fn() -> bool,
     /// Finishes MSD-partitioned records in place when bounded by `largest`.
@@ -661,15 +663,16 @@ pub(crate) fn try_count_window<T, E: Extract<T>>(
     width: usize,
     parallel: bool,
 ) -> bool {
-    match E::DIRECT {
-        Some(direct) if (1..=SMALL_WINDOW_BITS).contains(&width) => {
-            if !records.is_empty() {
-                (direct.count)(records, low + direct.shift, width, parallel);
-            }
-            true
+    if let Some(direct) = E::DIRECT
+        && let Some(count) = direct.count
+        && (1..=SMALL_WINDOW_BITS).contains(&width)
+    {
+        if !records.is_empty() {
+            count(records, low + direct.shift, width, parallel);
         }
-        _ => false,
+        return true;
     }
+    false
 }
 
 fn count_keys<K: RadixKey>(records: &mut [K], low: usize, width: usize, parallel: bool) {
@@ -792,6 +795,89 @@ unsafe impl<T, E: Extract<T>, const SHIFT: usize> Extract<T> for KeyHalf<E, SHIF
     #[inline]
     fn key(&mut self, record: &T) -> u64 {
         self.0.key(record).to_u128().wrapping_shr(SHIFT as u32) as u64
+    }
+}
+
+fn no_simd_msd() -> bool {
+    false
+}
+fn finish_no_msd(_: &mut [usize], _: usize) -> bool {
+    false
+}
+
+/// Packed `(prefix << shift) | source_index` words whose equal prefixes retain
+/// ascending `source_index` order across stable passes.
+#[derive(Clone, Copy)]
+pub(crate) struct PrefixWords(pub usize);
+
+// SAFETY: projection is deterministic and panic-free; stable passes preserve
+// ascending `source_index` on ties so full-`usize` SIMD order, MSD finishing
+// and insertion match `(prefix, source_index)` order while `count` is disabled.
+unsafe impl Extract<usize> for PrefixWords {
+    const DIRECT: Option<DirectKeys<usize>> = Some(DirectKeys {
+        shift: 0,
+        count: None,
+        can_finish_msd: crate::engine::portable_simd::can_finish_msd::<usize>,
+        finish_msd: crate::engine::portable_simd::finish_msd::<usize>,
+    });
+    type Value = usize;
+
+    #[inline(always)]
+    fn key(&mut self, word: &usize) -> usize {
+        *word >> self.0
+    }
+
+    #[inline]
+    fn confirm_ascending(&mut self, records: &[usize], previous: usize) -> bool {
+        records.first().is_none_or(|w| previous <= (*w >> self.0))
+            && crate::engine::portable_simd::confirm_ascending(records, 0)
+    }
+
+    #[inline]
+    fn finish_insertion(&mut self, records: &mut [usize]) {
+        crate::engine::portable_simd::finish_insertion(records);
+    }
+
+    #[inline]
+    fn insertion_sort(&mut self, records: &mut [usize], budget: usize) -> Option<usize> {
+        crate::engine::portable_simd::insertion_sort(records, budget)
+    }
+}
+
+/// Evaluates an extractor against immutable source records through `usize` indices.
+pub(crate) struct Indexed<'a, T, E> {
+    pub values: &'a [T],
+    pub extractor: E,
+}
+
+impl<T, E: Clone> Clone for Indexed<'_, T, E> {
+    fn clone(&self) -> Self {
+        Self {
+            values: self.values,
+            extractor: self.extractor.clone(),
+        }
+    }
+}
+
+// SAFETY: inherits determinism/panic-freedom from `E::DIRECT` (enabling uncached
+// tile scatter on direct keys) while disabling counted-key reconstruction and SIMD MSD.
+unsafe impl<T, E: Extract<T>> Extract<usize> for Indexed<'_, T, E> {
+    const DIRECT: Option<DirectKeys<usize>> = if E::DIRECT.is_some() {
+        Some(DirectKeys {
+            shift: 0,
+            count: None,
+            can_finish_msd: no_simd_msd,
+            finish_msd: finish_no_msd,
+        })
+    } else {
+        None
+    };
+    type Value = E::Value;
+    const KEY_MASK: u128 = E::KEY_MASK;
+
+    #[inline(always)]
+    fn key(&mut self, &index: &usize) -> E::Value {
+        self.extractor.key(&self.values[index])
     }
 }
 

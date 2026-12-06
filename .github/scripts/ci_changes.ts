@@ -19,9 +19,10 @@ const PLAN_THRESHOLDS = /^rust\/tessera-order\/src\/engine\/thresholds\.rs$/;
  * an unclassified file is not known to be harmless.
  */
 const ROUTES: [RegExp, Lane[]][] = [
-  // Repository metadata that no automatic lane reads. `fuzz/` is outside the Cargo workspace.
+  // Repository metadata and agent skills that no automatic lane reads. `fuzz/` is outside the
+  // Cargo workspace.
   [
-    /^(\.editorconfig$|\.github\/(ISSUE_TEMPLATE\/|pull_request_template\.md$|dependabot\.yml$)|fuzz\/)/,
+    /^(\.editorconfig$|\.github\/(ISSUE_TEMPLATE\/|pull_request_template\.md$|dependabot\.yml$)|fuzz\/|\.agents\/|skills-lock\.json$)/,
     [],
   ],
   [PLAN_THRESHOLDS, ["rust", "benchmark", "benchmark_go", "docs"]],

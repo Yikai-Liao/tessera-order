@@ -108,6 +108,14 @@ test("routing keeps library, comparison and revision checks with their owners", 
   check({ ...bothBench, docs: true }, "bench/tracking/history.ts");
   check({ ...benchAll, docs: true }, "package.json", "bun.lock");
   check({}, ".editorconfig", "biome.json", "tsconfig.json", "fuzz/fuzz_targets/sort.rs");
+  check({}, "skills-lock.json");
+  checkIn(
+    {},
+    ".agents/skills/software-design-philosophy",
+    "SKILL.md",
+    "agents/openai.yaml",
+    "references/design-deep-modules.md",
+  );
   checkIn({}, "tools", "status.ts", "code.ts", "repository.ts");
   checkIn({}, "bench", "code-change.ts", "code-source.ts", "continuous/markdown.ts");
   checkIn({}, "bench", "local/report.ts", "continuous/index.test.ts", "rust/native/build.test.ts");

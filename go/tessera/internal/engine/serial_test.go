@@ -17,10 +17,18 @@ func testKeyed[T, V any](key func(*T) V) extractor[T] {
 	return extractor[T]{get: func(value *T) Uint128 { return codec.Encode(key(value)) }, mask: codec.VaryingMask}
 }
 
-func caught(action func()) (value any) {
-	defer func() { value = recover() }()
-	action()
-	return
+func assertStableSelection[T comparable](t testing.TB, got, want []T, rank int, compare func(T, T) int) {
+	t.Helper()
+	if rank != allRanks {
+		if got[rank] != want[rank] {
+			t.Fatalf("rank %d selected wrong stable record", rank)
+		}
+		slices.SortStableFunc(got[:rank], compare)
+		slices.SortStableFunc(got[rank+1:], compare)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("rank %d changed stable membership", rank)
+	}
 }
 
 type ownedRow struct {

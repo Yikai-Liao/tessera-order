@@ -193,13 +193,7 @@ func TestDirectWideHalfAndCrossWord(t *testing.T) {
 		}
 		expected := slices.Clone(keys)
 		slices.SortFunc(expected, func(a, b Uint128) int {
-			if a.Hi < b.Hi || a.Hi == b.Hi && a.Lo < b.Lo {
-				return -1
-			}
-			if a == b {
-				return 0
-			}
-			return 1
+			return cmp.Or(cmp.Compare(a.Hi, b.Hi), cmp.Compare(a.Lo, b.Lo))
 		})
 		Sort(keys)
 		if !slices.Equal(keys, expected) {
@@ -259,7 +253,7 @@ func TestSelectRejectsIndexBeforeCallingKey(t *testing.T) {
 }
 
 func TestOrderedAndConstantInPlaceAllocateNothing(t *testing.T) {
-	for _, n := range []int{5, 4096, 16384} {
+	for _, n := range []int{5, 4096, 16384, 65536} {
 		for _, constant := range []bool{false, true} {
 			direct := make([]uint64, n)
 			keyed := make([]testRow, n)
@@ -275,9 +269,21 @@ func TestOrderedAndConstantInPlaceAllocateNothing(t *testing.T) {
 			}
 			ops := []operation{
 				{"Sort", func() { Sort(direct) }},
-				{"SortByKey", func() { SortByKey(keyed, rowKey) }},
+				{"SortByKey", func() {
+					calls := 0
+					SortByKey(keyed, func(row *testRow) uint64 { calls++; return row.key })
+					if calls == 0 {
+						t.Fatal("key was not called")
+					}
+				}},
 				{"SelectNth", func() { SelectNth(direct, n/2) }},
-				{"SelectNthByKey", func() { SelectNthByKey(keyed, n/2, rowKey) }},
+				{"SelectNthByKey", func() {
+					calls := 0
+					SelectNthByKey(keyed, n/2, func(row *testRow) uint64 { calls++; return row.key })
+					if calls == 0 {
+						t.Fatal("key was not called")
+					}
+				}},
 			}
 			if n == 4096 {
 				compact := make([]uint64, n)

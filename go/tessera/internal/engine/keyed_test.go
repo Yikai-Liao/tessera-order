@@ -40,14 +40,7 @@ func checkKeyedIntegerReader[I integer](t *testing.T) {
 			want[i].touched = true
 		}
 		slices.SortStableFunc(want, func(a, b row) int {
-			x, y := codec.Encode(mapped(a.key)), codec.Encode(mapped(b.key))
-			if less(x, y) {
-				return -1
-			}
-			if less(y, x) {
-				return 1
-			}
-			return 0
+			return compareKey(codec.Encode(mapped(a.key)), codec.Encode(mapped(b.key)))
 		})
 		nested := false
 		Keyed(records, func(value *row) I {

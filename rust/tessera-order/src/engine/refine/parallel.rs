@@ -3,7 +3,7 @@
 //! Parallel root partition and completion of materialized buckets.
 
 use super::*;
-use crate::engine::key::{ByKey, RadixKey};
+use crate::engine::key::{Indexed, PrefixWords};
 use crate::engine::workspace::WorkspacePool;
 use rayon::prelude::*;
 
@@ -39,27 +39,30 @@ struct ParallelRoot;
 
 /// Packs key prefixes into spare index bits, sorts through the parallel root,
 /// then unmasks indices and refines remaining prefix ties in parallel.
-pub(crate) fn argsort<T: Sync, K: RadixKey>(
+pub(crate) fn argsort<T: Sync, E: Extract<T> + Clone + Send + Sync>(
     values: &[T],
-    key: impl Fn(&T) -> K + Sync,
+    mut extractor: E,
 ) -> Vec<usize> {
     let tile_len = tile_capacity::<usize>(TILE_BYTES);
     let len = values.len();
     assert!(len <= isize::MAX as usize / size_of::<usize>());
     let bytes = len.saturating_mul(size_of::<T>().max(size_of::<usize>()));
     if len < 4 * tile_len || bytes < MIN_PARALLEL_BYTES || rayon::current_num_threads() == 1 {
-        return super::argsort(values, key);
+        return super::argsort(values, extractor);
     }
-    let indexed = ByKey(|i: &usize| key(&values[*i]));
-    let mut extract = ByKey(&key);
-    let sampled = probe_order(values, &mut extract);
-    let varying = match resolve_varying(values, sampled, K::VARYING_MASK, &mut extract) {
+    let sampled = probe_order(values, &mut extractor);
+    let varying = match resolve_varying(values, sampled, E::KEY_MASK, &mut extractor) {
         Ok(varying) => varying,
         Err(order) => {
             let mut out: Vec<usize> = (0..len).into_par_iter().collect();
-            finish_ordered(&mut out, order, &mut indexed.clone());
+            let mut indexed = Indexed { values, extractor };
+            finish_ordered(&mut out, order, &mut indexed);
             return out;
         }
+    };
+    let indexed = Indexed {
+        values,
+        extractor: extractor.clone(),
     };
     let index_bits = bit_len((len - 1) as u128);
     // `len <= isize::MAX / size_of::<usize>()` leaves at least two spare bits.
@@ -73,13 +76,16 @@ pub(crate) fn argsort<T: Sync, K: RadixKey>(
     let mut words: Vec<usize> = values
         .par_iter()
         .enumerate()
-        .map(|(i, r)| {
-            (((key(r).encode().to_u128() >> prefix_shift) as usize & prefix_mask) << index_bits) | i
-        })
+        .map_init(
+            || extractor.clone(),
+            |ext, (i, r)| {
+                (((ext.key(r).to_u128() >> prefix_shift) as usize & prefix_mask) << index_bits) | i
+            },
+        )
         .collect();
     Sorter {
         scratch: &mut Workspace::new(),
-        extractor: &mut ByKey(move |word: &usize| *word >> index_bits),
+        extractor: &mut PrefixWords(index_bits),
         tile_len,
     }
     .sort_root(&mut words, varying >> prefix_shift, Requirement::All);
@@ -117,9 +123,9 @@ pub(crate) fn argsort<T: Sync, K: RadixKey>(
     let (mut scratch, mut extract) = (pool.take(), indexed);
     drop(pool);
     for ties in huge {
-        let (sub, done) = scan_varying_waves(ties, remaining, (), |_, slot| {
+        let (sub, done) = scan_varying_waves(ties, remaining, extractor.clone(), |ext, slot| {
             *slot &= index_mask;
-            key(&values[*slot]).encode()
+            ext.key(&values[*slot])
         });
         if done < ties.len() {
             ties[done..].par_iter_mut().for_each(|s| *s &= index_mask);

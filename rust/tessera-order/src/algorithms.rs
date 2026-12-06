@@ -115,7 +115,7 @@ where
 /// ```
 #[must_use]
 pub fn argsort<K: RadixKey>(values: &[K]) -> Vec<usize> {
-    argsort_by_key(values, |key| *key)
+    engine::argsort(values, Direct)
 }
 
 /// Returns the indices that would sort `values` by a key function.
@@ -141,7 +141,7 @@ where
     K: RadixKey,
     F: FnMut(&T) -> K,
 {
-    engine::argsort(values, key)
+    engine::argsort(values, ByKey(key))
 }
 
 /// Places the record that [`sort`] would place at `index`, and

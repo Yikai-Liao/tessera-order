@@ -8,7 +8,7 @@ Argsort, selection and cached-key sorting each ask for less than a sorted slice.
 
 **Idea: pack key bits into the index.** An index into a million records needs 20 bits; a 64-bit word has 44 more. Tessera fills them with key bits, so most of the sorting reads only the words themselves.
 
-1. The input is first routed like a sort: ordered inputs, constant keys, inputs that fit a tile and [sparse source order](routing.md#sparse-source-order) finish there.
+1. Source keys are probed before allocating or filling the index vector: ordered and constant inputs finish immediately, inputs that fit a tile try budgeted insertion before tile sorting, and larger serial inputs check [sparse source order](routing.md#sparse-source-order) directly on source values without a multi-tile insertion probe.
 2. One counting pass on the top 8 varying key bits writes each source index into one of 256 bands, in input order.
 3. Within each dense band, every word holds the next key bits above the index. Sorting the words as plain integers orders them by those key bits and then by source position, which keeps the order stable.
 4. Only words whose packed bits tie, with key bits still unresolved, look up their source keys again.

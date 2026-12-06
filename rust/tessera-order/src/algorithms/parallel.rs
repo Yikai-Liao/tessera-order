@@ -103,7 +103,7 @@ where
 /// ```
 #[must_use]
 pub fn par_argsort<K: RadixKey>(values: &[K]) -> Vec<usize> {
-    par_argsort_by_key(values, |key| *key)
+    engine::par_argsort(values, Direct)
 }
 
 /// Returns the indices that would sort `values` by a key function, using
@@ -144,7 +144,7 @@ where
     K: RadixKey,
     F: Fn(&T) -> K + Sync,
 {
-    engine::par_argsort(values, key)
+    engine::par_argsort(values, ByKey(&key))
 }
 
 /// Renamed to [`par_sort`]; the contract is unchanged.

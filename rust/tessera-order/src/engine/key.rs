@@ -399,7 +399,7 @@ const SMALL_WINDOW_BUCKETS: usize = 1 << SMALL_WINDOW_BITS;
 /// complete record encoding and preserve its bits outside the requested window.
 /// A projection need not identify the complete record: counting callers must
 /// establish that all complete encodings agree outside the translated window.
-pub(crate) unsafe trait Extract<T> {
+pub(crate) unsafe trait Extract<T>: Sized {
     /// Present only for sealed native-key records, including narrowed keys.
     /// This one capability lets tiles recompute classification and lets a
     /// window covering all full-record variation finish by counting/refilling.
@@ -418,22 +418,40 @@ pub(crate) unsafe trait Extract<T> {
     /// Returns the encoded key of `record`.
     fn key(&mut self, record: &T) -> Self::Value;
 
+    /// Returns the offset of the first descending adjacent pair in `records`.
+    #[inline]
+    fn first_inversion(&mut self, records: &[T]) -> Option<usize> {
+        crate::engine::order::by_key(records, self)
+    }
+
     /// Returns whether `previous` and the keys of `records` are in ascending
     /// order. `previous` is the already encoded key of the preceding record.
-    fn confirm_ascending(&mut self, records: &[T], previous: Self::Value) -> bool
-    where
-        Self: Sized,
-    {
+    fn confirm_ascending(&mut self, records: &[T], previous: Self::Value) -> bool {
         crate::engine::order::confirm_ascending(records, self, previous)
+    }
+
+    fn confirm_descending(
+        &mut self,
+        records: &[T],
+        prev: Self::Value,
+        strict: bool,
+    ) -> Option<bool> {
+        crate::engine::order::confirm_descending(records, self, prev, strict)
+    }
+
+    fn confirm_equal(&mut self, records: &[T], anchor: Self::Value) -> bool {
+        crate::engine::order::confirm_equal(records, self, anchor)
+    }
+
+    #[inline]
+    fn scan_varying_bits(&mut self, records: &[T], candidate: u128) -> u128 {
+        crate::engine::order::scan_varying_bits(records, candidate, self)
     }
 
     /// Sorts `records` stably by insertion, without a swap limit.
     ///
     /// Direct extraction selects its scan once for the whole pass.
-    fn finish_insertion(&mut self, records: &mut [T])
-    where
-        Self: Sized,
-    {
+    fn finish_insertion(&mut self, records: &mut [T]) {
         crate::engine::order::finish_insertion(records, self, crate::engine::order::by_key);
     }
 
@@ -442,16 +460,13 @@ pub(crate) unsafe trait Extract<T> {
     /// Returns the number of swaps, or `None` once the budget runs out; the
     /// records are then a stable permutation of their input. Direct extraction
     /// selects its scan once for the whole pass.
-    fn insertion_sort(&mut self, records: &mut [T], budget: usize) -> Option<usize>
-    where
-        Self: Sized,
-    {
+    fn insertion_sort(&mut self, records: &mut [T], budget: usize) -> Option<usize> {
         crate::engine::order::insertion_loop(records, budget, self, crate::engine::order::by_key)
     }
 }
 
-/// Lends an extractor to an operation that takes its classification state by
-/// value, such as a block pass, without changing its scans or caching policy.
+/// Lends an extractor by value to key-only classifiers (`KeyDigit`, `Rank`);
+/// callers reborrow the underlying `E` before invoking scans or insertion.
 // SAFETY: forwards the extraction and full-record counting capability unchanged.
 unsafe impl<T, E: Extract<T>> Extract<T> for &mut E {
     const DIRECT: Option<DirectKeys<T>> = E::DIRECT;
@@ -461,21 +476,6 @@ unsafe impl<T, E: Extract<T>> Extract<T> for &mut E {
     #[inline]
     fn key(&mut self, record: &T) -> Self::Value {
         (**self).key(record)
-    }
-
-    #[inline]
-    fn confirm_ascending(&mut self, records: &[T], previous: Self::Value) -> bool {
-        (**self).confirm_ascending(records, previous)
-    }
-
-    #[inline]
-    fn finish_insertion(&mut self, records: &mut [T]) {
-        (**self).finish_insertion(records);
-    }
-
-    #[inline]
-    fn insertion_sort(&mut self, records: &mut [T], budget: usize) -> Option<usize> {
-        (**self).insertion_sort(records, budget)
     }
 }
 
@@ -717,8 +717,33 @@ unsafe impl<K: RadixKey> Extract<K> for Direct {
     const KEY_MASK: u128 = K::VARYING_MASK;
 
     #[inline]
+    fn first_inversion(&mut self, records: &[K]) -> Option<usize> {
+        crate::engine::portable_simd::first_inversion_slice(records)
+    }
+
+    #[inline]
     fn confirm_ascending(&mut self, records: &[K], previous: Self::Value) -> bool {
         crate::engine::portable_simd::confirm_ascending(records, previous)
+    }
+
+    #[inline]
+    fn confirm_descending(
+        &mut self,
+        records: &[K],
+        prev: Self::Value,
+        strict: bool,
+    ) -> Option<bool> {
+        crate::engine::portable_simd::confirm_descending(records, prev, strict)
+    }
+
+    #[inline]
+    fn confirm_equal(&mut self, records: &[K], anchor: Self::Value) -> bool {
+        crate::engine::portable_simd::confirm_equal(records, anchor)
+    }
+
+    #[inline]
+    fn scan_varying_bits(&mut self, records: &[K], candidate: u128) -> u128 {
+        crate::engine::portable_simd::scan_varying_bits(records, candidate)
     }
 
     #[inline]

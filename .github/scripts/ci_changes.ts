@@ -7,7 +7,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
-const LANES = ["rust", "go", "comparison", "benchmark", "benchmark_go", "docs"] as const;
+const LANES = ["rust", "go", "python", "comparison", "benchmark", "benchmark_go", "docs"] as const;
 type Lane = (typeof LANES)[number];
 
 const PLAN_THRESHOLDS = /^rust\/tessera-order\/src\/engine\/thresholds\.rs$/;
@@ -25,7 +25,8 @@ const ROUTES: [RegExp, Lane[]][] = [
     /^(\.editorconfig$|\.github\/(ISSUE_TEMPLATE\/|pull_request_template\.md$|dependabot\.yml$)|fuzz\/|\.agents\/|skills-lock\.json$)/,
     [],
   ],
-  [PLAN_THRESHOLDS, ["rust", "benchmark", "benchmark_go", "docs"]],
+  [/^(python\/|\.github\/workflows\/python-ci\.yml$|\.github\/actions\/python-test\/)/, ["python"]],
+  [PLAN_THRESHOLDS, ["rust", "python", "benchmark", "benchmark_go", "docs"]],
   // The comparison worker imports this module through its local replace directive.
   [/^go\/tessera\//, ["go", "comparison", "benchmark_go"]],
   [/^\.github\/workflows\/pr-benchmarks\.yml$/, ["benchmark", "benchmark_go"]],
@@ -47,12 +48,13 @@ const ROUTES: [RegExp, Lane[]][] = [
   ],
   // The figures replay the library through this WebAssembly crate.
   [/^rust\/tessera-trace\//, ["docs"]],
-  [/^rust\/tessera-order\/Cargo\.toml$/, ["rust", "benchmark", "benchmark_go", "docs"]],
-  [/^rust\/tessera-order\/src\//, ["rust", "benchmark", "docs"]],
+  [/^rust\/tessera-order\/Cargo\.toml$/, ["rust", "python", "benchmark", "benchmark_go", "docs"]],
+  [/^rust\/tessera-order\/src\//, ["rust", "python", "benchmark", "docs"]],
   [/^rust\//, ["rust", "benchmark"]],
+  [/^Cargo\.lock$/, ["rust", "comparison", "benchmark", "benchmark_go"]],
   [
-    /^\.cargo\/|^(Cargo\.toml|Cargo\.lock|rust-toolchain(\.toml)?)$/,
-    ["rust", "comparison", "benchmark", "benchmark_go"],
+    /^\.cargo\/|^(Cargo\.toml|rust-toolchain(\.toml)?)$/,
+    ["rust", "python", "comparison", "benchmark", "benchmark_go"],
   ],
   [/^\.github\/scripts\/install_native_tools\.sh$/, ["comparison"]],
   [/^bench\/plot\//, ["docs"]],
@@ -100,6 +102,7 @@ export function select(paths: string[]) {
   const selected = {
     rust: false,
     go: false,
+    python: false,
     comparison: false,
     benchmark: false,
     benchmark_go: false,

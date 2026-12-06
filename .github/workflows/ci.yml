@@ -24,6 +24,7 @@ jobs:
     outputs:
       rust: ${{ steps.changes.outputs.rust }}
       go: ${{ steps.changes.outputs.go }}
+      python: ${{ steps.changes.outputs.python }}
       comparison: ${{ steps.changes.outputs.comparison }}
       benchmark: ${{ steps.changes.outputs.benchmark }}
       benchmark_go: ${{ steps.changes.outputs.benchmark_go }}
@@ -77,6 +78,11 @@ jobs:
     if: needs.changes.outputs.go == 'true'
     uses: ./.github/workflows/go-ci.yml
 
+  python:
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
+    uses: ./.github/workflows/python-ci.yml
+
   docs:
     needs: changes
     if: needs.changes.outputs.docs == 'true'
@@ -91,7 +97,7 @@ jobs:
   # on any failure or cancellation.
   ci-ok:
     if: always()
-    needs: [changes, lint, rust, go, docs, comparison, registry-msvc, benchmark-rust, benchmark-go]
+    needs: [changes, lint, rust, go, python, docs, comparison, registry-msvc, benchmark-rust, benchmark-go]
     runs-on: ubuntu-latest
     steps:
       - env:

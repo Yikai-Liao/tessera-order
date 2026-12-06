@@ -57,6 +57,7 @@ test("routing keeps library, comparison and revision checks with their owners", 
   const none = {
     rust: false,
     go: false,
+    python: false,
     comparison: false,
     benchmark: false,
     benchmark_go: false,
@@ -69,9 +70,9 @@ test("routing keeps library, comparison and revision checks with their owners", 
     check(expected, ...names.map((name) => `${dir}/${name}`));
   const benchAll = { comparison: true, benchmark: true, benchmark_go: true };
   const bothBench = { benchmark: true, benchmark_go: true };
-  const rustGoBench = { rust: true, ...bothBench, docs: true };
+  const rustGoBench = { rust: true, python: true, ...bothBench, docs: true };
 
-  check({ rust: true, benchmark: true, docs: true }, "rust/tessera-order/src/lib.rs");
+  check({ rust: true, python: true, benchmark: true, docs: true }, "rust/tessera-order/src/lib.rs");
   checkIn(rustGoBench, "rust/tessera-order", "Cargo.toml", "src/engine/thresholds.rs");
   checkIn({ docs: true }, "rust/tessera-trace", "src/lib.rs", "Cargo.lock");
   checkIn({ docs: true }, "bench/plot", "changes.ts", "curves.ts");
@@ -79,8 +80,21 @@ test("routing keeps library, comparison and revision checks with their owners", 
   check({ docs: true }, "conformance/semantics.md");
   check({ rust: true }, "LICENSE", "rust/tessera-order/tests/memory.rs");
   checkIn({ rust: true }, ".github", "actions/rust-test/action.yml", "miri-nextest.toml");
-  check({ rust: true, ...benchAll }, "Cargo.lock", "Cargo.toml", ".cargo/config.toml");
-  check({ rust: true, ...benchAll }, "rust-toolchain.toml");
+  check({ rust: true, ...benchAll }, "Cargo.lock");
+  check({ rust: true, python: true, ...benchAll }, "Cargo.toml", ".cargo/config.toml");
+  check({ rust: true, python: true, ...benchAll }, "rust-toolchain", "rust-toolchain.toml");
+  check(
+    { python: true },
+    "python/Cargo.toml",
+    "python/Cargo.lock",
+    "python/pyproject.toml",
+    "python/src/lib.rs",
+    "python/python/tessera_order/__init__.pyi",
+    "python/tests/test_list.py",
+    "python/README.md",
+    ".github/workflows/python-ci.yml",
+    ".github/actions/python-test/action.yml",
+  );
   check({ go: true }, "go/AGENTS.md", ".github/workflows/go-ci.yml");
   checkIn({ go: true, comparison: true, benchmark_go: true }, "go/tessera", "go.mod");
   check({ go: true, comparison: true, benchmark_go: true }, "go/tessera/internal/engine/order.go");
@@ -136,6 +150,7 @@ test("routing keeps library, comparison and revision checks with their owners", 
   assert.deepEqual(combined, {
     ...none,
     rust: true,
+    python: true,
     comparison: true,
     benchmark: true,
     docs: true,
@@ -279,6 +294,20 @@ test("reuse markers follow lane inputs and trusted files block reuse", async () 
       const baseline = git("rev-parse", "HEAD");
       trackingInputs.push([`bench/${p}`, baseline, await commit(`bench/${p}`, "input")]);
     }
+    const beforePythonLockfile = git("rev-parse", "HEAD");
+    const pythonLockfile = await commit("Cargo.lock", "a");
+    const pythonToolchainCommits: [string, string, string][] = [];
+    let previousPythonRevision = pythonLockfile;
+    for (const path of [
+      "Cargo.toml",
+      ".cargo/config.toml",
+      "rust-toolchain",
+      "rust-toolchain.toml",
+    ]) {
+      const current = await commit(path, "a");
+      pythonToolchainCommits.push([path, previousPythonRevision, current]);
+      previousPythonRevision = current;
+    }
     process.chdir(root);
     const at = (tested: string) => ({ tested, head: tested, baseline: base });
     for (const lane of ["rust", "go", "comparison"] as const)
@@ -354,6 +383,10 @@ test("reuse markers follow lane inputs and trusted files block reuse", async () 
     }
     assert.equal(changesTrustedFiles(base, docs), false);
     assert.equal(changesTrustedFiles(base, workflow), true);
+    assert.equal(marker("python", at(beforePythonLockfile)), marker("python", at(pythonLockfile)));
+    for (const [path, previousRevision, current] of pythonToolchainCommits) {
+      assert.notEqual(marker("python", at(previousRevision)), marker("python", at(current)), path);
+    }
   } finally {
     process.chdir(previous);
     await rm(root, { recursive: true, force: true });

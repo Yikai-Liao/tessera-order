@@ -21,7 +21,7 @@ import {
 } from "../catalog.ts";
 import { loadPlan, planOperations } from "../plan.ts";
 import { type CurveChart, renderCurves } from "../plot/curves.ts";
-import type { RowChart } from "../plot/rows.ts";
+import { type RowChart, renderRows } from "../plot/rows.ts";
 import { renderParallel } from "../report/charts.ts";
 import { createTempDir } from "../test-git.ts";
 import { columnPlan, parseMemoryJournal, trackingMemory } from "./build.ts";
@@ -1174,11 +1174,20 @@ test("the comparison ranks 32-bit-key records and adds parallel scaling", () => 
       .flatMap((group) => group.rows.flatMap((row) => row.marks))
       .map((mark) => mark.implementation)
       .filter((id) => id !== "tessera");
-  assert.deepEqual(nonTesseraMarks(figure.chart as RowChart), [referenceId, referenceId]);
-  assert.deepEqual(
-    nonTesseraMarks(renderParallel({ ...scaling, referenceId: "std-stable" })!.chart as RowChart),
-    ["std-stable", "std-stable"],
-  );
+  const assertParallelTags = (chart: RowChart, svg: string, id: string, composition?: string) => {
+    const expected = [id, id, ...(composition ? [composition] : [])];
+    assert.deepEqual(nonTesseraMarks(chart), expected);
+    const { document } = parseHTML(svg);
+    assert.deepEqual(
+      [...document.querySelectorAll('[aria-label="dot"] [data-implementation]')]
+        .map((mark) => mark.getAttribute("data-implementation"))
+        .filter((tag) => tag !== "tessera"),
+      expected,
+    );
+  };
+  assertParallelTags(figure.chart as RowChart, renderRows(figure.chart as RowChart), referenceId);
+  const customRef = renderParallel({ ...scaling, referenceId: "std-stable" })!;
+  assertParallelTags(customRef.chart as RowChart, customRef.svg, "std-stable");
   // The table names every input in the aggregate.
   assert.match(figure.table, /\| u64 · random \| 4× \| 8× \| 1.00× \| 2× \|/);
   assert.doesNotMatch(figure.table, /composition/);
@@ -1192,11 +1201,22 @@ test("the comparison ranks 32-bit-key records and adds parallel scaling", () => 
   )!;
   const compositionScaling = trackingScaling(latestRuns(compositionRuns)!.runs)!;
   assert.equal(compositionScaling.composition?.implementation, compositionId);
-  assert.deepEqual(nonTesseraMarks(withComposition.chart as RowChart), [
-    referenceId,
+  assertParallelTags(
+    withComposition.chart as RowChart,
+    renderRows(withComposition.chart as RowChart),
     referenceId,
     compositionId,
-  ]);
+  );
+  const customComposition = renderParallel({
+    ...compositionScaling,
+    composition: { ...compositionScaling.composition!, implementation: "glidesort" },
+  })!;
+  assertParallelTags(
+    customComposition.chart as RowChart,
+    customComposition.svg,
+    referenceId,
+    "glidesort",
+  );
   assert.equal(withComposition.title, figure.title);
   const composition = (withComposition.chart as RowChart).groups.at(-1)!;
   assert.equal(composition.title, "Composition");

@@ -22,6 +22,7 @@ test("CLI exposes experiments separately from continuous stages and CI checks", 
     "counters",
     "implementations",
     "probe-counters",
+    "python",
     "resume",
     "revisions",
   ]);

@@ -29,7 +29,7 @@ func TestScanDispatchBoundaries(t *testing.T) {
 func checkScanBoundaries[T any](lo, hi T) func(*testing.T) {
 	return func(t *testing.T) {
 		codec := BindKey[T]()
-		e := extractor[T]{get: func(record *T) Uint128 { return codec.Encode(*record) }, direct: true}
+		e := directExtractor(codec)
 		var previous Uint128
 		// Include a four-vector group after the four-pair peel, covering
 		// 0..3*lanes+1 for widths up to 512 bits and the 64-record cutoff.
@@ -90,7 +90,7 @@ func TestFloatScanTotalOrder(t *testing.T) {
 func checkFloatScanTotalOrder[F float32 | float64](values []F) func(*testing.T) {
 	return func(t *testing.T) {
 		codec := BindKey[F]()
-		e := extractor[F]{get: func(record *F) Uint128 { return codec.Encode(*record) }, direct: true}
+		e := directExtractor(codec)
 		for _, n := range []int{0, 1, 2, 63, 64, 65, 129} {
 			records := make([]F, n)
 			for i := range records {

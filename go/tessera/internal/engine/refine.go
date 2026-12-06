@@ -7,13 +7,9 @@ import (
 	"slices"
 )
 
-// A negative rank requests every position. Movement completes every band,
-// including those that don't contain the requested rank.
-const allRanks = -1
-
 func projectRank(rank, start, end int) (int, bool) {
-	if rank == allRanks {
-		return allRanks, start < end
+	if rank == AllRanks {
+		return AllRanks, start < end
 	}
 	return rank - start, rank >= start && rank < end
 }
@@ -22,11 +18,11 @@ func topBit(varying Uint128) Uint128 {
 	return Uint128{Lo: 1}.lsh(uint(varying.bitLen() - 1))
 }
 
-func refine[T any](records []T, e *extractor[T], rank, budgetBytes int) {
+func refine[T any](records []T, e *extractor[T], rank int) {
 	if len(records) < 2 || recordBytes[T]() == 0 {
 		return
 	}
-	tileLen := tileCapacity[T](budgetBytes)
+	tileLen := tileCapacity[T](tileBytes)
 	if finishCut(records, rank, e) || len(records) > tileLen && finishShortEnd(records, rank, e) {
 		return
 	}
@@ -271,8 +267,7 @@ func executeNode[T any](records []T, varying Uint128, rank, tileLen int, scratch
 			}
 		}
 	}
-	size := blockSize(len(records), recordBytes[T](), 1<<radix, serialDescriptorBytes())
-	ends := partitionBlocks(records, radix, size, &scratch.block, cl, e, visit)
+	ends := partitionBlocks(records, radix, &scratch.block, cl, e, visit)
 	start := 0
 	for bucket, end := range ends {
 		if end-start > tileLen && bucket != finished {
@@ -286,9 +281,9 @@ func executeNode[T any](records []T, varying Uint128, rank, tileLen int, scratch
 
 // Both executors consume the same classifier and remaining candidate bits.
 func splitNode(plan nodePlan, varying Uint128) (uint, blockClassifier, Uint128, int) {
-	radix := plan.digit.Width
+	radix := plan.digit.width
 	cl := blockClassifier{digit: plan.digit}
-	candidate := varying.andNot(plan.digit.Mask())
+	candidate := varying.andNot(plan.digit.mask())
 	finished := -1
 	if plan.mode {
 		bit := topBit(varying)

@@ -13,6 +13,20 @@ type Int128 struct {
 	Lo uint64
 }
 
+func less(a, b Uint128) bool {
+	return a.Hi < b.Hi || a.Hi == b.Hi && a.Lo < b.Lo
+}
+
+func compareKey(a, b Uint128) int {
+	if less(a, b) {
+		return -1
+	}
+	if a == b {
+		return 0
+	}
+	return 1
+}
+
 func (value Uint128) bitLen() int {
 	if value.Hi != 0 {
 		return 64 + bits.Len64(value.Hi)

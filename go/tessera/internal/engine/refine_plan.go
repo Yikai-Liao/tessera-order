@@ -20,16 +20,6 @@ func sampleIndex(length, stratum int) int {
 	return stratum*stride + int(offset)
 }
 
-func compareKey(a, b Uint128) int {
-	if less(a, b) {
-		return -1
-	}
-	if a == b {
-		return 0
-	}
-	return 1
-}
-
 func sampleKeys[T any](records []T, e *extractor[T], keys *[keySampleLen]Uint128) []Uint128 {
 	sample := keys[:min(len(records), keySampleLen)]
 	for i := range sample {
@@ -56,11 +46,11 @@ func sampleMode(sample []Uint128) (Uint128, bool) {
 	return mode, len(sample) > 0 && best*modeShareDenominator >= len(sample)
 }
 
-func topDigitOccupancy(sample []Uint128, digit Digit) int {
+func topDigitOccupancy(sample []Uint128, d digit) int {
 	previous := -1
 	occupied := 0
 	for _, key := range sample {
-		bucket := keyDigit(key, digit)
+		bucket := d.bucket(key)
 		if bucket != previous {
 			occupied++
 			previous = bucket
@@ -69,13 +59,13 @@ func topDigitOccupancy(sample []Uint128, digit Digit) int {
 	return occupied
 }
 
-func chooseSplitDigit(length, tileLen int, varying Uint128, sample []Uint128) Digit {
+func chooseSplitDigit(length, tileLen int, varying Uint128, sample []Uint128) digit {
 	top := uint(varying.bitLen())
 	children := max(length/(max(tileLen, 64)/2), 2)
 	width := max(1, min(uint(max(bits.Len(uint(children-1)), 3)), splitBits, top))
 	// Widen a concentrated digit until a quarter of its buckets are sampled.
 	for width < top && width+2 <= maxRadixBits {
-		if 1<<width <= 4*len(sample) && topDigitOccupancy(sample, Digit{top - width, width})*4 >= 1<<width {
+		if 1<<width <= 4*len(sample) && topDigitOccupancy(sample, digit{top - width, width})*4 >= 1<<width {
 			break
 		}
 		wider := min(width+2, top)
@@ -84,7 +74,7 @@ func chooseSplitDigit(length, tileLen int, varying Uint128, sample []Uint128) Di
 		}
 		width = wider
 	}
-	return Digit{top - width, width}
+	return digit{top - width, width}
 }
 
 // A top bit already in two runs needs at most one stable rotation.
@@ -107,14 +97,13 @@ func twoRuns[T any](records []T, bit Uint128, e *extractor[T]) (int, bool) {
 	return boundary, first
 }
 
-func completeDigit(varying Uint128) (Digit, bool) {
-	low := trailingBits(varying)
-	width := uint(varying.bitLen()) - low
-	return Digit{low, width}, width <= splitBits
+func completeDigit(varying Uint128) (digit, bool) {
+	d := coveringDigit(varying)
+	return d, d.width <= splitBits
 }
 
 type nodePlan struct {
-	digit    Digit
+	digit    digit
 	equal    Uint128
 	mode     bool
 	boundary int

@@ -41,12 +41,12 @@ func TestUint128Shifts(t *testing.T) {
 }
 
 func TestKeyDigitCrossesWordBoundary(t *testing.T) {
-	digit := Digit{Shift: 60, Width: 8}
-	if got := digit.Mask(); got != (Uint128{Hi: 0xf, Lo: 0xf000_0000_0000_0000}) {
+	d := digit{shift: 60, width: 8}
+	if got := d.mask(); got != (Uint128{Hi: 0xf, Lo: 0xf000_0000_0000_0000}) {
 		t.Fatalf("digit mask = %#v", got)
 	}
 	key := Uint128{Hi: 0xc7, Lo: 0xb000_0000_0000_0099}
-	if got := digit.Bucket(key); got != 0x7b {
+	if got := d.bucket(key); got != 0x7b {
 		t.Fatalf("digit bucket = %#x, want 0x7b", got)
 	}
 }

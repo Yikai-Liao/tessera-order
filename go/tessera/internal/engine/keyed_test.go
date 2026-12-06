@@ -48,13 +48,13 @@ func checkKeyedIntegerReader[I integer](t *testing.T) {
 			if !nested {
 				nested = true
 				inner := []int{3, 1, 2}
-				Keyed(inner, func(v *int) int { return *v }, Refine, allRanks)
+				Keyed(inner, func(v *int) int { return *v }, Refine, AllRanks)
 				if !slices.IsSorted(inner) {
 					t.Fatal("nested keyed sort failed")
 				}
 			}
 			return mapped(value.key)
-		}, Refine, allRanks)
+		}, Refine, AllRanks)
 		if !slices.Equal(records, want) {
 			t.Fatalf("length %d: lost callback order, stability or pointer mutation", n)
 		}

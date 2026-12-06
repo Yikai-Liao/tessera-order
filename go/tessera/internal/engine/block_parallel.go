@@ -11,8 +11,7 @@ func partitionParallel[T any](records []T, radix uint, buffers *blockBuffers[T],
 	fullBlocks := len(records) / size
 	shards = min(shards, max(fullBlocks, 1))
 	if shards == 1 {
-		size = blockSize(len(records), recordBytes[T](), buckets, serialDescriptorBytes())
-		partitionBlocks(records, radix, size, buffers, classifier, e, func(bucket, _, _ int, band []T) {
+		partitionBlocks(records, radix, buffers, classifier, e, func(bucket, _, _ int, band []T) {
 			visit(0, bucket, band)
 		})
 		return

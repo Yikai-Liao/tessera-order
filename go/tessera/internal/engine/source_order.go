@@ -39,7 +39,7 @@ func sparseExceptionLimit(length int) int {
 // sparse discovery never duplicates or supersedes that analysis. Metadata
 // ordering is restricted to records wider than their cached key/source entry.
 func finishSparseOrder[T any](records []T, varying Uint128, rank int, plan nodePlan, e *extractor[T]) bool {
-	if rank != allRanks || len(records) < keySampleLen || recordBytes[T]() <= recordBytes[sourceEntry]() {
+	if rank != AllRanks || len(records) < keySampleLen || recordBytes[T]() <= recordBytes[sourceEntry]() {
 		return false
 	}
 	if plan.mode || plan.boundary != 0 {

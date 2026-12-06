@@ -25,7 +25,7 @@ func TestParallelShardTail(t *testing.T) {
 	e := extractor[record]{get: func(r *record) Uint128 { return Uint128{Lo: uint64(r.key)} }}
 	var scratch blockBuffers[record]
 	part := make([]bool, 8)
-	partitionParallel(rows, 3, &scratch, blockClassifier{digit: Digit{0, 3}}, &e, 4, 4, func(_, bucket int, band []record) {
+	partitionParallel(rows, 3, &scratch, blockClassifier{digit: digit{0, 3}}, &e, 4, 4, func(_, bucket int, band []record) {
 		part[bucket] = true
 		first := sort.Search(len(want), func(i int) bool { return want[i].key >= bucket })
 		if cap(band) != len(band) || !slices.Equal(band, want[first:first+len(band)]) {

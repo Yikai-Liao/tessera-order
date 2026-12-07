@@ -10,7 +10,7 @@ A counting pass needs an output buffer because each bucket must be contiguous wh
 - When a bucket's block fills, the bucket links the next **input block that has already been read**. The input is read front to back, so read blocks appear as fast as buckets need them.
 - After the pass, a **completion ledger** copies each bucket's chain into its final range of the input, moving any block that is still needed out of the way first.
 
-The extra memory is 2R scratch blocks plus per-block metadata, O(√n) when b is chosen well (see [below](#choosing-the-block-size)).
+The extra memory of one pass is 2R scratch blocks plus per-block metadata: O(√n) up to fixed scratch and ledger caps, and O(1) beyond them through bounded in-place chunk coalescing (see [below](#choosing-the-block-size)).
 
 ## Step by step
 
@@ -52,7 +52,7 @@ Each bucket completes movement as an independent task, protecting and copying it
 
 ## Choosing the block size
 
-The block size b trades scratch against metadata. Each full input block costs d bytes of ledger metadata (`finish::serial_descriptor_bytes`): its chain link, address, owner cell, source entry and free-cache slot. For n records of s bytes and R buckets:
+The block size b trades scratch against metadata. In Rust, each full input block costs d = 20 bytes of serial ledger metadata (`finish::serial_descriptor_bytes`): a `u32` chain link (4 B), an `UnsafeCell<u32>` owner cell (4 B), a `Source { AtomicU32, u32 }` entry (8 B), and a `u32` free-reserve slot (4 B); physical block addresses are computed directly from the shard scratch base pointers rather than stored in an address table. For n records (within a single pass) of s bytes and R buckets:
 
 $$
 \text{memory}(b) = \underbrace{2 R\, b\, s}_{\text{scratch blocks}} + \underbrace{\frac{d\, n}{b}}_{\text{ledger}}
@@ -61,21 +61,22 @@ $$
 The sum is smallest where the two terms are equal:
 
 $$
-b^{*} = \sqrt{\frac{d\, n}{2 R s}}, \qquad \text{memory}(b^{*}) = 2\sqrt{2 d\, R\, s\, n} = O(\sqrt{n}).
+b^{*} = \sqrt{\frac{d\, n}{2 R s}}, \qquad \text{memory}(b^{*}) = 2\sqrt{2 d\, R\, s\, n}.
 $$
 
-With b = c·b\*, the total is (c + 1/c)/2 times the minimum. Minimum memory is not minimum time: every block costs an ownership check and a copy at a scattered address, whatever its size. `block_size` therefore takes **2·b\*** (rounded up), at 1.25 times the minimum memory, with two floors. The multiple was 4 (2.1 times the minimum) until [#202](https://github.com/Yikai-Liao/tessera-order/pull/202) halved it to cut scratch by about 40% at a million records and more: the PR benchmark measured up to 8.8% more time for `{u64, u32}` records at 65,536 and 1,000,000, and 2–5% on most large random inputs. The cost was accepted for memory closer to the original Block LSD's.
+With b = c·b\*, the total is (c + 1/c)/2 times the minimum. Minimum memory is not minimum time: every block costs an ownership check and a copy at a scattered address, whatever its size. With the compact 20-byte serial ledger, `block_size` takes **3·b\*** (rounded up), keeping roughly the same block transfer size as `2·b*` under the earlier 52-byte descriptor (`3·√(20/52) ≈ 1.86`) while cutting metadata by 2.6×. ([PR #202](https://github.com/Yikai-Liao/tessera-order/pull/202) had earlier halved the 52-byte scale from 4 to 2 to reduce memory at a 2–8.8% time cost.)
 
-The floors:
+Two floors bound b from below, and two caps bound auxiliary memory to **O(1)** in n from above:
 
-- at least **1,024 bytes** of records per block, so one copy is worth its overhead;
-- at least **32 records** per block, because a block's bookkeeping costs the same whatever the record width.
+- **Floors:** at least **1,024 bytes** of records (`BLOCK_BYTES_FLOOR`) and at least **32 records** (`BLOCK_RECORDS_FLOOR`) per block (`block_floors(s) = max(⌊1024 / s⌋, 32)`), so block copies and bookkeeping stay amortised for both narrow and wide records.
+- **Per-shard scratch cap (`MAX_SCRATCH_FLOOR_BLOCKS = 1,024`):** `max_block_size(s, R) = block_floors(s) · max(1, ⌊1024 / (2R)⌋)`, bounding per-shard scratch at 1,024 floor-blocks (1 MiB for `s ≤ 32` at `R ≤ 256`) and at the floor (`2R · block_floors(s) · s`, up to 8 MiB at 12 bits) for wider digits.
+- **Single-pass ledger cap (`MAX_PASS_BLOCKS = 32,768`):** one ledger pass spans at most `max_pass_records(s, R, q) = q · 32,768 · max_block_size(s, R)` records (at most 640 KiB of serial per-block descriptors). When a requested radix cannot be narrowed further and `n` exceeds `max_pass_records`, `collect_chunk_bands` partitions bounded chunks reusing the same scratch and ledger tables, then stably merges adjacent chunks in place via recursive slice rotations (`rotate_buckets`) on a binary-carry stack capped at `MAX_CARRY_LEVEL = 15` (at most 17 live `R`-entry bucket-end tables, zero key evaluations).
 
-Neither floor depends on n, so the bound stays O(√n). The floors' scratch grows with R instead: 2R·max(1024, 32s) bytes, so a 12-bit digit reserves 8 MiB at any n. [Routing](routing.md) therefore widens a digit only over bits some key varies in. A parallel root balances the same metadata against the scratch of all shards, b\* = √(dn / (2qRs)) for q shards, with the same scale and floors.
+[Routing](routing.md) widens a digit only over bits some key varies in and within `max_pass_records`, so multi-bit keys avoid chunk coalescing whenever bits remain. A parallel root balances the same metadata against the scratch of all shards, b\* = √(dn / (2qRs)) for q shards, with the same scale, floors and per-shard caps.
 
 <BlockSizeChart />
 
-The chart uses d for 64-bit targets. At small n the 1,024-byte floor decides b and scratch dominates; from a few million records on, b\* takes over and both terms grow as √n.
+The chart models the serial Rust constants (`d = 20` B, scale `3`, 1,024 floor-blocks of scratch and 32,768 blocks per pass). At small n the 1,024-byte floor decides b and scratch dominates; across medium inputs `3·b*` grows as √n; once n reaches the single-pass cap, b and per-pass memory flatten to a constant ceiling.
 
 ## What the port adds to the C reference
 

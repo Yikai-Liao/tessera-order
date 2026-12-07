@@ -436,9 +436,7 @@ impl Bucket {
 #[inline]
 fn reserve_exact_total<U>(vec: &mut Vec<U>, total: usize) {
     vec.clear();
-    if vec.capacity() < total {
-        vec.reserve_exact(total - vec.capacity());
-    }
+    vec.reserve_exact(total);
 }
 
 struct LedgerTables<M: SyncMode> {

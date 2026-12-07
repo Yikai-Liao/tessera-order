@@ -65,7 +65,7 @@ It applies when one digit cannot finish the node, and in two forms:
 
 **Why it is stable.** Exceptions are sorted by key and then by source position, and each is merged before the first run record that it precedes in that order.
 
-**Budget.** The number of exceptions is capped at O(√n), within the engine's memory bound. Every key is read before any record moves, so exceeding the cap falls back to partitioning with nothing to undo.
+**Budget.** The number of exceptions is capped at O(√n) up to 32 tiles in Rust (keeping sparse-order scratch O(1) as n grows), within the engine's memory bound. Every key is read before any record moves, so exceeding the cap falls back to partitioning with nothing to undo.
 
 Selection does not try the inversion form: radix selection discards most buckets after one pass, which is cheaper than building the complete order. Its own shortcuts are on [Beyond sorting](operations.md#select-one-rank).
 
@@ -108,8 +108,8 @@ A node may already consist of two runs separated by its top varying bit: all key
 
 Otherwise the node is split on the digit under its highest varying bit, with the [stable block partition](block-partition.md). The width is chosen in two steps:
 
-1. Aim for children of half a tile: enough bits for `n / (tile records / 2)` children, clamped to 3–8 bits. Wider splits measured slower on 10 million records because of page and TLB pressure.
-2. When the highest varying bits form two separated runs across an interior constant gap, pack them into one order-preserving node pass and widen up to 12 bits within a `2 * len` minimum block-scratch cap while the sample hits fewer than both the target child count and a quarter of the buckets. Otherwise keep a contiguous top window and check the key sample against the digit: if it hits fewer than a quarter of the digit's buckets, widen by 2 bits and check again, up to 12 bits (beyond 9 bits, 128 keys cannot fill a quarter of the buckets, so widening continues without the check, stopping at bits no key varies in).
+1. Aim for children of half a tile: enough bits for `n / (tile records / 2)` children, clamped to 3–8 bits (and to the maximum radix that fits one bounded block-partition pass). When a serial node in Rust needs at least two node passes anyway (`bits ≥ 10`, more than 256 tiles), it takes the narrow remainder digit first (`((bits − 1) mod 8) + 1`, at least 4 bits) so its Level-1 children stay cache-resident before the 8-bit pass. Wider splits measured slower on 10 million records because of page and TLB pressure.
+2. When the highest varying bits form two separated runs across an interior constant gap, pack them into one order-preserving node pass and widen up to the single-pass radix cap (at most 12 bits) within a `2 * len` minimum block-scratch cap while the sample hits fewer than both the target child count and a quarter of the buckets. Otherwise keep a contiguous top window and check the key sample against the digit: if it hits fewer than a quarter of the digit's buckets, widen by 2 bits and check again, up to the single-pass radix cap (beyond 9 bits, 128 keys cannot fill a quarter of the buckets, so widening continues without the check, stopping at bits no key varies in).
 
 While the partition completes, each child that fits a tile is finished at once, while its records are still in cache. Larger children are routed again afterwards.
 

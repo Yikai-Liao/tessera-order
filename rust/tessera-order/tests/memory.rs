@@ -231,3 +231,30 @@ fn one_sided_cut_reads_only_prefix_and_outlier() {
     assert_eq!(net, 0);
     assert!(peak <= 1024, "peak scratch {peak}");
 }
+
+#[test]
+fn large_inputs_stay_within_constant_auxiliary_memory_ceiling() {
+    // Across 1M, 4M and 16M records (16x input growth, 8 MiB to 128 MiB),
+    // auxiliary scratch + ledger stays strictly bounded by the O(1) ceiling
+    // instead of growing as O(sqrt(n)).
+    let ceiling: isize = 2 * 1024 * 1024;
+    let mut peaks = Vec::new();
+    for &len in &[1_048_576usize, 4_194_304, 16_777_216] {
+        let mut rows: Vec<(u32, u32)> = (0..len as u32)
+            .map(|id| (id.wrapping_mul(0x9e37_79b9), id))
+            .collect();
+        let ((_, net), peak) = measure_peak(|| sort_by_key(&mut rows, |r| r.0));
+        assert_eq!(net, 0);
+        assert!(rows.is_sorted_by_key(|r| r.0));
+        assert!(
+            peak <= ceiling,
+            "len={len} exceeded O(1) ceiling: peak={peak} > {ceiling}"
+        );
+        peaks.push(peak);
+    }
+    // 16M peak stays flat (within 10% of 1M peak) rather than 4x larger.
+    assert!(
+        peaks[2] * 10 <= peaks[0] * 11,
+        "expected flat O(1) peak across 1M..16M, got {peaks:?}"
+    );
+}

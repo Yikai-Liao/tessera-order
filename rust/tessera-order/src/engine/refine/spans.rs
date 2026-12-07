@@ -15,14 +15,16 @@ pub(super) struct SourceOrder(Vec<Span>);
 
 impl SourceOrder {
     fn exception_limit<V>(len: usize, record_bytes: usize) -> usize {
-        // A tile of metadata per square root of the number of input tiles.
+        // A tile of metadata per square root of the number of input tiles,
+        // capped at MAX_EXCEPTION_TILES so sparse-order metadata stays O(1).
         // Charge both construction and the worst-case split in the output:
         // one outlier can interrupt a source run and split a destination run.
+        const MAX_EXCEPTION_TILES: usize = 32;
         let entry_bytes = size_of::<(V, usize)>()
             + size_of::<Range<usize>>()
             + 3 * (size_of::<Span>() + record_bytes);
         let tile = (TILE_BYTES / entry_bytes).max(1);
-        tile * len.div_ceil(tile).isqrt()
+        tile * len.div_ceil(tile).isqrt().min(MAX_EXCEPTION_TILES)
     }
 
     /// Finish from a certified key boundary or a bounded ordered end. Both

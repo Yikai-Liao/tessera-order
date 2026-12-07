@@ -22,13 +22,17 @@ pub(crate) fn partition_parallel<'r, T: Send, C: Classify<T> + Clone + Send>(
 ) -> Vec<usize> {
     assert!((1..=MAX_RADIX_BITS).contains(&radix) && size_of::<T>() != 0 && records.len() >= 2);
     let shards = shards.clamp(1, records.len());
+    let local_buckets = 1 << radix;
     let size = block_size(
         records.len(),
         size_of::<T>(),
-        shards * (1 << radix),
+        shards,
+        local_buckets,
         finish::parallel_descriptor_bytes(),
     );
-    if shards.min((records.len() / size).max(1)) == 1 {
+    if shards.min((records.len() / size).max(1)) == 1
+        || records.len() > max_pass_records(size_of::<T>(), local_buckets, shards)
+    {
         return partition(records, radix, classifier, buffers, &mut |b, r, c, _| {
             visit(b, r, c)
         });

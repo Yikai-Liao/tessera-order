@@ -578,7 +578,7 @@ impl<T, E: Extract<T>> Sorter<'_, T, E> {
             order.apply(records);
             return;
         }
-        let plan = plan_node(records, varying, self.tile_len, self.extractor);
+        let plan = plan_node(records, varying, self.tile_len, 1, self.extractor);
         self.execute_node(records, varying, plan, required);
     }
 
@@ -963,7 +963,7 @@ mod tests {
             let tile_len = tile_capacity::<Tracked<Cell<u16>>>(128);
             // Select the real equality plan, then change keys at its execution
             // boundary. No fixture needs to count probes, samples or scans.
-            let plan = plan_node(&records, 0x1ff, tile_len, &mut extractor);
+            let plan = plan_node(&records, 0x1ff, tile_len, 1, &mut extractor);
             assert!(matches!(plan, NodePlan::Equal(equal) if equal == pivot));
             planning.set(false);
             Sorter::<_, _> {

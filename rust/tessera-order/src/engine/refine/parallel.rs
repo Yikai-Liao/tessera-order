@@ -302,7 +302,7 @@ impl<T: Send, E: Extract<T> + Clone + Send + Sync> Sorter<'_, T, E> {
             return;
         }
         let shards = rayon::current_num_threads().min((node_bytes / MIN_TASK_BYTES).max(1));
-        match plan_node(records, varying, self.tile_len, self.extractor) {
+        match plan_node(records, varying, self.tile_len, shards, self.extractor) {
             NodePlan::Equal(equal) => {
                 let rank = Rank::new(self.extractor.clone(), equal, varying);
                 let split = Split::equality(&rank, varying);

@@ -80,13 +80,14 @@ fn choose_packed_split<V: Unsigned>(
     record_bytes: usize,
     varying: u128,
     initial: usize,
+    max_radix: usize,
     children: usize,
     sample: &KeySample<V>,
 ) -> Option<PackedRuns> {
     let mut packed = PackedRuns::from_top_bits(varying, initial)?;
     let floors = block::block_floors(record_bytes);
     let total = varying.count_ones() as usize;
-    while packed.width() < total && packed.width() + 2 <= MAX_SPLIT_BITS {
+    while packed.width() < total && packed.width() + 2 <= max_radix {
         let wider = (packed.width() + 2).min(total);
         if (1usize << wider).saturating_mul(floors) > 2usize.saturating_mul(len) {
             break;
@@ -111,6 +112,7 @@ fn choose_packed_split<V: Unsigned>(
 fn choose_split<V: Unsigned>(
     len: usize,
     record_bytes: usize,
+    shards: usize,
     top: usize,
     varying: u128,
     tile_len: usize,
@@ -119,15 +121,34 @@ fn choose_split<V: Unsigned>(
     let tile_records = tile_len.max(64);
     let target = (tile_records / 2).max(1);
     let children = (len / target).max(2);
-    let bits = (children - 1).ilog2() + 1;
+    let bits = (children - 1).ilog2() as usize + 1;
+    let max_radix = (1..=MAX_SPLIT_BITS)
+        .rfind(|&r| len <= block::max_pass_records(record_bytes, 1usize << r, shards))
+        .unwrap_or(1);
+    // When even a full SPLIT_BITS serial pass leaves average buckets above
+    // `tile_records`, a second node pass is unavoidable: take the remainder
+    // pass first so the wider second pass runs inside cache with O(1) memory.
+    let step_bits = if shards == 1 && bits >= SPLIT_BITS + 2 {
+        ((bits - 1) % SPLIT_BITS + 1).max(4)
+    } else {
+        bits
+    };
     // Wider fan-out increased page/TLB pressure in the 10M measurements.
-    let initial = (bits as usize).clamp(3, SPLIT_BITS);
+    let max_initial = SPLIT_BITS.min(max_radix);
+    let initial = step_bits.clamp(3.min(max_initial), max_initial);
 
     let top_run = (varying << (u128::BITS as usize - top)).leading_ones() as usize;
     if top_run < initial
         && top_run < top
-        && let Some(packed) =
-            choose_packed_split(len, record_bytes, varying, initial, children, sample)
+        && let Some(packed) = choose_packed_split(
+            len,
+            record_bytes,
+            varying,
+            initial,
+            max_radix,
+            children,
+            sample,
+        )
     {
         return NodePlan::Packed(packed);
     }
@@ -135,7 +156,7 @@ fn choose_split<V: Unsigned>(
     let mut width = initial.min(top).max(1);
 
     // Widen a concentrated top window until a quarter of its buckets are sampled.
-    while width < top && width + 2 <= MAX_SPLIT_BITS {
+    while width < top && width + 2 <= max_radix {
         // At larger widths the sample cannot fill a quarter of the buckets.
         if (1usize << width) <= 4 * sample.len {
             let probe = Digit {
@@ -230,6 +251,7 @@ pub(super) fn plan_node<T, E: Extract<T>>(
     records: &[T],
     varying: u128,
     tile_len: usize,
+    shards: usize,
     extractor: &mut E,
 ) -> NodePlan<E::Value> {
     if let Some(plan) = complete_split(varying) {
@@ -247,6 +269,7 @@ pub(super) fn plan_node<T, E: Extract<T>>(
         choose_split(
             records.len(),
             core::mem::size_of::<T>(),
+            shards,
             top,
             varying,
             tile_len,
@@ -297,7 +320,7 @@ mod tests {
         let records: Vec<u64> = (0..65536).collect();
         let sample = KeySample::collect(&records, &mut Direct);
         assert!(matches!(
-            choose_split(records.len(), 8, 16, 0xffff, 512, &sample),
+            choose_split(records.len(), 8, 1, 16, 0xffff, 512, &sample),
             NodePlan::Digit(Digit { width: 8, .. })
         ));
     }
@@ -319,7 +342,7 @@ mod tests {
         let sample = KeySample::collect(&records, &mut Direct);
         assert_eq!(core::mem::size_of::<NodePlan<u64>>(), 24);
         assert!(matches!(
-            choose_split(records.len(), 8, 64, varying, 512, &sample),
+            choose_split(records.len(), 8, 1, 64, varying, 512, &sample),
             NodePlan::Packed(runs)
                 if runs.high() == Digit { shift: 63, width: 1 }
                     && runs.low() == Digit { shift: 33, width: 7 }
@@ -329,7 +352,7 @@ mod tests {
         // runs and must not widen across interior constant bits.
         let sparse = (1u128 << 63) | (1u128 << 40) | (1u128 << 20);
         assert!(matches!(
-            choose_split(records.len(), 8, 64, sparse, 512, &sample),
+            choose_split(records.len(), 8, 1, 64, sparse, 512, &sample),
             NodePlan::Digit(Digit { width: 8, .. })
         ));
         assert!(matches!(

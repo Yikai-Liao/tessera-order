@@ -22,10 +22,18 @@ pub(crate) fn partition_parallel<'r, T: Send, C: Classify<T> + Clone + Send>(
 ) -> Vec<usize> {
     assert!((1..=MAX_RADIX_BITS).contains(&radix) && size_of::<T>() != 0 && records.len() >= 2);
     let shards = shards.clamp(1, records.len());
-    let size = block_size(
+    let local_buckets = 1 << radix;
+    let chunk_cap = max_pass_records(size_of::<T>(), local_buckets, shards);
+    if records.len() > chunk_cap {
+        return partition_parallel_chunks(
+            records, radix, chunk_cap, classifier, buffers, shards, visit,
+        );
+    }
+    let size = block_size_capped(
         records.len(),
         size_of::<T>(),
-        shards * (1 << radix),
+        shards * local_buckets,
+        local_buckets,
         finish::parallel_descriptor_bytes(),
     );
     if shards.min((records.len() / size).max(1)) == 1 {
@@ -42,6 +50,54 @@ pub(crate) fn partition_parallel<'r, T: Send, C: Classify<T> + Clone + Send>(
         size,
         Some(visit),
     )
+}
+
+#[cold]
+#[inline(never)]
+fn partition_parallel_chunks<'r, T: Send, C: Classify<T> + Clone + Send>(
+    records: &'r mut [T],
+    radix: usize,
+    chunk_cap: usize,
+    classifier: C,
+    buffers: &mut Buffers<T>,
+    shards: usize,
+    visit: BucketVisit<'_, 'r, T>,
+) -> Vec<usize> {
+    let local_buckets = 1 << radix;
+    let record_bytes = size_of::<T>();
+    let mut tail_classifier = classifier.clone();
+    let (ends, bands) = collect_chunk_bands(records, chunk_cap, local_buckets, |chunk| {
+        if chunk.len() < 2 {
+            let b = tail_classifier.bucket(&chunk[0]) & (local_buckets - 1);
+            return (0..local_buckets).map(|i| usize::from(i >= b)).collect();
+        }
+        let size = block_size_capped(
+            chunk.len(),
+            record_bytes,
+            shards * local_buckets,
+            local_buckets,
+            finish::parallel_descriptor_bytes(),
+        );
+        if shards.min((chunk.len() / size).max(1)) == 1 {
+            let mut sorter = Partition::new(chunk, local_buckets, size, buffers);
+            let _ = sorter.step(classifier.clone());
+            finish::complete_serial(&mut sorter, None)
+        } else {
+            partition_sharded::<true, _, _>(
+                chunk,
+                radix,
+                classifier.clone(),
+                buffers,
+                shards,
+                size,
+                None,
+            )
+        }
+    });
+    bands
+        .into_par_iter()
+        .for_each(|(bucket, range, band)| visit(bucket, range, band));
+    ends
 }
 
 /// Scatters `records` across `shards` of `size`-record blocks from one raw

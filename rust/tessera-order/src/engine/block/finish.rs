@@ -6,59 +6,96 @@
 use super::parallel::BucketVisit;
 use super::*;
 use crate::engine::trace::{self, Event};
-use core::ops::DerefMut;
+use core::cell::UnsafeCell;
+use core::ops::{Deref, DerefMut};
 #[cfg(feature = "rayon")]
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Supplies exclusive metadata access to the shared movement operation.
-/// Serial completion uses `RefCell`; parallel completion uses poison-tolerant
+/// Serial completion uses `UnsafeCell`; parallel completion uses poison-tolerant
 /// mutexes. Neither guard is held while calling a bucket finisher.
 ///
 /// # Safety
 ///
 /// `acquire` and `try_acquire` must exclusively access the stored value until
-/// their guard drops; `exclusive` must access it without bypassing any guard.
-unsafe trait SyncMode {
+/// their guard drops; `exclusive` must access it without bypassing any guard,
+/// and `base` must return the valid raw scratch pointer stored for `shard`.
+pub(super) unsafe trait SyncMode {
     /// Whether completion uses a free-block cache per bucket.
     const BUCKET_LOCAL_CACHES: bool;
     type Cell<Value>;
+    type Bases;
 
     fn new<Value>(value: Value) -> Self::Cell<Value>;
     fn acquire<Value>(cell: &Self::Cell<Value>) -> impl DerefMut<Target = Value>;
     fn try_acquire<Value>(cell: &Self::Cell<Value>) -> Option<impl DerefMut<Target = Value>>;
     fn exclusive<Value>(cell: &mut Self::Cell<Value>) -> &mut Value;
+    fn base(bases: &Self::Bases, shard: usize) -> *mut ();
 }
 
-struct Serial;
+pub(super) struct Serial;
 
-// SAFETY: RefCell guards enforce exclusive borrowing, and it is never Sync.
+struct SerialGuard<'a, Value>(&'a mut Value);
+
+impl<Value> Deref for SerialGuard<'_, Value> {
+    type Target = Value;
+    #[inline(always)]
+    fn deref(&self) -> &Value {
+        self.0
+    }
+}
+
+impl<Value> DerefMut for SerialGuard<'_, Value> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Value {
+        self.0
+    }
+}
+
+// SAFETY: `UnsafeCell` is `!Sync`, keeping `Storage<T, Serial>` single-threaded.
+// Inside `Storage`, `Bucket::finish` holds `free[0]` while `transfer` and
+// `protect` borrow at most two distinct `owners` indices (`physical != free`)
+// without re-borrowing `free[0]`, and every guard drops before returning or
+// invoking a user callback.
 unsafe impl SyncMode for Serial {
     const BUCKET_LOCAL_CACHES: bool = false;
-    type Cell<Value> = core::cell::RefCell<Value>;
+    type Cell<Value> = UnsafeCell<Value>;
+    type Bases = [*mut (); 1];
 
+    #[inline(always)]
     fn new<Value>(value: Value) -> Self::Cell<Value> {
-        core::cell::RefCell::new(value)
+        UnsafeCell::new(value)
     }
+    #[inline(always)]
     fn acquire<Value>(cell: &Self::Cell<Value>) -> impl DerefMut<Target = Value> {
-        cell.borrow_mut()
+        // SAFETY: see trait impl safety comment above.
+        SerialGuard(unsafe { &mut *cell.get() })
     }
+    #[inline(always)]
     fn try_acquire<Value>(cell: &Self::Cell<Value>) -> Option<impl DerefMut<Target = Value>> {
-        cell.try_borrow_mut().ok()
+        // SAFETY: see trait impl safety comment above.
+        Some(SerialGuard(unsafe { &mut *cell.get() }))
     }
+    #[inline(always)]
     fn exclusive<Value>(cell: &mut Self::Cell<Value>) -> &mut Value {
         cell.get_mut()
+    }
+    #[inline(always)]
+    fn base(bases: &Self::Bases, _shard: usize) -> *mut () {
+        bases[0]
     }
 }
 
 #[cfg(feature = "rayon")]
-struct Parallel;
+pub(super) struct Parallel;
 
 // SAFETY: standard mutex guards serialize access and get_mut requires exclusivity.
 #[cfg(feature = "rayon")]
 unsafe impl SyncMode for Parallel {
     const BUCKET_LOCAL_CACHES: bool = true;
     type Cell<Value> = Mutex<Value>;
+    type Bases = Vec<*mut ()>;
 
     fn new<Value>(value: Value) -> Self::Cell<Value> {
         Mutex::new(value)
@@ -78,21 +115,28 @@ unsafe impl SyncMode for Parallel {
         cell.get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+    #[inline(always)]
+    fn base(bases: &Self::Bases, shard: usize) -> *mut () {
+        // SAFETY: `physical < scratch_blocks = bases.len() << local_scratch_shift`,
+        // so `shard = physical >> local_scratch_shift < bases.len()`.
+        unsafe { *bases.get_unchecked(shard) }
+    }
 }
 
 /// A physical block without a live source or finalized band fragment.
-const FREE: usize = usize::MAX;
+pub(super) const FREE: u32 = u32::MAX;
 /// A physical block with no unread source. Disjoint final-band fragments may
 /// still be unwritten; FINAL does not mean the whole block is filled.
-const FINAL: usize = usize::MAX - 1;
+pub(super) const FINAL: u32 = u32::MAX - 1;
+
 /// One initialized source prefix from a bucket chain.
-struct Source {
-    location: AtomicUsize,
-    len: usize,
+pub(super) struct Source {
+    location: AtomicU32,
+    len: u32,
 }
 
 /// A bucket's pending source prefixes and final input range.
-struct Bucket {
+pub(super) struct Bucket {
     pending_sources: core::ops::Range<usize>,
     start: usize,
     len: usize,
@@ -122,10 +166,9 @@ impl<T, M: SyncMode> Drop for Completion<T, M> {
 /// the physical-block count plus one slot per bucket.
 const fn descriptor_bytes<M: SyncMode>() -> usize {
     core::mem::size_of::<u32>()
-        + core::mem::size_of::<*mut ()>()
-        + core::mem::size_of::<M::Cell<usize>>()
+        + core::mem::size_of::<M::Cell<u32>>()
         + core::mem::size_of::<Source>()
-        + core::mem::size_of::<usize>()
+        + core::mem::size_of::<u32>()
 }
 
 /// Live metadata cost per full input block for exclusive completion.
@@ -141,30 +184,54 @@ pub(super) const fn parallel_descriptor_bytes() -> usize {
 
 /// Physical owners, relocatable logical sources and free block candidates.
 struct Storage<T, M: SyncMode> {
-    addresses: Vec<*mut T>,
+    scratch_bases: M::Bases,
+    local_scratch_shift: u32,
     input: *mut T,
     full_blocks: usize,
     scratch_blocks: usize,
     block_size: usize,
-    owners: Vec<M::Cell<usize>>,
+    owners: Vec<M::Cell<u32>>,
     sources: Vec<Source>,
-    free: Vec<M::Cell<Vec<usize>>>,
+    free: Vec<M::Cell<Vec<u32>>>,
 }
 
 // SAFETY: no T references are shared. A physical owner mutex protects source
 // relocation and gathering; final writes cover disjoint fixed record bands.
 unsafe impl<T: Send, M: SyncMode> Sync for Storage<T, M>
 where
-    M::Cell<usize>: Sync,
-    M::Cell<Vec<usize>>: Sync,
+    M::Cell<u32>: Sync,
+    M::Cell<Vec<u32>>: Sync,
 {
 }
 
 impl<T, M: SyncMode> Storage<T, M> {
+    /// Computes the raw address of `physical` without a per-block pointer table.
+    #[inline(always)]
+    fn address(&self, physical: usize) -> *mut T {
+        // SAFETY: `physical < scratch_blocks + full_blocks`, and both the shard
+        // scratch allocations and `input` outlive `Completion` without resizing.
+        unsafe {
+            if physical < self.scratch_blocks {
+                let (shard, local) = if M::BUCKET_LOCAL_CACHES {
+                    let shift = self.local_scratch_shift;
+                    (physical >> shift, physical & ((1usize << shift) - 1))
+                } else {
+                    (0, physical)
+                };
+                M::base(&self.scratch_bases, shard)
+                    .cast::<T>()
+                    .add(local * self.block_size)
+            } else {
+                self.input
+                    .add((physical - self.scratch_blocks) * self.block_size)
+            }
+        }
+    }
+
     /// Finds a free candidate in the local cache, reserve, or another bucket.
-    fn take_free(&self, current: usize, local: &mut Vec<usize>) -> usize {
+    fn take_free(&self, current: usize, local: &mut Vec<u32>) -> usize {
         if let Some(physical) = local.pop() {
-            return physical;
+            return physical as usize;
         }
         // Serial completion shares this path instead of returning early: an early
         // `expect` changed the inlined transfer loop and slowed block-partitioned sorts.
@@ -172,14 +239,14 @@ impl<T, M: SyncMode> Storage<T, M> {
         assert!(buckets > 0, "serial completion exhausted its free reserve");
         loop {
             if let Some(physical) = M::acquire(&self.free[buckets]).pop() {
-                return physical;
+                return physical as usize;
             }
             for offset in 1..buckets {
                 let peer = (current + offset) % buckets;
                 if let Some(mut free) = M::try_acquire(&self.free[peer])
                     && let Some(physical) = free.pop()
                 {
-                    return physical;
+                    return physical as usize;
                 }
             }
             // A candidate can be checked out or its cache can be temporarily
@@ -192,20 +259,16 @@ impl<T, M: SyncMode> Storage<T, M> {
     /// Transfers one complete live prefix to its final input range, allowing
     /// overlap with that same source. Retires or recycles its physical block
     /// and returns the number of records written.
-    fn transfer(
-        &self,
-        logical: usize,
-        start: usize,
-        local: &mut Vec<usize>,
-        cache: usize,
-    ) -> usize {
+    fn transfer(&self, logical: usize, start: usize, local: &mut Vec<u32>, cache: usize) -> usize {
         let source = &self.sources[logical];
-        let initial = source.location.load(Ordering::Acquire);
-        let skipped = self.protect_band(start, source.len, initial, local, cache);
+        let source_len = source.len as usize;
+        let initial = source.location.load(Ordering::Acquire) as usize;
+        let skipped = self.protect_band(start, source_len, initial, local, cache);
+        let logical_id = logical as u32;
         loop {
-            let physical = source.location.load(Ordering::Acquire);
+            let physical = source.location.load(Ordering::Acquire) as usize;
             let mut owner = M::acquire(&self.owners[physical]);
-            if *owner != logical {
+            if *owner != logical_id {
                 continue;
             }
             // SAFETY: the final interval fits the input. Every overlapping
@@ -218,11 +281,12 @@ impl<T, M: SyncMode> Storage<T, M> {
                 start,
                 overlapped,
             });
+            let src_ptr = self.address(physical);
             if overlapped {
                 // SAFETY: this owner still protects the skipped live prefix.
                 // Its only overlap is with its own final range; memmove
                 // transfers ownership before that block becomes FINAL.
-                unsafe { ptr::copy(self.addresses[physical], output, source.len) };
+                unsafe { ptr::copy(src_ptr, output, source_len) };
                 *owner = FINAL;
             } else {
                 // If the skipped source moved, acquiring its verified new
@@ -230,16 +294,16 @@ impl<T, M: SyncMode> Storage<T, M> {
                 // FINAL. The actual source is outside the protected output.
                 // SAFETY: the verified owner protects a live prefix disjoint
                 // from the whole final interval, even after relocation.
-                unsafe { ptr::copy_nonoverlapping(self.addresses[physical], output, source.len) };
+                unsafe { ptr::copy_nonoverlapping(src_ptr, output, source_len) };
                 *owner = FREE;
-                local.push(physical);
+                local.push(physical as u32);
             }
-            return source.len;
+            return source_len;
         }
     }
 
     /// Evacuates an occupied destination using locks in physical ID order.
-    fn protect(&self, physical: usize, local: &mut Vec<usize>, cache: usize) {
+    fn protect(&self, physical: usize, local: &mut Vec<u32>, cache: usize) {
         loop {
             let mut owner = M::acquire(&self.owners[physical]);
             if *owner == FINAL || *owner == FREE {
@@ -272,27 +336,27 @@ impl<T, M: SyncMode> Storage<T, M> {
                 continue;
             }
             if *owner != FREE && *owner != FINAL {
-                let logical = *owner;
+                let logical = *owner as usize;
                 // SAFETY: both physical blocks are locked, the destination
                 // was free, and the source prefix is still uniquely live.
                 unsafe {
                     ptr::copy_nonoverlapping(
-                        self.addresses[physical],
-                        self.addresses[free],
-                        self.sources[logical].len,
+                        self.address(physical),
+                        self.address(free),
+                        self.sources[logical].len as usize,
                     );
                 }
-                *free_owner = logical;
+                *free_owner = logical as u32;
                 self.sources[logical]
                     .location
-                    .store(free, Ordering::Release);
+                    .store(free as u32, Ordering::Release);
                 trace::emit(|| Event::Relocate {
                     source: logical,
                     from: physical,
                     to: free,
                 });
             } else {
-                local.push(free);
+                local.push(free as u32);
                 trace::emit(|| Event::Final { physical });
             }
             *owner = FINAL;
@@ -307,7 +371,7 @@ impl<T, M: SyncMode> Storage<T, M> {
         start: usize,
         len: usize,
         source: usize,
-        local: &mut Vec<usize>,
+        local: &mut Vec<u32>,
         cache: usize,
     ) -> bool {
         debug_assert!(len > 0);
@@ -369,37 +433,74 @@ impl Bucket {
     }
 }
 
-/// Builds the source ledger and takes restoration responsibility only after
-/// every metadata table and bucket boundary exists.
+#[inline]
+fn reserve_exact_total<U>(vec: &mut Vec<U>, total: usize) {
+    vec.clear();
+    if vec.capacity() < total {
+        vec.reserve_exact(total - vec.capacity());
+    }
+}
+
+struct LedgerTables<M: SyncMode> {
+    owners: Vec<M::Cell<u32>>,
+    sources: Vec<Source>,
+    buckets: Vec<Bucket>,
+    reserve: Vec<u32>,
+    free: Vec<M::Cell<Vec<u32>>>,
+}
+
+#[cfg(feature = "rayon")]
+impl<M: SyncMode> LedgerTables<M> {
+    fn empty() -> Self {
+        Self {
+            owners: Vec::new(),
+            sources: Vec::new(),
+            buckets: Vec::new(),
+            reserve: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+}
+
+/// Builds the source ledger over `partitions` using the supplied pre-sized
+/// vectors and takes restoration responsibility once every table exists.
 ///
 /// # Safety
 ///
 /// Partitions are in input order, own their recovery and completed one scatter
 /// with the same block size and fan-out. They cover `input_len` consecutive
 /// records from the common raw ancestor `input`; only the last may have a tail.
-/// Their scratch allocations remain alive until this completion is dropped.
-unsafe fn build_completion<T, M: SyncMode>(
+/// Their scratch allocations remain alive until the returned completion drops.
+unsafe fn assemble_completion<T, M: SyncMode>(
     input: *mut T,
     input_len: usize,
+    scratch_bases: M::Bases,
+    tables: LedgerTables<M>,
     partitions: &mut [Partition<'_, '_, T>],
 ) -> Completion<T, M> {
+    let LedgerTables {
+        mut owners,
+        mut sources,
+        mut buckets,
+        mut reserve,
+        mut free,
+    } = tables;
     let block_size = partitions[0].block_size;
     let local_scratch = partitions[0].scratch_blocks;
+    assert!(block_size <= u32::MAX as usize && local_scratch.is_power_of_two());
     let bucket_count = partitions[0].buffers.writers.len();
     let scratch_blocks = partitions.len() * local_scratch;
     let full_blocks = input_len / block_size;
     let count = scratch_blocks + full_blocks;
-    let mut addresses = Vec::with_capacity(count);
-    for partition in partitions.iter_mut() {
-        addresses.extend((0..local_scratch).map(|physical| partition.block_ptr(physical)));
-    }
-    // SAFETY: the caller guarantees these full blocks at the common ancestor.
-    addresses.extend((0..full_blocks).map(|block| unsafe { input.add(block * block_size) }));
-    let mut owners: Vec<_> = (0..count).map(|_| M::new(FREE)).collect();
-    // A shard adds at most one partial prefix per bucket to its full blocks.
-    // Reserve the bound now, avoiding source-table growth and overlap.
-    let mut sources = Vec::with_capacity(full_blocks + partitions.len() * bucket_count);
-    let mut buckets = Vec::with_capacity(bucket_count);
+    let max_sources = full_blocks + partitions.len() * bucket_count;
+    assert!(count < FINAL as usize && max_sources < FINAL as usize);
+
+    reserve_exact_total(&mut owners, count);
+    owners.resize_with(count, || M::new(FREE));
+    reserve_exact_total(&mut sources, max_sources);
+    reserve_exact_total(&mut buckets, bucket_count);
+
+    let mut ends = Vec::with_capacity(bucket_count);
     let mut start = 0;
     for bucket in 0..bucket_count {
         let first_source = sources.len();
@@ -416,15 +517,15 @@ unsafe fn build_completion<T, M: SyncMode>(
                 } else {
                     scratch_blocks + first_block + local - local_scratch
                 };
-                *M::exclusive(&mut owners[physical]) = sources.len();
+                *M::exclusive(&mut owners[physical]) = sources.len() as u32;
                 trace::emit(|| Event::Source {
                     bucket,
                     physical,
                     len: prefix,
                 });
                 sources.push(Source {
-                    location: AtomicUsize::new(physical),
-                    len: prefix,
+                    location: AtomicU32::new(physical as u32),
+                    len: prefix as u32,
                 });
                 len += prefix;
             }
@@ -436,29 +537,36 @@ unsafe fn build_completion<T, M: SyncMode>(
             len,
         });
         start += len;
+        ends.push(start);
     }
     assert_eq!(start, input_len);
+
     // Every physical block appears in the free list at most once at any time.
     // Serial completion shares this single reserve without per-bucket caches,
     // so reserving `count` keeps both normal movement and recovery allocation-free.
-    let mut reserve = Vec::with_capacity(if M::BUCKET_LOCAL_CACHES {
-        count - sources.len()
-    } else {
-        count
-    });
+    reserve_exact_total(
+        &mut reserve,
+        if M::BUCKET_LOCAL_CACHES {
+            count - sources.len()
+        } else {
+            count
+        },
+    );
     for (physical, owner) in owners.iter_mut().enumerate() {
         if *M::exclusive(owner) == FREE {
-            reserve.push(physical);
+            reserve.push(physical as u32);
         }
     }
-    let mut free = Vec::with_capacity(if M::BUCKET_LOCAL_CACHES {
-        bucket_count + 1
-    } else {
-        1
-    });
+    reserve_exact_total(
+        &mut free,
+        if M::BUCKET_LOCAL_CACHES {
+            bucket_count + 1
+        } else {
+            1
+        },
+    );
     if M::BUCKET_LOCAL_CACHES {
         free.extend(buckets.iter().map(|bucket| {
-            // Empty buckets perform no transfers and need no free cache.
             let capacity = if bucket.pending_sources.is_empty() {
                 0
             } else {
@@ -468,13 +576,10 @@ unsafe fn build_completion<T, M: SyncMode>(
         }));
     }
     free.push(M::new(reserve));
-    let ends = buckets
-        .iter()
-        .map(|bucket| bucket.start + bucket.len)
-        .collect();
     let completion = Completion {
         storage: Storage {
-            addresses,
+            scratch_bases,
+            local_scratch_shift: local_scratch.trailing_zeros(),
             input,
             full_blocks,
             scratch_blocks,
@@ -494,6 +599,48 @@ unsafe fn build_completion<T, M: SyncMode>(
     completion
 }
 
+/// Builds a serial completion ledger by taking cached metadata vectors from
+/// `partition.buffers`.
+///
+/// # Safety
+///
+/// `partition` owns its recovery, completed one scatter, and its input and
+/// scratch remain alive and unresized until the returned `Completion` drops.
+unsafe fn build_serial_completion<T>(
+    partition: &mut Partition<'_, '_, T>,
+) -> Completion<T, Serial> {
+    let (input, len) = (partition.input, partition.input_len);
+    let base = partition.buffers.scratch.as_mut_ptr().cast::<()>();
+    let tables = LedgerTables {
+        owners: core::mem::take(&mut partition.buffers.owners),
+        sources: core::mem::take(&mut partition.buffers.sources),
+        buckets: core::mem::take(&mut partition.buffers.buckets),
+        reserve: core::mem::take(&mut partition.buffers.free_reserve),
+        free: core::mem::take(&mut partition.buffers.free_cells),
+    };
+    // SAFETY: forwarded from caller for the single exclusive partition.
+    unsafe { assemble_completion(input, len, [base], tables, core::slice::from_mut(partition)) }
+}
+
+/// Builds a parallel completion ledger over disjoint sharded partitions.
+///
+/// # Safety
+///
+/// The [`assemble_completion`] requirements hold.
+#[cfg(feature = "rayon")]
+unsafe fn build_completion<T>(
+    input: *mut T,
+    input_len: usize,
+    partitions: &mut [Partition<'_, '_, T>],
+) -> Completion<T, Parallel> {
+    let bases = partitions
+        .iter_mut()
+        .map(|p| p.buffers.scratch.as_mut_ptr().cast::<()>())
+        .collect();
+    // SAFETY: forwarded from caller.
+    unsafe { assemble_completion(input, input_len, bases, LedgerTables::empty(), partitions) }
+}
+
 /// Finishes serial bands with exclusive metadata and a mutable callback.
 /// The completion guard restores every unfinished band before a panic escapes.
 pub(super) fn complete_serial<'records, T>(
@@ -501,17 +648,22 @@ pub(super) fn complete_serial<'records, T>(
     mut visit: Option<Visit<'_, 'records, T>>,
 ) -> Vec<usize> {
     assert!(partition.owns_recovery, "partition already completed");
-    let input = partition.input;
-    let len = partition.input_len;
     // SAFETY: `completion` is dropped before this function returns or unwinds,
-    // and `partition` is not accessed or reused in between, so its input and
-    // scratch stay live and exclusive through completion and unwind recovery.
-    let mut completion =
-        unsafe { build_completion::<T, Serial>(input, len, core::slice::from_mut(partition)) };
+    // and `partition` is not accessed or reused until after every band retires.
+    let mut completion = unsafe { build_serial_completion::<T>(partition) };
     for bucket in &mut completion.buckets {
         bucket.finish(&completion.storage, visit.as_deref_mut());
     }
-    core::mem::take(&mut completion.ends)
+    let ends = core::mem::take(&mut completion.ends);
+    partition.buffers.owners = core::mem::take(&mut completion.storage.owners);
+    partition.buffers.sources = core::mem::take(&mut completion.storage.sources);
+    if let Some(mut cell) = completion.storage.free.pop() {
+        partition.buffers.free_reserve = core::mem::take(Serial::exclusive(&mut cell));
+    }
+    partition.buffers.free_cells = core::mem::take(&mut completion.storage.free);
+    partition.buffers.buckets = core::mem::take(&mut completion.buckets);
+    drop(completion);
+    ends
 }
 
 /// Completes all scattered partitions through the parallel source ledger,
@@ -530,7 +682,7 @@ pub(super) unsafe fn complete<'records, const PARALLEL: bool, T: Send>(
 ) -> Vec<usize> {
     use rayon::prelude::*;
     // SAFETY: forwarded from the caller.
-    let mut c = unsafe { build_completion::<T, Parallel>(input, input_len, partitions) };
+    let mut c = unsafe { build_completion::<T>(input, input_len, partitions) };
     if PARALLEL {
         c.buckets
             .par_iter_mut()
@@ -554,22 +706,18 @@ mod serial_tests {
         let mut partition = Partition::new(&mut records, 2, 4, &mut buffers);
         let _ = partition.step(|record: &(usize, usize)| record.0);
         // SAFETY: the scattered partition covers its full input and outlives its ledger.
-        let mut completion = unsafe {
-            build_completion::<_, Serial>(
-                partition.input,
-                partition.input_len,
-                core::slice::from_mut(&mut partition),
-            )
-        };
-        let free = &completion.storage.free[0];
-        let initial_capacity = free.borrow().capacity();
+        let mut completion = unsafe { build_serial_completion::<_>(&mut partition) };
+        let initial_capacity = Serial::acquire(&completion.storage.free[0]).capacity();
         for bucket in &mut completion.buckets {
             bucket.finish(
                 &completion.storage,
                 None::<fn(usize, Range<usize>, &mut [_])>,
             );
         }
-        assert_eq!(free.borrow().capacity(), initial_capacity);
+        assert_eq!(
+            Serial::acquire(&completion.storage.free[0]).capacity(),
+            initial_capacity
+        );
         drop(completion);
         drop(partition);
         assert_eq!(records, [(0, 1), (0, 3), (1, 0), (1, 2), (1, 4)]);
@@ -582,11 +730,11 @@ mod tests {
     use super::*;
     use crate::engine::key::{ByKey, Extract, KeyDigit};
     use crate::engine::unwind::{Drops, Tracked};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
     #[test]
     fn transfers_recycle_only_sources_outside_the_final_range() {
-        for (physical, start, len, expected_owner) in [(2, 0, 4, FREE), (1, 1, 3, FINAL)] {
+        for (physical, start, len, expected_owner) in [(2usize, 0, 4, FREE), (1, 1, 3, FINAL)] {
             let mut input = [10u32, 11, 12, 13, 20, 21, 22, 23];
             let mut scratch = [0u32; 4];
             let input_ptr = input.as_mut_ptr();
@@ -594,17 +742,16 @@ mod tests {
             let mut owners = vec![Mutex::new(FREE), Mutex::new(FREE), Mutex::new(FREE)];
             *owners[physical].get_mut().unwrap() = 0;
             let storage = Storage::<_, Parallel> {
-                // SAFETY: both input blocks and the disjoint scratch hold four
-                // records and stay alive until this complete transfer returns.
-                addresses: vec![scratch.as_mut_ptr(), input_ptr, unsafe { input_ptr.add(4) }],
+                scratch_bases: vec![scratch.as_mut_ptr().cast()],
+                local_scratch_shift: 0,
                 input: input_ptr,
                 full_blocks: 2,
                 scratch_blocks: 1,
                 block_size: 4,
                 owners,
                 sources: vec![Source {
-                    location: AtomicUsize::new(physical),
-                    len,
+                    location: AtomicU32::new(physical as u32),
+                    len: len as u32,
                 }],
                 free: vec![Mutex::new(Vec::new()), Mutex::new(vec![0])],
             };
@@ -615,7 +762,7 @@ mod tests {
                 *Parallel::acquire(&storage.owners[physical]),
                 expected_owner
             );
-            assert_eq!(free.contains(&physical), expected_owner == FREE);
+            assert_eq!(free.contains(&(physical as u32)), expected_owner == FREE);
         }
     }
 
@@ -766,19 +913,17 @@ mod tests {
         scratch.resize_with(2, MaybeUninit::uninit);
         let scratch_pointer = scratch.as_mut_ptr().cast::<BorrowedRecord<'_>>();
         let storage = Storage::<_, Parallel> {
-            // SAFETY: all addresses derive from their allocation's ancestor.
-            addresses: unsafe {
-                vec![scratch_pointer, scratch_pointer.add(1), input, input.add(1)]
-            },
+            scratch_bases: vec![scratch_pointer.cast()],
+            local_scratch_shift: 1,
             input,
             full_blocks: 2,
             scratch_blocks: 2,
             block_size: 1,
             owners: [FREE, FREE, 0, 1].into_iter().map(Mutex::new).collect(),
-            sources: [2, 3]
+            sources: [2u32, 3]
                 .into_iter()
                 .map(|physical| Source {
-                    location: AtomicUsize::new(physical),
+                    location: AtomicU32::new(physical),
                     len: 1,
                 })
                 .collect(),
@@ -867,7 +1012,7 @@ mod tests {
         }
         // SAFETY: these partitions cover the records in order from their ancestor.
         let mut completion =
-            unsafe { build_completion::<_, Parallel>(input, SHARDS * SHARD_LEN, &mut shards) };
+            unsafe { build_completion::<_>(input, SHARDS * SHARD_LEN, &mut shards) };
         let storage = &completion.storage;
         let buckets = &mut completion.buckets;
         assert!(
@@ -982,8 +1127,7 @@ mod tests {
                 let _ = sorter.step(|record: &Tracked| record.id * 37 % 4);
                 let mut shards = [sorter];
                 // SAFETY: one shard covers all records from their ancestor.
-                let mut completion =
-                    unsafe { build_completion::<_, Parallel>(input, len, &mut shards) };
+                let mut completion = unsafe { build_completion::<_>(input, len, &mut shards) };
                 let completed = AtomicUsize::new(0);
                 let run = |bucket: &mut Bucket| {
                     bucket.finish(

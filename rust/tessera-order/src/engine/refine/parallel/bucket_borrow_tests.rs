@@ -121,7 +121,7 @@ fn equality_roots_match_serial_policy() {
         let required = Requirement::All;
         let mut extractor = ByKey(|row: &(Cell<u128>, Box<usize>)| row.0.get());
         assert!(
-            matches!(plan_node(&records, u128::MAX, 1, &mut extractor), NodePlan::Equal(pivot) if pivot == equal)
+            matches!(plan_node(&records, u128::MAX, 1, 1, &mut extractor), NodePlan::Equal(pivot) if pivot == equal)
         );
         Sorter::<_, _> {
             scratch: &mut Workspace::new(),

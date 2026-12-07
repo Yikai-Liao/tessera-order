@@ -47,7 +47,7 @@
 use crate::engine::trace::{self, Event};
 #[cfg(test)]
 use crate::engine::unwind;
-use alloc::{boxed::Box, vec::Vec};
+use alloc::vec::Vec;
 use core::{marker::PhantomData, mem::MaybeUninit, ops::Range, ptr};
 
 /// Widest digit, in bits, that one pass accepts. Callers that choose their own
@@ -119,31 +119,27 @@ pub(crate) fn max_pass_records(record_bytes: usize, local_buckets: usize, shards
         .saturating_mul(shards.max(1))
 }
 
-/// Block size in records for `buckets` total scratch buckets (`local_buckets`
-/// per shard) and `directory_bytes` of live metadata per full input block,
-/// bounded by [`max_block_size`] so scratch stays `O(1)` in `len`.
-pub(super) fn block_size_capped(
-    len: usize,
-    record_bytes: usize,
-    buckets: usize,
-    local_buckets: usize,
-    directory_bytes: usize,
-) -> usize {
-    block_size(len, record_bytes, buckets, directory_bytes)
-        .min(max_block_size(record_bytes, local_buckets))
-}
-
-/// Uncapped balanced block size in records for `buckets` scratch buckets and
-/// `directory_bytes` of live metadata per full input block.
+/// Block size in records for `shards` of `local_buckets` scratch buckets and
+/// `directory_bytes` of live metadata per full input block, bounded by
+/// [`max_block_size`] so per-shard scratch stays `O(1)` in `len`.
 pub(super) fn block_size(
     len: usize,
     record_bytes: usize,
-    buckets: usize,
+    shards: usize,
+    local_buckets: usize,
     directory_bytes: usize,
 ) -> usize {
-    let balanced = balanced_size(len, record_bytes, buckets, directory_bytes);
-    let floors = block_floors(record_bytes);
-    balanced.saturating_mul(BLOCK_SCALE).max(floors).max(1)
+    let balanced = balanced_size(
+        len,
+        record_bytes,
+        shards.saturating_mul(local_buckets),
+        directory_bytes,
+    );
+    balanced
+        .saturating_mul(BLOCK_SCALE)
+        .max(block_floors(record_bytes))
+        .min(max_block_size(record_bytes, local_buckets))
+        .max(1)
 }
 
 /// Solves `ceil(sqrt(d n / (2 B s)))` for `B` scratch buckets and `d` directory
@@ -227,145 +223,85 @@ pub(crate) fn partition<'records, T, C: Classify<T>>(
     if records.len() > chunk_cap {
         return partition_chunks(records, radix, chunk_cap, classifier, buffers, visit);
     }
-    let size = block_size_capped(
+    let size = block_size(
         records.len(),
         record_bytes,
-        buckets,
+        1,
         buckets,
         finish::serial_descriptor_bytes(),
     );
     partition_in_blocks(records, radix, size, classifier, buffers, visit)
 }
 
-/// Binary-carry stack entry for coalescing `O(1)`-space partitioned chunks.
-struct CarryEntry {
-    level: u32,
-    start: usize,
-    len: usize,
-    ends: Vec<usize>,
-}
-
-fn rotate_buckets<T>(
-    slice: &mut [T],
-    ends_a: &[usize],
-    ends_b: &[usize],
-    bucket_lo: usize,
-    bucket_hi: usize,
-) {
-    if bucket_hi - bucket_lo <= 1 {
+fn rotate_buckets<T>(slice: &mut [T], a: &[usize], b: &[usize], lo: usize, hi: usize) {
+    if hi - lo <= 1 {
         return;
     }
-    let a_start = if bucket_lo == 0 {
-        0
+    let mid = lo + (hi - lo) / 2;
+    let (a0, b0) = if lo == 0 {
+        (0, 0)
     } else {
-        ends_a[bucket_lo - 1]
+        (a[lo - 1], b[lo - 1])
     };
-    let len_a = ends_a[bucket_hi - 1] - a_start;
-    let b_start = if bucket_lo == 0 {
-        0
-    } else {
-        ends_b[bucket_lo - 1]
-    };
-    let mid = bucket_lo + (bucket_hi - bucket_lo) / 2;
-    let a_mid = ends_a[mid - 1] - a_start;
-    let b_mid = ends_b[mid - 1] - b_start;
-    let a_upper = len_a - a_mid;
-    if a_upper > 0 && b_mid > 0 {
-        slice[a_mid..len_a + b_mid].rotate_left(a_upper);
+    let (a_lo, a_hi, b_lo) = (a[mid - 1] - a0, a[hi - 1] - a[mid - 1], b[mid - 1] - b0);
+    if a_hi > 0 && b_lo > 0 {
+        slice[a_lo..a_lo + a_hi + b_lo].rotate_left(a_hi);
     }
-    let (left, right) = slice.split_at_mut(a_mid + b_mid);
+    let (left, right) = slice.split_at_mut(a_lo + b_lo);
     if left.len() > 1 {
-        rotate_buckets(left, ends_a, ends_b, bucket_lo, mid);
+        rotate_buckets(left, a, b, lo, mid);
     }
     if right.len() > 1 {
-        rotate_buckets(right, ends_a, ends_b, mid, bucket_hi);
+        rotate_buckets(right, a, b, mid, hi);
     }
 }
 
-/// Highest settled carry level (`0..=15`): pure binary carry through `2^15`
-/// chunks (`>= 34B` records) and saturated top-level merges beyond that keep
-/// live coalescer metadata strictly `O(1)` (`<= 17` bucket-end tables) for all
-/// `n`, independent of chunk count.
-const MAX_CARRY_LEVEL: u32 = 15;
-
-pub(super) type ChunkBands<'records, T> =
-    (Vec<usize>, Vec<(usize, Range<usize>, &'records mut [T])>);
-
-fn merge_carry_top<T>(
+/// Top-down divide-and-conquer chunk coalescer capped at `max_depth` (`<= 15`
+/// frames, linearizing only beyond `2^15` chunks so both call-stack depth and
+/// live bucket-end tables stay strictly `O(1)` in `len`).
+fn partition_oversize<T>(
     records: &mut [T],
-    stack: &mut Vec<CarryEntry>,
+    chunk_cap: usize,
     buckets: usize,
-    max_level: u32,
-) {
-    let right = stack.pop().unwrap();
-    let left = stack.last_mut().unwrap();
-    rotate_buckets(
-        &mut records[left.start..left.start + left.len + right.len],
-        &left.ends,
-        &right.ends,
-        0,
+    max_depth: u32,
+    run_chunk: &mut dyn FnMut(&mut [T]) -> Vec<usize>,
+) -> Vec<usize> {
+    if records.len() <= chunk_cap {
+        return run_chunk(records);
+    }
+    let next_depth = max_depth.saturating_sub(1);
+    let mut mid = if max_depth > 0 {
+        records.len() / 2
+    } else {
+        chunk_cap
+    };
+    let mut ends = partition_oversize(
+        &mut records[..mid],
+        chunk_cap,
         buckets,
+        next_depth,
+        run_chunk,
     );
-    for (a, &b) in left.ends.iter_mut().zip(&right.ends) {
-        *a += b;
-    }
-    left.len += right.len;
-    left.level = (left.level + 1).min(max_level);
-}
-
-/// Partitions `records` in `chunk_cap`-bounded chunks, stably merges adjacent
-/// chunks in place on a fixed-ceiling binary-carry stack with zero key
-/// evaluations, and returns the combined ends plus nonempty final bands.
-pub(super) fn collect_chunk_bands<T>(
-    records: &mut [T],
-    chunk_cap: usize,
-    buckets: usize,
-    partition_chunk: impl FnMut(&mut [T]) -> Vec<usize>,
-) -> ChunkBands<'_, T> {
-    collect_chunk_bands_bounded::<MAX_CARRY_LEVEL, T>(records, chunk_cap, buckets, partition_chunk)
-}
-
-fn collect_chunk_bands_bounded<const MAX_LEVEL: u32, T>(
-    records: &mut [T],
-    chunk_cap: usize,
-    buckets: usize,
-    mut partition_chunk: impl FnMut(&mut [T]) -> Vec<usize>,
-) -> ChunkBands<'_, T> {
-    let max_entries = MAX_LEVEL as usize + 2;
-    let mut stack: Vec<CarryEntry> = Vec::with_capacity(max_entries);
-    let mut offset = 0;
-    while offset < records.len() {
-        let len = (records.len() - offset).min(chunk_cap);
-        let ends = partition_chunk(&mut records[offset..offset + len]);
-        assert!(stack.len() < max_entries);
-        stack.push(CarryEntry {
-            level: 0,
-            start: offset,
-            len,
-            ends,
-        });
-        while stack.len() >= 2 && stack[stack.len() - 2].level == stack[stack.len() - 1].level {
-            merge_carry_top(records, &mut stack, buckets, MAX_LEVEL);
+    while mid < records.len() {
+        let step = if max_depth > 0 {
+            records.len() - mid
+        } else {
+            (records.len() - mid).min(chunk_cap)
+        };
+        let next = partition_oversize(
+            &mut records[mid..mid + step],
+            chunk_cap,
+            buckets,
+            next_depth,
+            run_chunk,
+        );
+        rotate_buckets(&mut records[..mid + step], &ends, &next, 0, buckets);
+        for (lhs, &rhs) in ends.iter_mut().zip(&next) {
+            *lhs += rhs;
         }
-        offset += len;
+        mid += step;
     }
-    while stack.len() >= 2 {
-        merge_carry_top(records, &mut stack, buckets, MAX_LEVEL);
-    }
-    let ends = stack.pop().map_or_else(Vec::new, |entry| entry.ends);
-    let mut bands = Vec::with_capacity(buckets);
-    let mut rest = records;
-    let mut start = 0;
-    for (bucket, &end) in ends.iter().enumerate() {
-        let len = end - start;
-        let (band, tail) = rest.split_at_mut(len);
-        rest = tail;
-        if len > 0 {
-            bands.push((bucket, start..end, band));
-        }
-        start = end;
-    }
-    (ends, bands)
+    ends
 }
 
 #[cold]
@@ -381,15 +317,15 @@ fn partition_chunks<'records, T, C: Classify<T>>(
     let buckets = 1 << radix;
     let record_bytes = core::mem::size_of::<T>();
     let mut held = Some(classifier);
-    let (ends, bands) = collect_chunk_bands(records, chunk_cap, buckets, |chunk| {
+    let ends = partition_oversize(records, chunk_cap, buckets, 15, &mut |chunk| {
         if chunk.len() < 2 {
             let b = held.as_mut().unwrap().bucket(&chunk[0]) & (buckets - 1);
             return (0..buckets).map(|i| usize::from(i >= b)).collect();
         }
-        let size = block_size_capped(
+        let size = block_size(
             chunk.len(),
             record_bytes,
-            buckets,
+            1,
             buckets,
             finish::serial_descriptor_bytes(),
         );
@@ -398,8 +334,14 @@ fn partition_chunks<'records, T, C: Classify<T>>(
         finish::complete_serial(&mut sorter, None)
     });
     let mut classifier = held.unwrap();
-    for (bucket, range, band) in bands {
-        visit(bucket, range, band, &mut classifier);
+    let (mut rest, mut start) = (records, 0);
+    for (bucket, &end) in ends.iter().enumerate() {
+        let (band, tail) = rest.split_at_mut(end - start);
+        rest = tail;
+        if !band.is_empty() {
+            visit(bucket, start..end, band, &mut classifier);
+        }
+        start = end;
     }
     ends
 }
@@ -479,14 +421,10 @@ struct BucketWriter<T> {
 // access; transferring the buffers never transfers a shared record borrow.
 unsafe impl<T: Send> Send for BucketWriter<T> {}
 
-/// Allocations reused by successive node partitions within one sort, boxed
-/// lazily so tile-only inputs (`len <= tile_len`) carry one null pointer in
-/// [`Workspace`](crate::engine::workspace::Workspace) without zeroing or
-/// dropping unused node tables.
-pub(crate) struct Buffers<T>(Option<Box<NodeBuffers<T>>>);
-
-/// Heap-allocated tables reused across node partitions of one invocation.
-pub(super) struct NodeBuffers<T> {
+/// Allocations reused by successive node partitions within one sort.
+///
+/// Each pass resizes and rewrites what it uses.
+pub(crate) struct Buffers<T> {
     /// Scratch records, reused by each pass.
     scratch: Vec<MaybeUninit<T>>,
     /// Physical next links in each bucket's stable output chain.
@@ -495,43 +433,20 @@ pub(super) struct NodeBuffers<T> {
     /// Last physical block in each bucket's chain, touched only when a block
     /// fills or when reading completed chains.
     writer_physical: Vec<u32>,
-    /// Reused serial completion metadata tables.
-    owners: Vec<core::cell::UnsafeCell<u32>>,
-    sources: Vec<finish::Source>,
-    free_reserve: Vec<u32>,
-    free_cells: Vec<core::cell::UnsafeCell<Vec<u32>>>,
-    buckets: Vec<finish::Bucket>,
     #[cfg(debug_assertions)]
     seen: Vec<bool>,
 }
 
 impl<T> Buffers<T> {
-    #[inline(always)]
     pub(crate) fn new() -> Self {
-        Self(None)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn alloc() -> Box<NodeBuffers<T>> {
-        Box::new(NodeBuffers {
+        Self {
             scratch: Vec::new(),
             block_links: Vec::new(),
             writers: Vec::new(),
             writer_physical: Vec::new(),
-            owners: Vec::new(),
-            sources: Vec::new(),
-            free_reserve: Vec::new(),
-            free_cells: Vec::new(),
-            buckets: Vec::new(),
             #[cfg(debug_assertions)]
             seen: Vec::new(),
-        })
-    }
-
-    #[inline]
-    fn get(&mut self) -> &mut NodeBuffers<T> {
-        self.0.get_or_insert_with(Self::alloc)
+        }
     }
 }
 
@@ -542,7 +457,7 @@ impl<T> Buffers<T> {
 /// Scratch remains in the borrowed buffers, without resizing while records are
 /// live. The input borrow marker protects the slice addressed by raw pointers.
 struct Partition<'a, 'w, T> {
-    buffers: &'w mut NodeBuffers<T>,
+    buffers: &'w mut Buffers<T>,
     input: *mut T,
     input_len: usize,
     block_size: usize,
@@ -565,7 +480,6 @@ impl<'a, 'w, T> Partition<'a, 'w, T> {
         block_size: usize,
         buffers: &'w mut Buffers<T>,
     ) -> Self {
-        let buffers = buffers.get();
         assert!(bucket_count.is_power_of_two());
         let scratch_blocks = 2 * bucket_count;
         let full_blocks = input.len() / block_size;
@@ -987,9 +901,9 @@ mod tests {
         }
         let descriptor = finish::serial_descriptor_bytes();
         let long = [
-            (4093, block_size(4093, record_bytes, 4, descriptor)),
-            (4096, block_size(4096, record_bytes, 4, descriptor)),
-            (8193, block_size(8193, record_bytes, 4, descriptor)),
+            (4093, block_size(4093, record_bytes, 1, 4, descriptor)),
+            (4096, block_size(4096, record_bytes, 1, 4, descriptor)),
+            (8193, block_size(8193, record_bytes, 1, 4, descriptor)),
         ];
         // The recovery offset depends on consumed input blocks, so every long
         // input must stay many blocks wide if the block size constant changes.
@@ -1171,21 +1085,20 @@ mod tests {
             assert!(records.iter().all(|r| Rc::strong_count(r) == 1));
         }
 
-        // Saturated carry ceiling (`MAX_LEVEL = 2`, at most 4 live carry
-        // entries across 41 chunks) keeps coalescer metadata O(1) and stable.
+        // Saturated recursion ceiling (`max_depth = 2`, linearizing after 4
+        // binary subtrees across 41 chunks) keeps metadata O(1) and stable.
         let mut records: Vec<_> = (0..123usize)
             .map(|id| ((id * 37 + 5) % 8, Rc::new(id)))
             .collect();
         let mut expected = records.clone();
         expected.sort_by_key(|r| r.0);
-        let (ends, bands) = collect_chunk_bands_bounded::<2, _>(&mut records, 3, 8, |chunk| {
+        let ends = partition_oversize(&mut records, 3, 8, 2, &mut |chunk| {
             chunk.sort_by_key(|r| r.0);
             (0..8)
                 .map(|b| chunk.partition_point(|r| r.0 <= b))
                 .collect()
         });
         assert_eq!(ends.last().copied(), Some(123));
-        assert_eq!(bands.iter().map(|(_, _, b)| b.len()).sum::<usize>(), 123);
         assert_eq!(records, expected);
     }
 }

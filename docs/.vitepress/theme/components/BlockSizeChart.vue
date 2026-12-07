@@ -2,7 +2,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 
-// `block_size_capped` in block.rs: scratch 2·R·b·s bytes plus d·n_pass/b bytes
+// `block_size` in block.rs: scratch 2·R·b·s bytes plus d·n_pass/b bytes
 // of ledger metadata, balanced at b* = ceil(sqrt(d·n_pass / (2Rs))), scaled by 3,
 // floored at max(1024 / s, 32) records, and capped so per-shard scratch stays
 // within 1,024 floor-blocks and one pass spans at most 32,768 full input blocks.

@@ -161,21 +161,12 @@ pub(crate) fn insertion_sort_simd<K: RadixKey>(keys: &mut [K], budget: usize) ->
     dispatch!(Level::new(), simd => order::insertion_loop(keys, budget, &mut Direct, |v, _| scan_pairs::<false, _, _>(simd, v)))
 }
 
-const SCAN_MASKS: [[u8; 16]; 4] = {
-    let (mut m, mut i) = ([[255; 16]; 4], 0);
-    while i < 16 {
-        m[3][i] = 14 + (i as u8 & 1);
-        let mut s = 0;
-        while s < 3 {
-            if i >= 2 << s {
-                m[s][i] = (i - (2 << s)) as u8;
-            }
-            s += 1;
-        }
-        i += 1;
-    }
-    m
-};
+const SCAN_MASKS: [[u8; 16]; 4] = [
+    *b"\xff\xff\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d",
+    *b"\xff\xff\xff\xff\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b",
+    *b"\xff\xff\xff\xff\xff\xff\xff\xff\x00\x01\x02\x03\x04\x05\x06\x07",
+    *b"\x0e\x0f\x0e\x0f\x0e\x0f\x0e\x0f\x0e\x0f\x0e\x0f\x0e\x0f\x0e\x0f",
+];
 
 pub(crate) fn prefix_sum(counts: &mut [u16]) -> u16 {
     dispatch!(Level::new(), simd => prefix_sum_with(simd, counts))

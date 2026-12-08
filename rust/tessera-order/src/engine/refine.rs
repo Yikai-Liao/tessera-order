@@ -26,7 +26,7 @@ use crate::engine::{
     tile::{self, capacity as tile_capacity},
 };
 use alloc::vec::Vec;
-use core::{mem::MaybeUninit, ops::Range};
+use core::ops::Range;
 
 const SPLIT_BITS: usize = 8;
 const MAX_SPLIT_BITS: usize = block::MAX_RADIX_BITS;
@@ -67,9 +67,7 @@ pub(crate) fn distribute<T, K: RadixKey, F: FnMut(&T) -> K>(
     assert!((1..=MAX_PARTITION_BUCKETS.ilog2() as usize).contains(&w));
     let mut ws = Workspace::new();
     if v.len() <= tile_capacity::<T>(TILE_BYTES) {
-        let mut c = MaybeUninit::uninit();
-        ws.tile
-            .counting_passes(v, &[Digit::new(s, w)], &mut c, &mut ByKey(f));
+        ws.tile.lsd_passes(v, &[Digit::new(s, w)], &mut ByKey(f));
     } else {
         let k = K::Encoded::from_usize(s);
         let mut cls = move |r: &T| (f(r).encode() >> k).to_usize();

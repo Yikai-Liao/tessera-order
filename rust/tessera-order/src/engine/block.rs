@@ -880,11 +880,7 @@ unsafe fn build_completion<T, M: SyncMode>(
         start += len;
     }
     assert_eq!(start, input_len);
-    let mut reserve = Vec::with_capacity(if M::LOCAL_CACHES {
-        count - sources.len()
-    } else {
-        count
-    });
+    let mut reserve = Vec::with_capacity(count - usize::from(M::LOCAL_CACHES) * sources.len());
     for (p, o) in owners.iter_mut().enumerate() {
         if *M::exclusive(o) == FREE {
             reserve.push(p as u32);

@@ -106,8 +106,7 @@ unsafe fn counting_pass<T, E: Extract<T>>(
     unsafe {
         let mask = digit.mask::<E::Value>();
         let (shift, buckets) = (E::Value::from_usize(digit.shift), 1usize << digit.width);
-        let s = core::slice::from_raw_parts_mut(cursor, buckets);
-        s.fill(0);
+        ptr::write_bytes(cursor, 0, buckets);
         for i in 0..len {
             let b = ((extractor.key(&*source.add(i)) & mask) >> shift).to_usize();
             if !E::PURE_KEY {
@@ -115,6 +114,7 @@ unsafe fn counting_pass<T, E: Extract<T>>(
             }
             *cursor.add(b) += 1;
         }
+        let s = core::slice::from_raw_parts_mut(cursor, buckets);
         let largest = crate::engine::portable_simd::prefix_sum(s);
         for i in 0..len {
             let rec = source.add(i);
@@ -141,9 +141,6 @@ impl<T> Scratch<T> {
         if len < 2 || varying == 0 {
             return;
         }
-        if len > insertion_limit::<T>() && key::try_count_window::<T, E>(records, varying, false) {
-            return;
-        }
         let msd = E::DIRECT.and_then(|d| d.msd).is_some_and(|f| {
             (crate::engine::portable_simd::SIMD_MIN..=1usize << MAX_TILE_DIGIT_BITS).contains(&len)
                 && f(records, 0)
@@ -152,9 +149,16 @@ impl<T> Scratch<T> {
             TilePlan::Insertion => order::finish_insertion(records, ext),
             TilePlan::Msd(digit) => self.partition_tile::<_>(records, digit, varying, ext),
             TilePlan::Lsd { digits, passes } => {
-                self.counting_passes(records, &digits[..passes], &mut MaybeUninit::uninit(), ext);
+                if !key::try_count_window::<T, E>(records, varying, false) {
+                    self.lsd_passes(records, &digits[..passes], ext);
+                }
             }
         }
+    }
+
+    #[inline(never)]
+    pub(super) fn lsd_passes<E: Extract<T>>(&mut self, r: &mut [T], d: &[Digit], ext: &mut E) {
+        self.counting_passes(r, d, &mut MaybeUninit::uninit(), ext);
     }
 
     pub(super) fn finish_child<E: Extract<T>>(
@@ -204,7 +208,7 @@ impl<T> Scratch<T> {
     }
 
     #[inline(always)]
-    pub(super) fn counting_passes<E: Extract<T>>(
+    fn counting_passes<E: Extract<T>>(
         &mut self,
         records: &mut [T],
         digits: &[Digit],
@@ -228,6 +232,7 @@ impl<T> Scratch<T> {
         largest
     }
 
+    #[inline(never)]
     fn partition_tile<E: Extract<T>>(
         &mut self,
         records: &mut [T],

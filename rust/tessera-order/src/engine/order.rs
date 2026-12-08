@@ -135,12 +135,17 @@ pub(crate) fn confirm_ascending<T, E: Extract<T>>(r: &[T], e: &mut E, mut prev: 
         return prev <= e.key(&r[0]) && f(r).is_none();
     }
     let (chunks, tail) = r.as_chunks::<4>();
-    chunks.iter().all(|c| {
-        let [k0, k1, k2, k3] = [e.key(&c[0]), e.key(&c[1]), e.key(&c[2]), e.key(&c[3])];
-        let ok = prev <= k0 && k0 <= k1 && k1 <= k2 && k2 <= k3;
-        prev = k3;
-        ok
-    }) && tail.iter().all(|rec| {
+    for c in chunks {
+        let mut ok = true;
+        for rec in c {
+            let cur = e.key(rec);
+            (ok, prev) = (ok & (prev <= cur), cur);
+        }
+        if !ok {
+            return false;
+        }
+    }
+    tail.iter().all(|rec| {
         let cur = e.key(rec);
         let ok = prev <= cur;
         prev = cur;
@@ -161,18 +166,21 @@ pub(crate) fn confirm_descending<T, E: Extract<T>>(
     }
     let (chunks, tail) = r.as_chunks::<4>();
     for c in chunks {
-        let [k0, k1, k2, k3] = [e.key(&c[0]), e.key(&c[1]), e.key(&c[2]), e.key(&c[3])];
-        if !(prev >= k0 && k0 >= k1 && k1 >= k2 && k2 >= k3) {
+        let mut ok = true;
+        for rec in c {
+            let cur = e.key(rec);
+            (ok, strict, prev) = (ok & (prev >= cur), strict & (prev != cur), cur);
+        }
+        if !ok {
             return None;
         }
-        (strict, prev) = (strict && prev != k0 && k0 != k1 && k1 != k2 && k2 != k3, k3);
     }
     for rec in tail {
         let cur = e.key(rec);
         if prev < cur {
             return None;
         }
-        (strict, prev) = (strict && prev != cur, cur);
+        (strict, prev) = (strict & (prev != cur), cur);
     }
     Some(strict)
 }

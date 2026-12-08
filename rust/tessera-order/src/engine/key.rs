@@ -433,29 +433,31 @@ pub(crate) fn try_count_window<T, E: Extract<T>>(
     varying: u128,
     parallel: bool,
 ) -> bool {
-    let Some(count) = E::DIRECT.and_then(|d| d.count.map(|c| (c, d.shift))) else {
-        return false;
-    };
+    let Some(d) = E::DIRECT else { return false };
+    let Some(count) = d.count else { return false };
     if varying == 0 {
         return true;
     }
-    let (low, n) = (varying.trailing_zeros() as usize, records.len());
-    let w = bit_len(varying) - low;
-    if w > SMALL_WINDOW_BITS
-        && (w > MAX_COUNT_BITS
-            || (varying.count_ones() as usize) + 2 < w
+    let low = varying.trailing_zeros() as usize;
+    let (width, n, occ) = (
+        bit_len(varying) - low,
+        records.len(),
+        if parallel { 4 } else { 2 },
+    );
+    if width > SMALL_WINDOW_BITS
+        && (width > MAX_COUNT_BITS
+            || (varying.count_ones() as usize) + 2 < width
             || !(4096..=u32::MAX as usize).contains(&n)
-            || (1usize << (w + 1 + usize::from(parallel))) > n)
+            || (1usize << width).saturating_mul(occ) > n)
     {
         return false;
     }
     if n > 0 {
-        (count.0)(records, low + count.1, w, parallel);
+        count(records, low + d.shift, width, parallel);
     }
     true
 }
 
-#[inline(never)]
 fn count_keys<K: RadixKey>(records: &mut [K], low: usize, width: usize, parallel: bool) {
     let (buckets, shift) = (1usize << width, K::Encoded::from_usize(low));
     let m = buckets - 1;

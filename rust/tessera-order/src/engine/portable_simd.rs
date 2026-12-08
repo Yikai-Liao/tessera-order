@@ -15,6 +15,9 @@ const MSD_STREAMS: usize = 4;
 pub trait SimdKey: Copy {
     const SIMD: bool = false;
     type Vec<S: Simd>: SimdInt<S>;
+    fn max_lane<S: Simd>() -> <Self::Vec<S> as SimdBase<S>>::Element {
+        unreachable!()
+    }
     fn load_encoded<S: Simd>(_simd: S, _slice: &[Self]) -> Self::Vec<S> {
         unreachable!()
     }
@@ -55,7 +58,17 @@ fn msd_supported<S: Simd, K: SimdKey>(simd: S) -> bool {
 
 #[inline]
 pub(crate) fn finish_msd<K: RadixKey>(keys: &mut [K], largest: usize) -> bool {
-    keys.len() >= SIMD_MIN && finish_msd_simd(keys, largest)
+    keys.len() >= SIMD_MIN
+        && if largest == 0 {
+            can_finish_msd::<K>()
+        } else {
+            finish_msd_simd(keys, largest)
+        }
+}
+
+#[inline(never)]
+fn can_finish_msd<K: RadixKey>() -> bool {
+    dispatch!(Level::new(), simd => msd_supported::<_, K>(simd))
 }
 
 #[inline(never)]
@@ -66,19 +79,13 @@ fn finish_msd_simd<K: RadixKey>(keys: &mut [K], largest: usize) -> bool {
 #[inline(always)]
 fn finish_msd_with<S: Simd, K: RadixKey>(simd: S, keys: &mut [K], largest: usize) -> bool {
     let (w, len) = (K::Vec::<S>::LEN, keys.len());
-    if !msd_supported::<S, K>(simd) {
+    if !msd_supported::<S, K>(simd) || len < 2 * w || largest > w + 1 {
         return false;
     }
-    if largest == 0 {
+    if largest <= 1 {
         return true;
     }
-    if len < 2 * w || largest > w + 1 {
-        return false;
-    }
-    if largest == 1 {
-        return true;
-    }
-    let max_v = K::load_encoded(simd, &[K::decode(!K::Encoded::from_usize(0)); 64][..w]);
+    let max_v = K::Vec::<S>::splat(simd, K::max_lane::<S>());
     let lane0 = K::Vec::<S>::from_fn(simd, |i| <K::Vec<S> as SimdBase<S>>::Element::from(i == 0))
         .simd_ne(<K::Vec<S> as SimdBase<S>>::Element::from(false));
     macro_rules! sort_pair {
@@ -326,12 +333,14 @@ macro_rules! simd_keys {
         $( impl SimdKey for $ty {
             const SIMD: bool = true;
             type Vec<S: Simd> = <Self as SimdIntElement>::Native<S>;
+            #[inline(always)] fn max_lane<S: Simd>() -> Self { Self::MAX }
             #[inline(always)] fn load_encoded<S: Simd>(simd: S, s: &[Self]) -> Self::Vec<S> { Self::Vec::<S>::from_slice(simd, s) }
             #[inline(always)] fn store_decoded<S: Simd>(v: Self::Vec<S>, s: &mut [Self]) { v.store_slice(s); }
         } )+
         $( impl SimdKey for $ptr {
             const SIMD: bool = true;
             type Vec<S: Simd> = <$fixed as SimdKey>::Vec<S>;
+            #[inline(always)] fn max_lane<S: Simd>() -> $fixed { <$fixed as SimdKey>::max_lane::<S>() }
             // SAFETY: pointer-sized integers share `$fixed`'s exact layout and validity.
             #[inline(always)] fn load_encoded<S: Simd>(simd: S, s: &[Self]) -> Self::Vec<S> { <$fixed as SimdKey>::load_encoded(simd, unsafe { core::slice::from_raw_parts(s.as_ptr().cast(), s.len()) }) }
             // SAFETY: pointer-sized integers share `$fixed`'s exact layout and validity.
@@ -340,6 +349,7 @@ macro_rules! simd_keys {
         $( impl SimdKey for $f {
             const SIMD: bool = true;
             type Vec<S: Simd> = <<Self as SimdFloatElement>::Native<S> as SimdFloat<S>>::Bits;
+            #[inline(always)] fn max_lane<S: Simd>() -> $u { <$u>::MAX }
             #[inline(always)] fn load_encoded<S: Simd>(simd: S, s: &[Self]) -> Self::Vec<S> {
                 let (sign, zero): (Self::Vec<S>, Self::Vec<S>) = (((1 as $u) << (<$u>::BITS - 1)).simd_into(simd), (0 as $u).simd_into(simd));
                 let bits = <Self as SimdFloatElement>::Native::<S>::from_slice(simd, s).to_bits();
@@ -361,6 +371,10 @@ impl<const N: usize> SimdKey for [u8; N] {
 impl<K: RadixKey> SimdKey for core::cmp::Reverse<K> {
     const SIMD: bool = K::SIMD;
     type Vec<S: Simd> = K::Vec<S>;
+    #[inline(always)]
+    fn max_lane<S: Simd>() -> <Self::Vec<S> as SimdBase<S>>::Element {
+        K::max_lane::<S>()
+    }
     #[inline(always)]
     fn load_encoded<S: Simd>(simd: S, s: &[Self]) -> Self::Vec<S> {
         // SAFETY: `Reverse<K>` is `#[repr(transparent)]` over `K`.

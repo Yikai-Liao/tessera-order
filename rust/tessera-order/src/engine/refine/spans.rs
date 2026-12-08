@@ -216,27 +216,27 @@ impl SourceOrder {
             entries.sort_unstable();
             eq
         };
-        Some(Self::around_band(
-            records.len(),
-            &pos,
-            entries.into_iter().map(|e| e.1),
-            lo,
-            band,
-        ))
+        let ord = entries.into_iter().map(|e| e.1);
+        Some(Self::around_band(records.len(), &pos, ord, lo, band))
     }
 
     fn ordered_end<T, E: Extract<T>>(records: &[T], end: Range<usize>, ext: &mut E) -> Self {
         let (len, count, upper) = (records.len(), end.len(), end.start != 0);
-        let orient = |k: E::Value, s: usize| if upper { (!k, !s) } else { (k, s) };
-        let (mut kept, mut ceil) = (Vec::with_capacity(2 * count), None);
-        for (i, r) in records.iter().enumerate() {
-            let entry = orient(ext.key(r), i);
-            if ceil.is_none_or(|c| entry < c) {
+        let orient = move |k: E::Value, s: usize| if upper { (!k, !s) } else { (k, s) };
+        let mut kept: Vec<_> = records[end.clone()]
+            .iter()
+            .enumerate()
+            .map(|(o, r)| orient(ext.key(r), end.start + o))
+            .collect();
+        kept.reserve(count);
+        let mut ceiling = *kept.iter().max().unwrap();
+        let rest = if upper { 0..end.start } else { count..len };
+        for (o, r) in records[rest.clone()].iter().enumerate() {
+            let entry = orient(ext.key(r), rest.start + o);
+            if entry < ceiling {
                 kept.push(entry);
-                if kept.len() == count && ceil.is_none() {
-                    ceil = kept.iter().max().copied();
-                } else if kept.len() == 2 * count {
-                    ceil = Some(*kept.select_nth_unstable(count - 1).1);
+                if kept.len() == 2 * count {
+                    ceiling = *kept.select_nth_unstable(count - 1).1;
                     kept.truncate(count);
                 }
             }

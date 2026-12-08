@@ -701,7 +701,35 @@ fn order_indices<T, E: Extract<T>>(
         .max(varying.trailing_zeros() as usize);
     let lower = varying & ((1u128 << shift) - 1);
     let p = Prefix::new(len, lower, len.div_ceil(BANDS) > BANDS);
-    let band_of = |k: u128| usize::from((k >> shift) as u8);
+    let ends = scatter_indices(values, indices, &mut ext, shift, &p);
+    if lower == 0 {
+        return None;
+    }
+    let mut ws = Workspace::new();
+    let (mut idx, mut pext, mut b0) = (Indexed(values, ext), PrefixWords(p.bits), 0);
+    for end in ends {
+        if end > b0 {
+            let band = &mut indices[b0..end];
+            if p.top != 0 {
+                Sorter(&mut ws, &mut pext, tile_len).sort_child(band, p.top, ALL);
+                Sorter(&mut ws, &mut idx, tile_len).refine_ties(band, p.bits, p.rem);
+            } else {
+                Sorter(&mut ws, &mut idx, tile_len).sort_child(band, p.rem, ALL);
+            }
+            b0 = end;
+        }
+    }
+    None
+}
+
+fn scatter_indices<T, E: Extract<T>>(
+    values: &[T],
+    indices: &mut Vec<usize>,
+    ext: &mut E,
+    shift: usize,
+    p: &Prefix,
+) -> [usize; BANDS] {
+    let (len, band_of) = (values.len(), |k: u128| usize::from((k >> shift) as u8));
     let mut ends = [0usize; BANDS];
     values
         .iter()
@@ -722,24 +750,7 @@ fn order_indices<T, E: Extract<T>>(
     assert!(next == ends, "inconsistent radix partition");
     // SAFETY: `next == ends` proves every slot in `0..len` was written once.
     unsafe { indices.set_len(len) };
-    if lower == 0 {
-        return None;
-    }
-    let mut ws = Workspace::new();
-    let (mut idx, mut pext, mut b0) = (Indexed(values, ext), PrefixWords(p.bits), 0);
-    for end in ends {
-        if end > b0 {
-            let band = &mut indices[b0..end];
-            if p.top != 0 {
-                Sorter(&mut ws, &mut pext, tile_len).sort_child(band, p.top, ALL);
-                Sorter(&mut ws, &mut idx, tile_len).refine_ties(band, p.bits, p.rem);
-            } else {
-                Sorter(&mut ws, &mut idx, tile_len).sort_child(band, p.rem, ALL);
-            }
-            b0 = end;
-        }
-    }
-    None
+    ends
 }
 
 fn apply_cycles<T>(values: &mut [T], mut indices: Vec<usize>) {

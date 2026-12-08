@@ -8,6 +8,7 @@ use fearless_simd::prelude::*;
 use fearless_simd::{Level, Simd, dispatch, u8x16, u16x8};
 
 pub(crate) const SIMD_MIN: usize = 64;
+pub(crate) const SIMD_PAIR_MIN: usize = 32;
 const PEEL: usize = 4;
 const MSD_STREAMS: usize = 4;
 
@@ -275,7 +276,7 @@ fn first_bad_scalar<const OR_EQUAL: bool, K: RadixKey>(values: &[K]) -> Option<u
 #[inline(always)]
 fn scan_pairs<const OR_EQUAL: bool, S: Simd, K: RadixKey>(simd: S, values: &[K]) -> Option<usize> {
     let (lanes, mut base) = (K::Vec::<S>::LEN, 0);
-    if K::SIMD && values.len() >= SIMD_MIN && lanes > 1 {
+    if K::SIMD && values.len() >= SIMD_PAIR_MIN && lanes > 1 {
         let peel = PEEL.min(values.len() - 1);
         if let Some(i) = first_bad_scalar::<OR_EQUAL, K>(&values[..=peel]) {
             return Some(i);

@@ -58,11 +58,13 @@ const ORD: [(Ordering, Ordering); 2] = [
     (Ordering::Acquire, Ordering::Release),
 ];
 
-struct OwnerGuard<'a, const PARALLEL: bool>(&'a AtomicU32, u32);
+struct OwnerGuard<'a, const PARALLEL: bool>(&'a AtomicU32, u32, u32);
 impl<const PARALLEL: bool> Drop for OwnerGuard<'_, PARALLEL> {
     #[inline(always)]
     fn drop(&mut self) {
-        self.0.store(self.1, ORD[PARALLEL as usize].1);
+        if PARALLEL || self.1 != self.2 {
+            self.0.store(self.1, ORD[PARALLEL as usize].1);
+        }
     }
 }
 
@@ -70,12 +72,12 @@ impl<const PARALLEL: bool> Drop for OwnerGuard<'_, PARALLEL> {
 fn lock_owner<const PARALLEL: bool>(cell: &AtomicU32) -> OwnerGuard<'_, PARALLEL> {
     let mut cur = cell.load(Ordering::Relaxed);
     if !PARALLEL {
-        return OwnerGuard(cell, cur);
+        return OwnerGuard(cell, cur, cur);
     }
     loop {
         if cur != LOCKED {
             match cell.compare_exchange_weak(cur, LOCKED, Ordering::Acquire, Ordering::Relaxed) {
-                Ok(_) => return OwnerGuard(cell, cur),
+                Ok(_) => return OwnerGuard(cell, cur, cur),
                 Err(v) => cur = v,
             }
         } else {
@@ -629,6 +631,24 @@ impl<T, const PARALLEL: bool> Storage<T, PARALLEL> {
         }
     }
 
+    fn protect_band(
+        &self,
+        band: Range<usize>,
+        init: usize,
+        local: &mut Vec<u32>,
+        cache: usize,
+    ) -> bool {
+        let (mut skipped, full) = (false, self.owners.len() - self.scratch_blocks);
+        for b in (band.start / self.block_size)..((band.end - 1) / self.block_size + 1).min(full) {
+            if self.scratch_blocks + b == init {
+                skipped = true;
+            } else {
+                self.protect(self.scratch_blocks + b, local, cache);
+            }
+        }
+        skipped
+    }
+
     fn transfer(&self, logical: usize, start: usize, local: &mut Vec<u32>, cache: usize) -> usize {
         let (ord, src) = (ORD[PARALLEL as usize].0, &self.sources[logical]);
         let (slen, lid, init) = (
@@ -636,14 +656,7 @@ impl<T, const PARALLEL: bool> Storage<T, PARALLEL> {
             logical as u32,
             src.location.load(ord) as usize,
         );
-        let (mut skipped, full) = (false, self.owners.len() - self.scratch_blocks);
-        for b in (start / self.block_size)..((start + slen - 1) / self.block_size + 1).min(full) {
-            if self.scratch_blocks + b == init {
-                skipped = true;
-            } else {
-                self.protect(self.scratch_blocks + b, local, cache);
-            }
-        }
+        let skipped = self.protect_band(start..start + slen, init, local, cache);
         loop {
             let physical = src.location.load(ord) as usize;
             let mut owner = lock_owner::<PARALLEL>(&self.owners[physical]);

@@ -4,7 +4,7 @@
 
 use crate::engine::{
     key::{DirectKeys, Extract, Unsigned},
-    portable_simd::SIMD_MIN,
+    portable_simd::{SIMD_MIN, SIMD_PAIR_MIN},
 };
 use core::mem::ManuallyDrop;
 
@@ -131,7 +131,10 @@ pub(crate) fn insertion_loop<T, E: Extract<T>>(
 
 #[inline]
 pub(crate) fn confirm_ascending<T, E: Extract<T>>(r: &[T], e: &mut E, mut prev: E::Value) -> bool {
-    if let Some(f) = direct::<T, E>(r).and_then(|d| d.inv) {
+    if let Some(f) = E::DIRECT
+        .filter(|_| r.len() >= SIMD_PAIR_MIN)
+        .and_then(|d| d.inv)
+    {
         return prev <= e.key(&r[0]) && f(r).is_none();
     }
     let (chunks, tail) = r.as_chunks::<4>();
@@ -160,7 +163,10 @@ pub(crate) fn confirm_descending<T, E: Extract<T>>(
     mut prev: E::Value,
     mut strict: bool,
 ) -> Option<bool> {
-    if let Some(f) = direct::<T, E>(r).and_then(|d| d.desc) {
+    if let Some(f) = E::DIRECT
+        .filter(|_| r.len() >= SIMD_PAIR_MIN)
+        .and_then(|d| d.desc)
+    {
         let k0 = e.key(&r[0]);
         return (prev >= k0).then(|| f(r, strict && prev != k0))?;
     }

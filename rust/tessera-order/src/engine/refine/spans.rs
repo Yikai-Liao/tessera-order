@@ -31,7 +31,7 @@ impl SourceOrder {
     ) -> bool {
         let mask = E::Value::from_u128(E::KEY_MASK);
         let (pivot, len) = (ext.key(&records[rank]), records.len());
-        let pv = pivot & mask;
+        let (pv, left, right) = (pivot & mask, 0..rank + 1, rank..len);
         let hi = (pv != mask)
             .then(|| records[..rank].iter().position(|r| ext.key(r) > pivot))
             .flatten();
@@ -44,44 +44,53 @@ impl SourceOrder {
             })
             .flatten();
         let limit = Self::limit::<E::Value>(len, size_of::<T>());
-        let skipped = match (hi, lo) {
+        let mut one_sided = None;
+        match (hi, lo) {
             (None, None) => return true,
-            (None, Some(e)) if rank == 0 => {
-                return place_extreme(&mut records[..=e], false, pivot, ext);
+            (Some(b), None) | (None, Some(b)) => {
+                let upper = hi.is_some();
+                let (r, band) = if upper {
+                    (b..len, left.clone())
+                } else {
+                    (0..b + 1, right.clone())
+                };
+                let rem = len - band.len();
+                if rem == 0 {
+                    return place_extreme(&mut records[r], upper, pivot, ext);
+                }
+                let (mut need, cap, mut src) = (r.len() - rem, limit.min(rem), Vec::new());
+                for step in 0..r.len() {
+                    let i = if upper { b + step } else { b - step };
+                    let k = ext.key(&records[i]);
+                    if if upper { k <= pivot } else { k >= pivot } {
+                        need -= 1;
+                        if need == 0 {
+                            if !upper {
+                                src.reverse();
+                            }
+                            let n = if upper { 0 } else { src.len() };
+                            one_sided =
+                                Some(Self::around_band(len, &src, src.iter().copied(), n, band));
+                            break;
+                        }
+                    } else if src.len() == cap {
+                        break;
+                    } else {
+                        src.push(i);
+                    }
+                }
             }
-            (Some(s), None) if rank == len - 1 => {
-                return place_extreme(&mut records[s..], true, pivot, ext);
+            _ => {}
+        }
+        let order = match one_sided {
+            Some(o) => o,
+            None => {
+                let end = if rank < len / 2 { left } else { right };
+                if end.len() > limit {
+                    return false;
+                }
+                Self::ordered_end(records, end, ext)
             }
-            (Some(s), None) => prefix_holes(
-                (s..len).map(|i| (i, ext.key(&records[i]) <= pivot)),
-                rank + 1 - s,
-                limit.min(len - rank - 1),
-            ),
-            (None, Some(e)) => prefix_holes(
-                (0..=e).rev().map(|i| (i, ext.key(&records[i]) >= pivot)),
-                e + 1 - rank,
-                limit.min(rank),
-            )
-            .map(|h| h.into_iter().rev().collect()),
-            _ => None,
-        };
-        let order = if let Some(src) = skipped {
-            let (b, n) = if hi.is_some() {
-                (0..rank + 1, 0)
-            } else {
-                (rank..len, src.len())
-            };
-            Self::around_band(len, &src, src.iter().copied(), n, b)
-        } else {
-            let end = if rank < len / 2 {
-                0..rank + 1
-            } else {
-                rank..len
-            };
-            if end.len() > limit {
-                return false;
-            }
-            Self::ordered_end(records, end, ext)
         };
         order.apply(records);
         true
@@ -106,15 +115,12 @@ impl SourceOrder {
             let k = ext.key(&records[i]);
             exc += usize::from(k != pivot);
             inv += usize::from(k > ext.key(&records[i + 1]));
-            if inv > allow && exc > allow {
+            if exc > allow && (req != ALL || inv > allow) {
                 return None;
             }
         }
         if exc <= allow {
             return Self::dominant(records, ext, pivot, req, limit);
-        }
-        if req != ALL {
-            return None;
         }
         let (mut runs, mut removed, mut idx) = (Vec::<Range<usize>>::new(), Vec::new(), 0);
         while idx < len {
@@ -146,30 +152,27 @@ impl SourceOrder {
             }
         }
         removed.sort_unstable();
-        let (mut spans, mut ri) = (Vec::with_capacity(runs.len() + removed.len()), 0);
+        let mut spans = Vec::with_capacity(runs.len() + removed.len());
+        let mut tail = &mut runs[..];
         for entry in removed {
-            while let Some(run) = runs.get_mut(ri) {
-                let (s, r0) = (&records[run.clone()], run.start);
-                let mut lt = |r: &T| (ext.key(r), r0) < entry;
-                let n = if s.is_empty() || !lt(&s[0]) {
-                    0
-                } else if lt(s.last().unwrap()) {
-                    s.len()
-                } else {
-                    s.partition_point(lt)
-                };
-                push_span(&mut spans, run.start..run.start + n);
-                run.start += n;
-                if run.start < run.end {
+            while let Some(r) = tail.first_mut() {
+                let (s, r0) = (&records[r.clone()], r.start);
+                let mut lt = |x: &T| (ext.key(x), r0) < entry;
+                if !lt(&s[0]) {
                     break;
                 }
-                ri += 1;
+                if !lt(&s[s.len() - 1]) {
+                    let n = s.partition_point(lt);
+                    push_span(&mut spans, r0..r0 + n);
+                    r.start += n;
+                    break;
+                }
+                push_span(&mut spans, r.clone());
+                tail = &mut tail[1..];
             }
             push_span(&mut spans, entry.1..entry.1 + 1);
         }
-        runs.into_iter()
-            .skip(ri)
-            .for_each(|r| push_span(&mut spans, r));
+        tail.iter().cloned().for_each(|r| push_span(&mut spans, r));
         Some(Self(spans))
     }
 
@@ -220,6 +223,7 @@ impl SourceOrder {
         Some(Self::around_band(records.len(), &pos, ord, lo, band))
     }
 
+    #[inline]
     fn ordered_end<T, E: Extract<T>>(records: &[T], end: Range<usize>, ext: &mut E) -> Self {
         let (len, count, upper) = (records.len(), end.len(), end.start != 0);
         let orient = move |k: E::Value, s: usize| if upper { (!k, !s) } else { (k, s) };
@@ -249,12 +253,13 @@ impl SourceOrder {
         let sel: Vec<_> = kept.into_iter().map(|(k, s)| orient(k, s).1).collect();
         let mut src = sel.clone();
         src.sort_unstable();
-        let (n, b) = if upper {
-            (0, 0..end.start)
-        } else {
-            (count, count..len)
-        };
-        Self::around_band(len, &src, sel.into_iter(), n, b)
+        Self::around_band(
+            len,
+            &src,
+            sel.into_iter(),
+            if upper { 0 } else { count },
+            rest,
+        )
     }
 
     fn around_band(
@@ -317,42 +322,17 @@ impl SourceOrder {
             for (slot, (_, s, _)) in singles().enumerate() {
                 ptr::copy_nonoverlapping(data.add(s), scratch.add(slot), 1);
             }
-            for (d, s, n) in self.spans() {
-                if n > 1 && d < s {
-                    ptr::copy(data.add(s), data.add(d), n);
-                }
+            for (d, s, n) in self.spans().filter(|&(d, s, n)| n > 1 && d < s) {
+                ptr::copy(data.add(s), data.add(d), n);
             }
-            for (d, s, n) in self.spans().rev() {
-                if n > 1 && d > s {
-                    ptr::copy(data.add(s), data.add(d), n);
-                }
+            for (d, s, n) in self.spans().rev().filter(|&(d, s, n)| n > 1 && d > s) {
+                ptr::copy(data.add(s), data.add(d), n);
             }
             for (slot, (d, _, _)) in singles().enumerate() {
                 ptr::copy_nonoverlapping(scratch.add(slot), data.add(d), 1);
             }
         }
     }
-}
-
-fn prefix_holes(
-    it: impl Iterator<Item = (usize, bool)>,
-    mut need: usize,
-    cap: usize,
-) -> Option<Vec<usize>> {
-    let mut holes = Vec::new();
-    for (src, ok) in it {
-        if ok {
-            need -= 1;
-            if need == 0 {
-                return Some(holes);
-            }
-        } else if holes.len() == cap {
-            return None;
-        } else {
-            holes.push(src);
-        }
-    }
-    None
 }
 
 fn place_extreme<T, E: Extract<T>>(s: &mut [T], last: bool, anchor: E::Value, ext: &mut E) -> bool {
@@ -368,11 +348,12 @@ fn place_extreme<T, E: Extract<T>>(s: &mut [T], last: bool, anchor: E::Value, ex
         (1..s.len()).min_by_key(|&i| key(i))
     }
     .unwrap();
-    match (peer, last) {
-        (false, true) => s.swap(s.len() - 1, w),
-        (false, false) => s.swap(0, w),
-        (true, true) => s[w..].rotate_left(1),
-        (true, false) => s[..=w].rotate_right(1),
+    if !peer {
+        s.swap(if last { s.len() - 1 } else { 0 }, w);
+    } else if last {
+        s[w..].rotate_left(1);
+    } else {
+        s[..=w].rotate_right(1);
     }
     true
 }

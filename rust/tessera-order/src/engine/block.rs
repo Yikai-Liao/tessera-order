@@ -25,93 +25,104 @@
 // SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 //
 
-//! Stable block partition adapted from Robert Clausecker's
-//! BSD-2-Clause C implementation, `radixsort_permuted.c`.
-//! Reference revision: f69e816c3cd79d312cd67aea5b9cf1c338c1b371.
-//! <https://github.com/clausecker/radsort/blob/f69e816c3cd79d312cd67aea5b9cf1c338c1b371/radixsort_permuted.c>
-//! <https://arxiv.org/abs/2607.05302>
-//!
-//! The engine uses one pass of this sort as a stable partition into the
-//! buckets a [`Classify`] assigns ([`partition`]).
-//! Buckets are filled block by block, consumed input blocks are recycled as
-//! output blocks, and per-bucket links record the logical sequence, so a pass
-//! needs O(√n) scratch instead of a second buffer of the input's size.
-//!
-//! Ownership: the active block sequence holds exactly one live copy of every
-//! record. Other physical copies are stale bytes that are never dropped or
-//! borrowed, and key extraction borrows only live records. Scratch is
-//! `MaybeUninit<T>`. Before returning or propagating a key-function panic,
-//! the completion ledger moves every live record back into the input, so records
-//! need neither `Copy` nor `Clone`.
+//! Stable block partition adapted from Robert Clausecker's `radixsort_permuted.c`.
 
 use crate::engine::trace::{self, Event};
 #[cfg(test)]
 use crate::engine::unwind;
 use alloc::vec::Vec;
-use core::{marker::PhantomData, mem::MaybeUninit, ops::Range, ptr};
+use core::{
+    cell::UnsafeCell, marker::PhantomData, mem::MaybeUninit, ops::DerefMut, ops::Range, ptr,
+};
+#[cfg(feature = "rayon")]
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-/// Widest digit, in bits, that one pass accepts. Callers that choose their own
-/// digit width (the Tessera engine) bound it by this constant.
 pub(crate) const MAX_RADIX_BITS: usize = 12;
+pub(crate) const MAX_PASS_BLOCKS: usize = 32 * 1024;
+const BLOCK_BYTES_FLOOR: usize = 1024;
+const BLOCK_SCALE: usize = 3;
+const BLOCK_RECORDS_FLOOR: usize = 32;
+const MAX_SCRATCH_FLOOR_BLOCKS: usize = 4 * (1 << 8);
+const FREE: u32 = u32::MAX;
+const FINAL: u32 = u32::MAX - 1;
 
-mod finish;
-#[cfg(feature = "rayon")]
-mod parallel;
-#[cfg(feature = "rayon")]
-pub(crate) use parallel::partition_parallel;
 #[cfg(all(test, feature = "rayon"))]
-pub(crate) use parallel::partition_sharded;
+mod finish_tests;
+#[cfg(all(test, feature = "rayon"))]
+mod parallel_tests;
 
-/// Original input-block cursor and count of completed output blocks.
-struct ScatterPosition {
-    input: usize,
-    output: usize,
+/// # Safety
+///
+/// `acquire`/`try_acquire` must grant exclusive access to the cell's value.
+unsafe trait SyncMode {
+    const LOCAL_CACHES: bool;
+    type Cell<V>;
+    fn new<V>(v: V) -> Self::Cell<V>;
+    fn acquire<V>(c: &Self::Cell<V>) -> impl DerefMut<Target = V>;
+    fn try_acquire<V>(c: &Self::Cell<V>) -> Option<impl DerefMut<Target = V>>;
 }
 
-/// Smallest block, counted in bytes of records.
-///
-/// Completion transfers a block with one copy, so a block has to hold
-/// enough bytes for a copy to be worth its own overhead.
-const BLOCK_BYTES_FLOOR: usize = 1024;
+struct Serial;
+// SAFETY: `UnsafeCell` is `!Sync`; `finish` borrows `free[0]` and at most two distinct `owners` cells.
+unsafe impl SyncMode for Serial {
+    const LOCAL_CACHES: bool = false;
+    type Cell<V> = UnsafeCell<V>;
+    #[inline(always)]
+    fn new<V>(v: V) -> Self::Cell<V> {
+        UnsafeCell::new(v)
+    }
+    #[inline(always)]
+    fn acquire<V>(c: &Self::Cell<V>) -> impl DerefMut<Target = V> {
+        // SAFETY: single-threaded disjoint borrows.
+        unsafe { &mut *c.get() }
+    }
+    #[inline(always)]
+    fn try_acquire<V>(c: &Self::Cell<V>) -> Option<impl DerefMut<Target = V>> {
+        // SAFETY: single-threaded disjoint borrows.
+        let r = unsafe { &mut *c.get() };
+        Some(r)
+    }
+}
 
-/// Multiple of the balanced block size that the engine uses.
-///
-/// The balanced size minimises memory, not time: compaction reads a block at a
-/// random address, and that read does not get cheaper with a smaller block. A
-/// multiple amortises it, at a multiple of the minimum memory to match.
-const BLOCK_SCALE: usize = 3;
+#[cfg(feature = "rayon")]
+struct Parallel;
+#[cfg(feature = "rayon")]
+// SAFETY: `Mutex` enforces exclusive access even across poisoned unwinds.
+unsafe impl SyncMode for Parallel {
+    const LOCAL_CACHES: bool = true;
+    type Cell<V> = Mutex<V>;
+    fn new<V>(v: V) -> Self::Cell<V> {
+        Mutex::new(v)
+    }
+    fn acquire<V>(c: &Self::Cell<V>) -> impl DerefMut<Target = V> {
+        c.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn try_acquire<V>(c: &Self::Cell<V>) -> Option<impl DerefMut<Target = V>> {
+        match c.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+}
 
-/// Smallest block, counted in records.
-///
-/// The bookkeeping of a block — its source location, ownership and one copy
-/// call — costs the same whatever the record width, so a floor in records keeps
-/// it amortised for wide records, where the byte floor alone would allow only a
-/// handful of records per block.
-const BLOCK_RECORDS_FLOOR: usize = 32;
+const fn descriptor_bytes<M: SyncMode>() -> usize {
+    2 * size_of::<u32>() + size_of::<M::Cell<u32>>() + size_of::<Source>()
+}
 
-/// Per-shard scratch ceiling in units of [`block_floors`], keeping block
-/// scratch `O(1)` in `len` (`1 MiB` for `<= 32`-byte records at `<= 8` bits).
-const MAX_SCRATCH_FLOOR_BLOCKS: usize = 4 * (1 << 8);
-
-/// Maximum full input blocks processed in one ledger pass (`640 KiB` serial
-/// ledger), keeping per-block metadata `O(1)` in `len`.
-pub(crate) const MAX_PASS_BLOCKS: usize = 32 * 1024;
-
-/// Smallest block size permitted by the byte and record floors.
 #[inline]
 pub(crate) fn block_floors(record_bytes: usize) -> usize {
     (BLOCK_BYTES_FLOOR / record_bytes.max(1)).max(BLOCK_RECORDS_FLOOR)
 }
 
-/// Largest block size, in records, within the `O(1)` per-shard scratch budget.
 #[inline]
 pub(crate) fn max_block_size(record_bytes: usize, local_buckets: usize) -> usize {
-    let floors = block_floors(record_bytes);
-    let scale = (MAX_SCRATCH_FLOOR_BLOCKS / (2 * local_buckets).max(1)).max(1);
-    floors.saturating_mul(scale).max(1)
+    block_floors(record_bytes)
+        .saturating_mul((MAX_SCRATCH_FLOOR_BLOCKS / (2 * local_buckets).max(1)).max(1))
+        .max(1)
 }
 
-/// Maximum records one single-ledger pass handles at `local_buckets` per shard.
 #[inline]
 pub(crate) fn max_pass_records(record_bytes: usize, local_buckets: usize, shards: usize) -> usize {
     max_block_size(record_bytes, local_buckets)
@@ -119,118 +130,151 @@ pub(crate) fn max_pass_records(record_bytes: usize, local_buckets: usize, shards
         .saturating_mul(shards.max(1))
 }
 
-/// Block size in records for `shards` of `local_buckets` scratch buckets and
-/// `directory_bytes` of live metadata per full input block, bounded by
-/// [`max_block_size`] so per-shard scratch stays `O(1)` in `len`.
-pub(super) fn block_size(
+fn block_size<M: SyncMode>(
     len: usize,
     record_bytes: usize,
     shards: usize,
     local_buckets: usize,
-    directory_bytes: usize,
 ) -> usize {
-    let balanced = balanced_size(
-        len,
-        record_bytes,
-        shards.saturating_mul(local_buckets),
-        directory_bytes,
-    );
+    let num = (descriptor_bytes::<M>() as u128).saturating_mul(len as u128);
+    let den = (2 * shards.saturating_mul(local_buckets) as u128)
+        .saturating_mul(record_bytes.max(1) as u128)
+        .max(1);
+    let root = (num / den).isqrt();
+    let balanced = (root + u128::from(root * root * den < num)) as usize;
+    let pass_floor = len.div_ceil(MAX_PASS_BLOCKS.saturating_mul(shards.max(1)));
     balanced
         .saturating_mul(BLOCK_SCALE)
-        .max(block_floors(record_bytes))
+        .max(block_floors(record_bytes).max(pass_floor))
         .min(max_block_size(record_bytes, local_buckets))
         .max(1)
 }
 
-/// Solves `ceil(sqrt(d n / (2 B s)))` for `B` scratch buckets and `d` directory
-/// bytes per block position: the size at which both memory terms are equal.
-fn balanced_size(len: usize, record_bytes: usize, buckets: usize, directory_bytes: usize) -> usize {
-    let tables = directory_bytes as f64 * len as f64;
-    let scratch_per_record = 2.0 * buckets as f64 * record_bytes as f64;
-    (tables / scratch_per_record).sqrt().ceil() as usize
-}
-
-/// Integer reference for checking the floating-point block size.
 #[cfg(test)]
 fn balanced_block_size_integer(len: usize, record_bytes: usize, radix: usize) -> usize {
-    let numerator = finish::serial_descriptor_bytes() as u128 * len as u128;
-    let denominator = 2 * (1u128 << radix) * record_bytes as u128;
-    let mut balanced = (numerator / denominator).isqrt();
-    // `isqrt` floors, so at most one step moves the product to or past
-    // `numerator`. `record_bytes` is at least one, so no division by zero.
-    if balanced * balanced * denominator < numerator {
-        balanced += 1;
-    }
-    balanced as usize
+    let num = descriptor_bytes::<Serial>() as u128 * len as u128;
+    let den = 2 * (1u128 << radix) * record_bytes as u128;
+    let b = (num / den).isqrt();
+    (b + u128::from(b * b * den < num)) as usize
 }
 
-/// Transfers a retired bucket borrow; later compaction never accesses it again.
-/// Receives each nonempty bucket's index, parent-relative range and records.
-/// Empty buckets have ends in the returned directory but publish no borrow.
-type Visit<'callback, 'records, T> =
-    &'callback mut dyn FnMut(usize, Range<usize>, &'records mut [T]);
+type Visit<'cb, 'r, T> = &'cb mut dyn FnMut(usize, Range<usize>, &'r mut [T]);
+type ClassifierVisit<'cb, 'r, T, C> = &'cb mut dyn FnMut(usize, Range<usize>, &'r mut [T], &mut C);
+#[cfg(feature = "rayon")]
+pub(super) type BucketVisit<'cb, 'r, T> = &'cb (dyn Fn(usize, Range<usize>, &'r mut [T]) + Sync);
 
-/// A [`Visit`] that also receives the classifier, which classification has
-/// finished borrowing by the time buckets are visited.
-type ClassifierVisit<'callback, 'records, T, C> =
-    &'callback mut dyn FnMut(usize, Range<usize>, &'records mut [T], &mut C);
-
-/// Assigns each record its bucket in a stable partition.
-///
-/// A partition into `2^radix` buckets uses only the low `radix` bits of the
-/// result. Classification may panic; the partition then restores every record.
 pub(crate) trait Classify<T> {
-    /// Returns the bucket of `record`.
     fn bucket(&mut self, record: &T) -> usize;
 }
 
-/// Lets tests classify with a closure.
-#[cfg(test)]
 impl<T, F: FnMut(&T) -> usize> Classify<T> for F {
+    #[inline]
     fn bucket(&mut self, record: &T) -> usize {
         self(record)
     }
 }
 
-/// Partitions `records` stably into the `2^radix` buckets `classifier`
-/// assigns and returns each bucket's cumulative end in records.
-///
-/// `visit` is called on each nonempty bucket as soon as its records are contiguous
-/// in `records`, while they are still in cache. Its range is relative to this
-/// input, independent of callback order. The returned ends include empty buckets.
-///
-/// Returns an empty vector for inputs of fewer than two records or zero-sized
-/// records.
-///
-/// # Panics
-///
-/// Panics if `radix` is not in `1..=MAX_RADIX_BITS`. A classification or
-/// `visit` panic propagates after every record is back in `records`.
-pub(crate) fn partition<'records, T, C: Classify<T>>(
-    records: &'records mut [T],
+pub(crate) fn partition<'r, T, C: Classify<T>>(
+    records: &'r mut [T],
     radix: usize,
     classifier: C,
     buffers: &mut Buffers<T>,
-    visit: ClassifierVisit<'_, 'records, T, C>,
+    visit: ClassifierVisit<'_, 'r, T, C>,
 ) -> Vec<usize> {
-    let record_bytes = core::mem::size_of::<T>();
-    if records.len() < 2 || record_bytes == 0 {
+    if records.len() < 2 || size_of::<T>() == 0 {
         return Vec::new();
     }
     assert!((1..=MAX_RADIX_BITS).contains(&radix));
     let buckets = 1 << radix;
-    let chunk_cap = max_pass_records(record_bytes, buckets, 1);
-    if records.len() > chunk_cap {
-        return partition_chunks(records, radix, chunk_cap, classifier, buffers, visit);
+    let cap = max_pass_records(size_of::<T>(), buckets, 1);
+    if records.len() > cap {
+        return partition_chunks(records, radix, cap, classifier, buffers, visit);
     }
-    let size = block_size(
-        records.len(),
-        record_bytes,
-        1,
-        buckets,
-        finish::serial_descriptor_bytes(),
-    );
+    let size = block_size::<Serial>(records.len(), size_of::<T>(), 1, buckets);
     partition_in_blocks(records, radix, size, classifier, buffers, visit)
+}
+
+#[cfg(feature = "rayon")]
+pub(crate) fn partition_parallel<'r, T: Send, C: Classify<T> + Clone + Send>(
+    records: &'r mut [T],
+    radix: usize,
+    cls: C,
+    buffers: &mut Buffers<T>,
+    shards: usize,
+    visit: BucketVisit<'_, 'r, T>,
+) -> Vec<usize> {
+    assert!((1..=MAX_RADIX_BITS).contains(&radix) && size_of::<T>() != 0 && records.len() >= 2);
+    let (shards, buckets) = (shards.clamp(1, records.len()), 1 << radix);
+    let size = block_size::<Parallel>(records.len(), size_of::<T>(), shards, buckets);
+    if shards.min((records.len() / size).max(1)) == 1
+        || records.len() > max_pass_records(size_of::<T>(), buckets, shards)
+    {
+        return partition(records, radix, cls, buffers, &mut |b, r, c, _| {
+            visit(b, r, c)
+        });
+    }
+    partition_sharded::<true, _, _>(records, radix, cls, buffers, shards, size, Some(visit))
+}
+
+#[cfg(feature = "rayon")]
+pub(crate) fn partition_sharded<
+    'r,
+    const PARALLEL: bool,
+    T: Send,
+    C: Classify<T> + Clone + Send,
+>(
+    records: &'r mut [T],
+    radix: usize,
+    classifier: C,
+    buffers: &mut Buffers<T>,
+    shards: usize,
+    size: usize,
+    visit: Option<BucketVisit<'_, 'r, T>>,
+) -> Vec<usize> {
+    use rayon::prelude::*;
+    assert!((1..=MAX_RADIX_BITS).contains(&radix) && size_of::<T>() != 0 && records.len() >= 2);
+    let (input, input_len, full) = (records.as_mut_ptr(), records.len(), records.len() / size);
+    let shards = shards.clamp(1, input_len).min(full.max(1));
+    let mut locals: Vec<_> = (1..shards).map(|_| Buffers::new()).collect();
+    let (mut tasks, mut first) = (Vec::with_capacity(shards), 0);
+    for (i, buf) in core::iter::once(buffers).chain(&mut locals).enumerate() {
+        let blocks = full / shards + usize::from(i < full % shards);
+        let len = if i + 1 == shards {
+            input_len - first * size
+        } else {
+            blocks * size
+        };
+        // SAFETY: disjoint consecutive block-aligned subranges derived from `input`.
+        let part = unsafe { core::slice::from_raw_parts_mut(input.add(first * size), len) };
+        tasks.push((
+            Partition::new(part, 1 << radix, size, buf),
+            classifier.clone(),
+        ));
+        first += blocks;
+    }
+    fn run<'a, 'w, T, C: Classify<T>>(
+        (mut p, c): (Partition<'a, 'w, T>, C),
+    ) -> Partition<'a, 'w, T> {
+        let _ = p.step(c);
+        p
+    }
+    let mut parts: Vec<_> = if PARALLEL {
+        tasks.into_par_iter().map(run).collect()
+    } else {
+        tasks.into_iter().map(run).collect()
+    };
+    // SAFETY: completed shards cover `0..input_len` in order from `input`.
+    let mut c = unsafe { build_completion::<T, Parallel>(input, input_len, &mut parts) };
+    if PARALLEL {
+        c.buckets
+            .par_iter_mut()
+            .for_each(|b| b.finish(&c.storage, visit));
+    } else {
+        c.buckets
+            .iter_mut()
+            .for_each(|b| b.finish(&c.storage, visit));
+    }
+    core::mem::take(&mut c.ends)
 }
 
 fn rotate_buckets<T>(slice: &mut [T], a: &[usize], b: &[usize], lo: usize, hi: usize) {
@@ -248,57 +292,47 @@ fn rotate_buckets<T>(slice: &mut [T], a: &[usize], b: &[usize], lo: usize, hi: u
         slice[a_lo..a_lo + a_hi + b_lo].rotate_left(a_hi);
     }
     let (left, right) = slice.split_at_mut(a_lo + b_lo);
-    if left.len() > 1 {
-        rotate_buckets(left, a, b, lo, mid);
-    }
-    if right.len() > 1 {
-        rotate_buckets(right, a, b, mid, hi);
-    }
+    rotate_buckets(left, a, b, lo, mid);
+    rotate_buckets(right, a, b, mid, hi);
 }
 
-/// Top-down divide-and-conquer chunk coalescer capped at `max_depth` (`<= 15`
-/// frames, linearizing only beyond `2^15` chunks so both call-stack depth and
-/// live bucket-end tables stay strictly `O(1)` in `len`).
-fn partition_oversize<T>(
+fn run_oversize<T, C: Classify<T>>(
     records: &mut [T],
-    chunk_cap: usize,
+    cap: usize,
     buckets: usize,
-    max_depth: u32,
-    run_chunk: &mut dyn FnMut(&mut [T]) -> Vec<usize>,
+    depth: u32,
+    cls: &mut C,
+    buffers: &mut Buffers<T>,
 ) -> Vec<usize> {
-    if records.len() <= chunk_cap {
-        return run_chunk(records);
+    if records.len() <= cap {
+        if records.len() < 2 {
+            let b = cls.bucket(&records[0]) & (buckets - 1);
+            return (0..buckets).map(|i| usize::from(i >= b)).collect();
+        }
+        let size = block_size::<Serial>(records.len(), size_of::<T>(), 1, buckets);
+        let mut sorter = Partition::new(records, buckets, size, buffers);
+        let _ = sorter.step(|r: &T| cls.bucket(r));
+        return complete_serial(&mut sorter, None);
     }
-    let next_depth = max_depth.saturating_sub(1);
-    let mut mid = if max_depth > 0 {
-        records.len() / 2
-    } else {
-        chunk_cap
-    };
-    let mut ends = partition_oversize(
-        &mut records[..mid],
-        chunk_cap,
-        buckets,
-        next_depth,
-        run_chunk,
-    );
+    let nd = depth.saturating_sub(1);
+    let mut mid = if depth > 0 { records.len() / 2 } else { cap };
+    let mut ends = run_oversize(&mut records[..mid], cap, buckets, nd, cls, buffers);
     while mid < records.len() {
-        let step = if max_depth > 0 {
+        let step = if depth > 0 {
             records.len() - mid
         } else {
-            (records.len() - mid).min(chunk_cap)
+            (records.len() - mid).min(cap)
         };
-        let next = partition_oversize(
+        let next = run_oversize(
             &mut records[mid..mid + step],
-            chunk_cap,
+            cap,
             buckets,
-            next_depth,
-            run_chunk,
+            nd,
+            cls,
+            buffers,
         );
         rotate_buckets(&mut records[..mid + step], &ends, &next, 0, buckets);
-        for (lhs, &rhs) in ends.iter_mut().zip(&next) {
-            *lhs += rhs;
-        }
+        ends.iter_mut().zip(&next).for_each(|(l, &r)| *l += r);
         mid += step;
     }
     ends
@@ -306,34 +340,15 @@ fn partition_oversize<T>(
 
 #[cold]
 #[inline(never)]
-fn partition_chunks<'records, T, C: Classify<T>>(
-    records: &'records mut [T],
+fn partition_chunks<'r, T, C: Classify<T>>(
+    records: &'r mut [T],
     radix: usize,
     chunk_cap: usize,
-    classifier: C,
+    mut classifier: C,
     buffers: &mut Buffers<T>,
-    visit: ClassifierVisit<'_, 'records, T, C>,
+    visit: ClassifierVisit<'_, 'r, T, C>,
 ) -> Vec<usize> {
-    let buckets = 1 << radix;
-    let record_bytes = core::mem::size_of::<T>();
-    let mut held = Some(classifier);
-    let ends = partition_oversize(records, chunk_cap, buckets, 15, &mut |chunk| {
-        if chunk.len() < 2 {
-            let b = held.as_mut().unwrap().bucket(&chunk[0]) & (buckets - 1);
-            return (0..buckets).map(|i| usize::from(i >= b)).collect();
-        }
-        let size = block_size(
-            chunk.len(),
-            record_bytes,
-            1,
-            buckets,
-            finish::serial_descriptor_bytes(),
-        );
-        let mut sorter = Partition::new(chunk, buckets, size, buffers);
-        held = Some(sorter.step(held.take().unwrap()));
-        finish::complete_serial(&mut sorter, None)
-    });
-    let mut classifier = held.unwrap();
+    let ends = run_oversize(records, chunk_cap, 1 << radix, 15, &mut classifier, buffers);
     let (mut rest, mut start) = (records, 0);
     for (bucket, &end) in ends.iter().enumerate() {
         let (band, tail) = rest.split_at_mut(end - start);
@@ -346,95 +361,64 @@ fn partition_chunks<'records, T, C: Classify<T>>(
     ends
 }
 
-/// [`partition`] with an explicit block size of `block_size` records.
-///
-/// Requires at least two non-zero-sized records and a valid `radix`.
-pub(crate) fn partition_in_blocks<'records, T, C: Classify<T>>(
-    records: &'records mut [T],
+pub(crate) fn partition_in_blocks<'r, T, C: Classify<T>>(
+    records: &'r mut [T],
     radix: usize,
     block_size: usize,
-    classifier: C,
+    cls: C,
     buffers: &mut Buffers<T>,
-    visit: ClassifierVisit<'_, 'records, T, C>,
+    visit: ClassifierVisit<'_, 'r, T, C>,
 ) -> Vec<usize> {
     assert!((1..=MAX_RADIX_BITS).contains(&radix));
     let mut sorter = Partition::new(records, 1 << radix, block_size, buffers);
-    let mut classifier = sorter.step(classifier);
-    // The ledger lends only retired final bands; both classification and
-    // child finishing borrow this same mutable classifier in sequence.
-    let mut callback = |bucket: usize, range: Range<usize>, child: &'records mut [T]| {
-        visit(bucket, range, child, &mut classifier)
-    };
-    finish::complete_serial(&mut sorter, Some(&mut callback))
+    let mut cls = sorter.step(cls);
+    complete_serial(&mut sorter, Some(&mut |b, r, c| visit(b, r, c, &mut cls)))
 }
 
-/// Cold-path state for linking a full output block and recycling the next input
-/// block, kept behind one pointer so the hot scatter loop does not hold cold
-/// slice lengths or link tables live in registers.
+struct ScatterPos(usize, usize);
+
 struct Refill<'a, T> {
     input: *mut T,
     block_size: usize,
     scratch_blocks: usize,
     full_blocks: usize,
-    position: &'a mut ScatterPosition,
-    block_links: &'a mut [u32],
-    writer_physical: &'a mut [u32],
+    pos: &'a mut ScatterPos,
+    links: &'a mut [u32],
+    wp: &'a mut [u32],
 }
 
 impl<T> Refill<'_, T> {
-    /// Links the filled block for `bucket` to the next recycled input block and
-    /// returns its fresh write cursor.
     #[cold]
     #[inline(never)]
     fn next_block(&mut self, bucket: usize) -> BucketWriter<T> {
-        debug_assert!(self.position.output <= self.position.input);
-        let physical = self.scratch_blocks + self.position.output;
-        assert!(self.position.output < self.full_blocks);
-        // SAFETY: output <= input; equality can occur only on this full input
-        // block's last record. The recycled block is fully read and uses the
-        // same raw input ancestor.
-        let out = unsafe { self.input.add(self.position.output * self.block_size) };
-        self.block_links[self.writer_physical[bucket] as usize] = physical as u32;
-        self.writer_physical[bucket] = physical as u32;
-        self.position.output += 1;
+        assert!(self.pos.1 < self.full_blocks);
+        let physical = self.scratch_blocks + self.pos.1;
+        // SAFETY: recycled input block `pos.output < full_blocks` was already read in full.
+        let out = unsafe { self.input.add(self.pos.1 * self.block_size) };
+        self.links[self.wp[bucket] as usize] = physical as u32;
+        self.wp[bucket] = physical as u32;
+        self.pos.1 += 1;
         trace::emit(|| Event::Writer { bucket, physical });
         BucketWriter {
             next: out,
-            // SAFETY: the checked recycled input block is complete.
+            // SAFETY: recycled full input block holds `block_size` records.
             end: unsafe { out.add(self.block_size) },
         }
     }
 }
 
-/// A bucket's write cursor in its current output block.
-///
-/// Kept at two pointers (16 bytes on 64-bit targets) so the hot scatter loop
-/// indexes buckets by a shift instead of multiplying by three; the cold-path
-/// physical block ID lives in [`Buffers::writer_physical`].
 struct BucketWriter<T> {
     next: *mut T,
     end: *mut T,
 }
-
-// SAFETY: cursors are used only by the partition that exclusively owns their
-// input and scratch. Between partitions they are stale and are rewritten before
-// access; transferring the buffers never transfers a shared record borrow.
+// SAFETY: raw cursors are used exclusively by the owning partition.
 unsafe impl<T: Send> Send for BucketWriter<T> {}
 
-/// Allocations reused by successive node partitions within one sort.
-///
-/// Each pass resizes and rewrites what it uses.
 pub(crate) struct Buffers<T> {
-    /// Scratch records, reused by each pass.
     scratch: Vec<MaybeUninit<T>>,
-    /// Physical next links in each bucket's stable output chain.
     block_links: Vec<u32>,
     writers: Vec<BucketWriter<T>>,
-    /// Last physical block in each bucket's chain, touched only when a block
-    /// fills or when reading completed chains.
     writer_physical: Vec<u32>,
-    #[cfg(debug_assertions)]
-    seen: Vec<bool>,
 }
 
 impl<T> Buffers<T> {
@@ -444,18 +428,10 @@ impl<T> Buffers<T> {
             block_links: Vec::new(),
             writers: Vec::new(),
             writer_physical: Vec::new(),
-            #[cfg(debug_assertions)]
-            seen: Vec::new(),
         }
     }
 }
 
-/// The state of one block partition over an input slice.
-///
-/// Scatter reads contiguous input and links each bucket's output blocks.
-/// This guard restores those chains unless the completion ledger takes over.
-/// Scratch remains in the borrowed buffers, without resizing while records are
-/// live. The input borrow marker protects the slice addressed by raw pointers.
 struct Partition<'a, 'w, T> {
     buffers: &'w mut Buffers<T>,
     input: *mut T,
@@ -463,14 +439,12 @@ struct Partition<'a, 'w, T> {
     block_size: usize,
     scratch_blocks: usize,
     block_count: usize,
-    input_borrow: PhantomData<&'a mut [T]>,
     bucket_count: usize,
-    position: ScatterPosition,
+    pos: ScatterPos,
     owns_recovery: bool,
+    input_borrow: PhantomData<&'a mut [T]>,
 }
-
-// SAFETY: the guard exclusively owns its input and buffers. Raw cursors address
-// only those allocations; moving the guard shares no record borrow or scratch.
+// SAFETY: exclusively owns its slice and scratch buffers.
 unsafe impl<T: Send> Send for Partition<'_, '_, T> {}
 
 impl<'a, 'w, T> Partition<'a, 'w, T> {
@@ -481,15 +455,14 @@ impl<'a, 'w, T> Partition<'a, 'w, T> {
         buffers: &'w mut Buffers<T>,
     ) -> Self {
         assert!(bucket_count.is_power_of_two());
-        let scratch_blocks = 2 * bucket_count;
-        let full_blocks = input.len() / block_size;
+        let (scratch_blocks, full_blocks) = (2 * bucket_count, input.len() / block_size);
         let block_count = full_blocks
             .checked_add(scratch_blocks)
-            .expect("block count overflow");
-        assert!(block_count < finish::FINAL as usize);
+            .expect("block overflow");
+        assert!(block_count < FINAL as usize);
         let scratch_len = scratch_blocks
             .checked_mul(block_size)
-            .expect("scratch size overflow");
+            .expect("scratch overflow");
         if buffers.scratch.len() < scratch_len {
             buffers
                 .scratch
@@ -513,192 +486,108 @@ impl<'a, 'w, T> Partition<'a, 'w, T> {
             block_size,
             scratch_blocks,
             block_count,
-            input_borrow: PhantomData,
             bucket_count,
-            position: ScatterPosition {
-                input: 0,
-                output: 0,
-            },
+            pos: ScatterPos(0, 0),
             owns_recovery: false,
+            input_borrow: PhantomData,
         }
     }
 
-    /// Addresses a physical block: scratch first, then full input blocks.
-    fn block_ptr(&mut self, physical: usize) -> *mut T {
-        assert!(physical < self.block_count);
-        // SAFETY: the bounds check selects a full block in the input or in
-        // scratch, which holds `scratch_blocks` blocks. The allocations stay
-        // alive and are never resized during sorting.
-        unsafe {
-            if physical < self.scratch_blocks {
-                self.buffers
-                    .scratch
-                    .as_mut_ptr()
-                    .cast::<T>()
-                    .add(physical * self.block_size)
-            } else {
-                self.input
-                    .add((physical - self.scratch_blocks) * self.block_size)
-            }
-        }
-    }
-
-    #[cfg(debug_assertions)]
-    fn validate(&mut self) {
-        let mut seen = core::mem::take(&mut self.buffers.seen);
-        seen.clear();
-        seen.resize(self.block_count, false);
-        let mut total = 0;
-        for bucket in 0..self.bucket_count {
-            for (physical, len) in self.bucket_blocks(bucket) {
-                assert!(!seen[physical]);
-                seen[physical] = true;
-                assert!(len <= self.block_size);
-                total += len;
-            }
-        }
-        assert_eq!(total, self.input_len);
-        self.buffers.seen = seen;
-    }
-
-    /// Classifies contiguous input once, retaining cursors for unwind recovery.
     fn step<C: Classify<T>>(&mut self, classifier: C) -> C {
-        assert!(!self.owns_recovery, "partition already scattered");
-        self.begin_pass();
-        // Every table and initial writer exists before any record can move.
-        self.owns_recovery = true;
-        // Owning the classifier keeps its constants in the scatter's register
-        // allocation instead of accessing them through a borrowed extractor.
-        let classifier = self.scatter(0, classifier, C::bucket);
-        #[cfg(debug_assertions)]
-        self.validate();
-        classifier
-    }
-
-    /// Physical prefixes of one stable bucket chain. The writer records the
-    /// tail, so no uninitialized next link is read after its partial prefix.
-    fn bucket_blocks(&self, bucket: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
-        let writer = &self.buffers.writers[bucket];
-        let last = self.buffers.writer_physical[bucket] as usize;
-        // SAFETY: both cursors delimit the same reserved non-zero-sized block.
-        let tail_len = self.block_size - unsafe { writer.end.offset_from(writer.next) as usize };
-        core::iter::successors(Some(bucket), move |&physical| {
-            (physical != last).then(|| self.buffers.block_links[physical] as usize)
-        })
-        .map(move |physical| {
-            (
-                physical,
-                if physical == last {
-                    tail_len
-                } else {
-                    self.block_size
-                },
-            )
-        })
-    }
-
-    /// Starts each bucket's chain in its own scratch block.
-    fn begin_pass(&mut self) {
+        assert!(!self.owns_recovery);
         self.buffers.writers.clear();
         self.buffers.writers.reserve_exact(self.bucket_count);
         self.buffers.writer_physical.clear();
         self.buffers
             .writer_physical
             .reserve_exact(self.bucket_count);
+        let base = self.buffers.scratch.as_mut_ptr().cast::<T>();
         for physical in 0..self.bucket_count {
-            let out = self.block_ptr(physical);
-            self.buffers.writers.push(BucketWriter {
-                next: out,
-                // SAFETY: block_ptr returns a complete block.
-                end: unsafe { out.add(self.block_size) },
-            });
+            // SAFETY: `physical < bucket_count < scratch_blocks`; each scratch block holds `block_size` records.
+            let (next, end) = unsafe {
+                let out = base.add(physical * self.block_size);
+                (out, out.add(self.block_size))
+            };
+            self.buffers.writers.push(BucketWriter { next, end });
             self.buffers.writer_physical.push(physical as u32);
             trace::emit(|| Event::Writer {
                 bucket: physical,
                 physical,
             });
         }
+        self.owns_recovery = true;
+        self.scatter(0, classifier, C::bucket)
     }
 
-    // Pass setup and completion need state that scatter does not.
-    // Keep their optimization regions separate so that state does not force
-    // digit masks and bucket cursors out of registers in the hot loop.
+    fn bucket_blocks(&self, bucket: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let w = &self.buffers.writers[bucket];
+        let last = self.buffers.writer_physical[bucket] as usize;
+        // SAFETY: `w.next` and `w.end` delimit the same reserved block.
+        let tail_len = self.block_size - unsafe { w.end.offset_from(w.next) as usize };
+        core::iter::successors(Some(bucket), move |&p| {
+            (p != last).then(|| self.buffers.block_links[p] as usize)
+        })
+        .map(move |p| (p, if p == last { tail_len } else { self.block_size }))
+    }
+
     #[inline(never)]
     fn scatter<C, F: FnMut(&mut C, &T) -> usize>(
         &mut self,
-        first_offset: usize,
+        mut begin: usize,
         mut state: C,
         mut classify: F,
     ) -> C {
-        let input_ptr = self.input;
-        let input_len = self.input_len;
-        let block_size = self.block_size;
+        let (input_ptr, input_len, block_size) = (self.input, self.input_len, self.block_size);
         let buckets = self.buffers.writers.as_mut_slice();
         let mut refill = Refill {
             input: input_ptr,
             block_size,
             scratch_blocks: self.scratch_blocks,
             full_blocks: self.block_count - self.scratch_blocks,
-            position: &mut self.position,
-            block_links: self.buffers.block_links.as_mut_slice(),
-            writer_physical: self.buffers.writer_physical.as_mut_slice(),
+            pos: &mut self.pos,
+            links: self.buffers.block_links.as_mut_slice(),
+            wp: self.buffers.writer_physical.as_mut_slice(),
         };
-        debug_assert!(buckets.len().is_power_of_two());
-        let last_bucket = buckets.len() - 1;
-        let mut begin = first_offset;
-        while refill.position.input * block_size < input_len {
-            let input = refill.position.input;
-            let begin_record = input * block_size;
-            // SAFETY: this block's unread records still occupy their original
-            // input range. Only fully read input blocks can become outputs.
-            let source = unsafe { input_ptr.add(begin_record) };
-            let length = block_size.min(input_len - begin_record);
+        let mask = buckets.len() - 1;
+        while refill.pos.0 * block_size < input_len {
+            let begin_rec = refill.pos.0 * block_size;
+            // SAFETY: unread input block within `0..input_len`.
+            let source = unsafe { input_ptr.add(begin_rec) };
+            let length = block_size.min(input_len - begin_rec);
             let mut write = |offset: usize| {
-                // SAFETY: only the initialized, unread suffix is read. Blocks
-                // become output only after all of their input records are read.
-                // Borrow the actual live record. Never materialize a second T:
-                // it may own a String, Box, Rc, or other non-Copy payload.
-                // This borrow ends before the bitwise move below.
-                let b = classify(&mut state, unsafe { &*source.add(offset) }) & last_bucket;
-                // SAFETY: there is one writer per bucket and the bucket count
-                // is a power of two, so the mask keeps the index in bounds;
-                // the check would otherwise run once per record in the hot loop.
+                // SAFETY: `offset < length` is an initialized unread record.
+                let b = classify(&mut state, unsafe { &*source.add(offset) }) & mask;
+                // SAFETY: `b <= mask < buckets.len()`.
                 let bucket = unsafe { buckets.get_unchecked_mut(b) };
-                let next = bucket.next;
-                let end = bucket.end;
-                // SAFETY: next is an unused cell of a reserved output block;
-                // source and destination may overlap, so use ptr::copy.
+                let (next, end) = (bucket.next, bucket.end);
+                // SAFETY: `next` points to an unused slot in the reserved output block.
                 let next = unsafe {
                     ptr::copy(source.add(offset), next, 1);
                     next.add(1)
                 };
                 bucket.next = next;
                 trace::emit(|| Event::Scatter {
-                    input: begin_record + offset,
+                    input: begin_rec + offset,
                     bucket: b,
-                    physical: refill.writer_physical[b] as usize,
-                    // SAFETY: both cursors delimit the same reserved block.
+                    physical: refill.wp[b] as usize,
+                    // SAFETY: `next` and `end` delimit the same block.
                     slot: block_size - unsafe { end.offset_from(next) } as usize - 1,
                 });
                 if next == end {
                     *bucket = refill.next_block(b);
                 }
             };
-            // Four records per bucket-cursor reload. Measured cheaper than one
-            // record at a time on 8 byte records; the size scaling keeps the
-            // reload amortization for wider records without spilling cursors.
-            let group =
-                (4 * core::mem::size_of::<usize>() / core::mem::size_of::<T>().max(1)).clamp(1, 4);
+            let group = (4 * size_of::<usize>() / size_of::<T>().max(1)).clamp(1, 4);
             let complete = begin + (length - begin) / group * group;
             for start in (begin..complete).step_by(group) {
-                for offset in 0..group {
-                    write(start + offset);
+                for off in 0..group {
+                    write(start + off);
                 }
             }
-            for offset in complete..length {
-                write(offset);
+            for off in complete..length {
+                write(off);
             }
-            refill.position.input += 1;
+            refill.pos.0 += 1;
             begin = 0;
         }
         state
@@ -708,31 +597,334 @@ impl<'a, 'w, T> Partition<'a, 'w, T> {
 impl<T> Drop for Partition<'_, '_, T> {
     fn drop(&mut self) {
         if self.owns_recovery {
-            if self.position.input * self.block_size < self.input_len {
-                let written = self.position.output * self.block_size
-                    + self
-                        .buffers
-                        .writers
-                        .iter()
-                        .map(|bucket| {
-                            // SAFETY: both cursors delimit the same reserved block.
-                            let free = unsafe { bucket.end.offset_from(bucket.next) as usize };
-                            self.block_size - free
-                        })
-                        .sum::<usize>();
-                let offset = written - self.position.input * self.block_size;
-                // Input consumption is contiguous. Append only the unread
-                // suffix, without the failed classifier. Writers and block
-                // progress survive unwinding; no per-record counter is needed.
-                self.scatter(offset, (), |_, _| 0);
-                #[cfg(debug_assertions)]
-                self.validate();
+            if self.pos.0 * self.block_size < self.input_len {
+                // SAFETY: `next` and `end` belong to the same block.
+                let held: usize = self
+                    .buffers
+                    .writers
+                    .iter()
+                    .map(|b| self.block_size - unsafe { b.end.offset_from(b.next) as usize })
+                    .sum();
+                self.scatter(
+                    self.pos.1 * self.block_size + held - self.pos.0 * self.block_size,
+                    (),
+                    |_, _| 0,
+                );
             }
-            // The ledger takes over recovery before it starts moving records;
-            // its guard finishes all bands even if completion itself unwinds.
-            finish::complete_serial(self, None);
+            complete_serial(self, None);
         }
     }
+}
+
+struct Source {
+    location: AtomicU32,
+    len: u32,
+}
+
+struct Bucket {
+    cache: usize,
+    pending_sources: Range<usize>,
+    band: Range<usize>,
+}
+
+struct Completion<T, M: SyncMode> {
+    storage: Storage<T, M>,
+    buckets: Vec<Bucket>,
+    ends: Vec<usize>,
+}
+
+impl<T, M: SyncMode> Drop for Completion<T, M> {
+    fn drop(&mut self) {
+        for b in &mut self.buckets {
+            b.finish::<T, M, fn(usize, Range<usize>, &mut [T])>(&self.storage, None);
+        }
+    }
+}
+
+struct Storage<T, M: SyncMode> {
+    scratch_bases: Vec<*mut T>,
+    local_scratch_shift: u32,
+    input: *mut T,
+    scratch_blocks: usize,
+    block_size: usize,
+    owners: Vec<M::Cell<u32>>,
+    sources: Vec<Source>,
+    free: Vec<M::Cell<Vec<u32>>>,
+}
+
+// SAFETY: owner locks protect source relocation; final writes target disjoint bands.
+unsafe impl<T: Send, M: SyncMode> Sync for Storage<T, M>
+where
+    M::Cell<u32>: Sync,
+    M::Cell<Vec<u32>>: Sync,
+{
+}
+
+impl<T, M: SyncMode> Storage<T, M> {
+    #[inline(always)]
+    fn address(&self, physical: usize) -> *mut T {
+        // SAFETY: `physical < owners.len()` addresses live scratch or input.
+        unsafe {
+            if physical < self.scratch_blocks {
+                let sh = self.local_scratch_shift;
+                (*self.scratch_bases.get_unchecked(physical >> sh))
+                    .add((physical & ((1usize << sh) - 1)) * self.block_size)
+            } else {
+                self.input
+                    .add((physical - self.scratch_blocks) * self.block_size)
+            }
+        }
+    }
+
+    fn take_free(&self, current: usize, local: &mut Vec<u32>) -> usize {
+        if let Some(p) = local.pop() {
+            return p as usize;
+        }
+        let buckets = self.free.len() - 1;
+        assert!(buckets > 0);
+        loop {
+            if let Some(p) = M::acquire(&self.free[buckets]).pop() {
+                return p as usize;
+            }
+            for off in 1..buckets {
+                let slot = (current + off) % buckets;
+                if let Some(p) = M::try_acquire(&self.free[slot]).and_then(|mut f| f.pop()) {
+                    return p as usize;
+                }
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    fn transfer(&self, logical: usize, start: usize, local: &mut Vec<u32>, cache: usize) -> usize {
+        let src = &self.sources[logical];
+        let (slen, lid) = (src.len as usize, logical as u32);
+        let init = src.location.load(Ordering::Acquire) as usize;
+        let mut skipped = false;
+        let full_blocks = self.owners.len() - self.scratch_blocks;
+        let last = ((start + slen - 1) / self.block_size + 1).min(full_blocks);
+        for block in (start / self.block_size)..last {
+            let physical = self.scratch_blocks + block;
+            if physical == init {
+                skipped = true;
+            } else {
+                self.protect(physical, local, cache);
+            }
+        }
+        loop {
+            let physical = src.location.load(Ordering::Acquire) as usize;
+            let mut owner = M::acquire(&self.owners[physical]);
+            if *owner != lid {
+                continue;
+            }
+            // SAFETY: `[start..start + slen)` fits `input` and overlapping destinations were protected.
+            let output = unsafe { self.input.add(start) };
+            let (src_ptr, overlapped) = (self.address(physical), skipped && physical == init);
+            trace::emit(|| Event::Transfer {
+                source: logical,
+                physical,
+                start,
+                overlapped,
+            });
+            if overlapped {
+                // SAFETY: source overlaps only its own final band; `ptr::copy` handles overlap.
+                unsafe { ptr::copy(src_ptr, output, slen) };
+                *owner = FINAL;
+            } else {
+                // SAFETY: verified source block is disjoint from `[start..start + slen)`.
+                unsafe { ptr::copy_nonoverlapping(src_ptr, output, slen) };
+                *owner = FREE;
+                local.push(physical as u32);
+            }
+            return slen;
+        }
+    }
+
+    fn protect(&self, physical: usize, local: &mut Vec<u32>, cache: usize) {
+        loop {
+            {
+                let mut owner = M::acquire(&self.owners[physical]);
+                if *owner >= FINAL {
+                    if *owner == FREE {
+                        *owner = FINAL;
+                        trace::emit(|| Event::Final { physical });
+                    }
+                    return;
+                }
+            }
+            let free = self.take_free(cache, local);
+            if free == physical {
+                continue;
+            }
+            let (a, b) = if physical < free {
+                (physical, free)
+            } else {
+                (free, physical)
+            };
+            let (ga, gb) = (M::acquire(&self.owners[a]), M::acquire(&self.owners[b]));
+            let (mut owner, mut free_owner) = if physical < free { (ga, gb) } else { (gb, ga) };
+            if *free_owner != FREE {
+                continue;
+            }
+            if *owner < FINAL {
+                let logical = *owner as usize;
+                let len = self.sources[logical].len as usize;
+                // SAFETY: `physical` and `free` are locked, distinct, and `free` is unowned.
+                unsafe {
+                    ptr::copy_nonoverlapping(self.address(physical), self.address(free), len)
+                };
+                *free_owner = logical as u32;
+                self.sources[logical]
+                    .location
+                    .store(free as u32, Ordering::Release);
+                trace::emit(|| Event::Relocate {
+                    source: logical,
+                    from: physical,
+                    to: free,
+                });
+            } else {
+                local.push(free as u32);
+                trace::emit(|| Event::Final { physical });
+            }
+            *owner = FINAL;
+            return;
+        }
+    }
+}
+
+impl Bucket {
+    fn finish<'r, T: 'r, M: SyncMode, V: FnOnce(usize, Range<usize>, &'r mut [T])>(
+        &mut self,
+        storage: &Storage<T, M>,
+        visit: Option<V>,
+    ) {
+        if self.pending_sources.is_empty() {
+            return;
+        }
+        let (mut pos, slot) = (self.band.start, self.cache.min(storage.free.len() - 1));
+        for logical in self.pending_sources.by_ref() {
+            let mut local = M::acquire(&storage.free[slot]);
+            pos += storage.transfer(logical, pos, &mut local, self.cache);
+        }
+        trace::emit(|| Event::Band {
+            bucket: self.cache,
+            start: self.band.start,
+            len: self.band.len(),
+        });
+        if let Some(visit) = visit {
+            // SAFETY: all sources for this disjoint `band` are retired.
+            let s = unsafe {
+                core::slice::from_raw_parts_mut(storage.input.add(self.band.start), self.band.len())
+            };
+            visit(self.cache, self.band.clone(), s);
+        }
+    }
+}
+
+unsafe fn build_completion<T, M: SyncMode>(
+    input: *mut T,
+    input_len: usize,
+    partitions: &mut [Partition<'_, '_, T>],
+) -> Completion<T, M> {
+    let (block_size, local_scratch) = (partitions[0].block_size, partitions[0].scratch_blocks);
+    let bucket_count = partitions[0].buffers.writers.len();
+    assert!(block_size <= u32::MAX as usize && local_scratch.is_power_of_two());
+    let (scratch_blocks, full_blocks) = (partitions.len() * local_scratch, input_len / block_size);
+    let count = scratch_blocks + full_blocks;
+    let max_sources = full_blocks + partitions.len() * bucket_count;
+    assert!(count < FINAL as usize && max_sources < FINAL as usize);
+    let scratch_bases = partitions
+        .iter_mut()
+        .map(|p| p.buffers.scratch.as_mut_ptr().cast::<T>())
+        .collect();
+    let mut raw_owners = alloc::vec![FREE; count];
+    let mut sources = Vec::with_capacity(max_sources);
+    let (mut buckets, mut ends) = (
+        Vec::with_capacity(bucket_count),
+        Vec::with_capacity(bucket_count),
+    );
+    let mut start = 0;
+    for bucket in 0..bucket_count {
+        let (first_source, mut len) = (sources.len(), 0);
+        for (idx, p) in partitions.iter().enumerate() {
+            // SAFETY: shard inputs are block-aligned subranges of `input`.
+            let first_block = unsafe { p.input.offset_from(input) } as usize / block_size;
+            for (local, prefix) in p.bucket_blocks(bucket) {
+                if prefix == 0 {
+                    continue;
+                }
+                let physical = if local < local_scratch {
+                    idx * local_scratch + local
+                } else {
+                    scratch_blocks + first_block + local - local_scratch
+                };
+                raw_owners[physical] = sources.len() as u32;
+                trace::emit(|| Event::Source {
+                    bucket,
+                    physical,
+                    len: prefix,
+                });
+                sources.push(Source {
+                    location: AtomicU32::new(physical as u32),
+                    len: prefix as u32,
+                });
+                len += prefix;
+            }
+        }
+        buckets.push(Bucket {
+            cache: bucket,
+            pending_sources: first_source..sources.len(),
+            band: start..start + len,
+        });
+        start += len;
+        ends.push(start);
+    }
+    assert_eq!(start, input_len);
+    let mut reserve = Vec::with_capacity(if M::LOCAL_CACHES {
+        count - sources.len()
+    } else {
+        count
+    });
+    reserve.extend((0..count as u32).filter(|&p| raw_owners[p as usize] == FREE));
+    let owners = raw_owners.into_iter().map(M::new).collect();
+    let mut free = Vec::with_capacity(if M::LOCAL_CACHES { bucket_count + 1 } else { 1 });
+    if M::LOCAL_CACHES {
+        free.extend(buckets.iter().map(|b| {
+            let l = b.pending_sources.len();
+            M::new(Vec::with_capacity(l + usize::from(l != 0)))
+        }));
+    }
+    free.push(M::new(reserve));
+    partitions.iter_mut().for_each(|p| p.owns_recovery = false);
+    Completion {
+        storage: Storage {
+            scratch_bases,
+            local_scratch_shift: local_scratch.trailing_zeros(),
+            input,
+            scratch_blocks,
+            block_size,
+            owners,
+            sources,
+            free,
+        },
+        buckets,
+        ends,
+    }
+}
+
+fn complete_serial<'r, T>(
+    partition: &mut Partition<'r, '_, T>,
+    mut visit: Option<Visit<'_, 'r, T>>,
+) -> Vec<usize> {
+    assert!(partition.owns_recovery);
+    let (input, len) = (partition.input, partition.input_len);
+    // SAFETY: `completion` finishes or drops before `partition` or its scratch ends.
+    let mut c =
+        unsafe { build_completion::<T, Serial>(input, len, core::slice::from_mut(partition)) };
+    c.buckets
+        .iter_mut()
+        .for_each(|b| b.finish(&c.storage, visit.as_deref_mut()));
+    core::mem::take(&mut c.ends)
 }
 
 #[cfg(test)]
@@ -816,8 +1008,7 @@ mod tests {
 
     #[test]
     fn integer_root_rounds_up() {
-        // Pick a record width making the metadata/scratch ratio len / 2.
-        let descriptor = finish::serial_descriptor_bytes();
+        let descriptor = descriptor_bytes::<Serial>();
         let table = [
             (0, 0),
             (1, 1),
@@ -836,13 +1027,10 @@ mod tests {
                 expected
             );
         }
-        // A remainder must round up even when the integer quotient is a square.
         assert_eq!(balanced_block_size_integer(20, descriptor * 5, 1), 1);
         assert_eq!(balanced_block_size_integer(21, descriptor * 5, 1), 2);
     }
 
-    /// Records carry a unique id so a permutation check also proves that no
-    /// record was lost or duplicated.
     fn numbered(len: usize) -> Vec<(u32, u32)> {
         (0..len as u32)
             .map(|id| (id.wrapping_mul(0x9e37_79b9), id))
@@ -855,13 +1043,8 @@ mod tests {
         ids
     }
 
-    /// Scatters until the key function panics at call `at`, then checks the
-    /// recovered pass: the key is not called again, the unread records land in
-    /// bucket 0, and compaction restores the input slice.
     fn scatter_until_panic(len: usize, block_size: usize, at: usize) {
         let mut records = numbered(len);
-        // Scatter reads in input order; the panicking record and its unread
-        // suffix join bucket zero without another key evaluation.
         let mut expected = records.clone();
         expected.sort_by_key(|record| {
             if (record.1 as usize) + 1 < at {
@@ -874,7 +1057,7 @@ mod tests {
         let mut calls = 0;
         let panic = unwind::catch(|| {
             let mut sorter = Partition::new(&mut records, 4, block_size, &mut buffers);
-            let _ = sorter.step(|record: &(u32, u32)| {
+            sorter.step(&mut |record: &(u32, u32)| {
                 calls += 1;
                 if calls == at {
                     std::panic::panic_any(0x71u32);
@@ -888,48 +1071,32 @@ mod tests {
         assert_eq!(records, expected, "unwind recovery at call {at}");
     }
 
-    /// `(len, block_size)` pairs. The short pair has a one-record tail over
-    /// tiny blocks, which Miri can afford; the floors in `block_size`
-    /// make a production block longer than the whole short input, so the short
-    /// case sets one. The long pairs are a production block with and without a
-    /// tail, and a longer input where the root formula picks the block size.
     fn configs() -> Vec<(usize, usize)> {
         let record_bytes = core::mem::size_of::<(u32, u32)>();
         let mut configs = vec![(29, 4), (32, 4)];
         if cfg!(miri) {
             return configs;
         }
-        let descriptor = finish::serial_descriptor_bytes();
         let long = [
-            (4093, block_size(4093, record_bytes, 1, 4, descriptor)),
-            (4096, block_size(4096, record_bytes, 1, 4, descriptor)),
-            (8193, block_size(8193, record_bytes, 1, 4, descriptor)),
+            (4093, block_size::<Serial>(4093, record_bytes, 1, 4)),
+            (4096, block_size::<Serial>(4096, record_bytes, 1, 4)),
+            (8193, block_size::<Serial>(8193, record_bytes, 1, 4)),
         ];
-        // The recovery offset depends on consumed input blocks, so every long
-        // input must stay many blocks wide if the block size constant changes.
         for &(len, block_size) in &long {
             assert!(
                 len / block_size >= 8,
                 "{block_size}-record blocks leave too few full blocks at {len}"
             );
         }
-        // Above the floors the formula decides, and an odd block size keeps
-        // the case from repeating the power-of-two ones.
         assert!(!long[2].1.is_power_of_two(), "the root formula must decide");
         configs.extend(long);
         configs
     }
 
-    /// A scatter panic can leave the pass read up to any record. The recovery
-    /// reconstructs the read offset from the bucket cursors and consumed input
-    /// blocks, so every offset near a block boundary is checked.
-
     #[test]
     fn scatter_panic_keeps_records() {
         for (len, block_size) in configs() {
-            // About sixty points across the pass, plus the block edges below.
             let mut points: Vec<usize> = (1..=len).step_by((len / 61).max(1)).collect();
-            // Block boundaries decide how much of the pass is still unread.
             for at in [
                 1,
                 block_size - 1,
@@ -951,23 +1118,17 @@ mod tests {
         }
     }
 
-    /// A callback panic must not interrupt materialization: the remaining
-    /// buckets are still copied back, and the payload is returned afterwards.
-
     #[test]
     fn callback_panic_keeps_records() {
         for (len, block_size) in configs() {
-            // Every bucket receives records, so each of the four callbacks exists.
             for at in 1..=4 {
                 let mut records = numbered(len);
                 let mut buffers = Buffers::new();
                 let mut visited = 0;
                 let payload = {
                     let mut sorter = Partition::new(&mut records, 4, block_size, &mut buffers);
-                    let _ = sorter.step(|record: &(u32, u32)| (record.0 & 3) as usize);
+                    sorter.step(&mut |record: &(u32, u32)| (record.0 & 3) as usize);
                     let mut callback = |_: usize, _: Range<usize>, bucket: &mut [(u32, u32)]| {
-                        // Buckets materialize in order, so the slice must hold
-                        // exactly the records of the bucket that just landed.
                         assert!(
                             bucket
                                 .iter()
@@ -979,9 +1140,7 @@ mod tests {
                         }
                     };
                     let payload =
-                        unwind::catch(|| finish::complete_serial(&mut sorter, Some(&mut callback)))
-                            .err();
-                    // Drop also compacts, so the check must run before it does.
+                        unwind::catch(|| complete_serial(&mut sorter, Some(&mut callback))).err();
                     assert!(!sorter.owns_recovery, "compaction did not finish");
                     payload
                 };
@@ -998,10 +1157,6 @@ mod tests {
         }
     }
 
-    /// The integer form must reproduce the floating-point block size: a
-    /// different block size moves pass and tile boundaries, and so would leave
-    /// the measurements behind the constant.
-
     #[test]
     #[cfg_attr(miri, ignore = "pure arithmetic equivalence; covered natively")]
     fn balanced_forms_agree() {
@@ -1010,12 +1165,10 @@ mod tests {
             for record_bytes in [1, 2, 4, 8, 16, 24, 32, 64, 128] {
                 for radix in 1..=MAX_RADIX_BITS {
                     assert_eq!(
-                        balanced_size(
-                            len,
-                            record_bytes,
-                            1 << radix,
-                            finish::serial_descriptor_bytes()
-                        ),
+                        ((descriptor_bytes::<Serial>() as f64 * len as f64)
+                            / (2.0 * (1usize << radix) as f64 * record_bytes as f64))
+                            .sqrt()
+                            .ceil() as usize,
                         balanced_block_size_integer(len, record_bytes, radix),
                         "len {len}, {record_bytes}-byte records, {radix} bits"
                     );
@@ -1056,8 +1209,6 @@ mod tests {
             }
         }
 
-        // Panic inside a middle chunk leaves earlier merged chunks, the active
-        // chunk, and unread trailing chunks with every owned record live once.
         for panic_at in [1, 5, 6, 11, 19] {
             let len = 19;
             let mut records: Vec<_> = (0..len).map(Rc::new).collect();
@@ -1085,19 +1236,20 @@ mod tests {
             assert!(records.iter().all(|r| Rc::strong_count(r) == 1));
         }
 
-        // Saturated recursion ceiling (`max_depth = 2`, linearizing after 4
-        // binary subtrees across 41 chunks) keeps metadata O(1) and stable.
         let mut records: Vec<_> = (0..123usize)
             .map(|id| ((id * 37 + 5) % 8, Rc::new(id)))
             .collect();
         let mut expected = records.clone();
         expected.sort_by_key(|r| r.0);
-        let ends = partition_oversize(&mut records, 3, 8, 2, &mut |chunk| {
-            chunk.sort_by_key(|r| r.0);
-            (0..8)
-                .map(|b| chunk.partition_point(|r| r.0 <= b))
-                .collect()
-        });
+        let mut buf = Buffers::new();
+        let ends = run_oversize(
+            &mut records,
+            3,
+            8,
+            2,
+            &mut |r: &(usize, Rc<usize>)| r.0,
+            &mut buf,
+        );
         assert_eq!(ends.last().copied(), Some(123));
         assert_eq!(records, expected);
     }

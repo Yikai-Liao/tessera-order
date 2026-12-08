@@ -192,7 +192,7 @@ export function checkRustSource(path: string, source: string): string[] {
     }
   }
 
-  if (path === `${engineRoot}/workspace.rs`) {
+  if (path === `${engineRoot}/workspace.rs` || path === `${engineRoot}/refine.rs`) {
     for (const item of root.namedChildren())
       if (
         item.kind() === "struct_item" &&

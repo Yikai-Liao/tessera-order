@@ -1,362 +1,422 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 //! Routing: order probe, variation scan, node partitions and tile leaves.
-//!
-//! A *node* is a slice larger than the tile budget (64 KiB of records by
-//! default); [`block`] splits it with a stable block partition. A *tile* fits
-//! the budget and is finished by [`tile`] with insertion, a tile-local MSD
-//! partition, or LSD counting passes through scratch. A *digit* ([`Digit`]) is
-//! the window of key bits one pass handles, and a *cursor table* holds one
-//! `u16` position per bucket. `docs/design/engine.md` describes each stage.
-//!
-//! Each tile-local MSD level keeps a cursor table of up to 32 KiB on the
-//! stack. The depth is at most `ceil(key bits / MIN_TILE_DIGIT_BITS)`, 22
-//! levels for `u128`.
 
 #[cfg(feature = "rayon")]
 pub(crate) mod parallel;
 
+#[cfg(test)]
+mod distribution_tests;
 mod indices;
 pub(crate) use indices::{argsort, order_by_cached_indices};
-mod plan;
+#[cfg(test)]
+mod plan_tests;
 #[cfg(test)]
 mod refinement_tests;
 mod spans;
 
-use crate::engine::tile;
-
-use crate::engine::thresholds::{TILE_BYTES, insertion_limit};
-use crate::engine::workspace::Workspace;
-use plan::{NodePlan, plan_node};
-use tile::capacity as tile_capacity;
-
+use crate::engine::{
+    block,
+    key::{
+        self, ByKey, Digit, Direct, Extract, KeyDigit, KeyRank, KeyRuns, PackedRuns, RadixKey,
+        Rank, Unsigned, bit_len,
+    },
+    order,
+    thresholds::{TILE_BYTES, insertion_limit},
+    tile::{self, capacity as tile_capacity},
+};
 use alloc::vec::Vec;
+use core::{mem::MaybeUninit, ops::Range};
 
-use crate::engine::block;
-use crate::engine::block::Classify;
-use crate::engine::key::{
-    self, Digit, Direct, Extract, KeyDigit, KeyHalf, KeyRuns, PackedRuns, Rank, Unsigned, bit_len,
+const SPLIT_BITS: usize = 8;
+const MAX_SPLIT_BITS: usize = block::MAX_RADIX_BITS;
+const KEY_SAMPLE_LEN: usize = 128;
+pub(super) const ALL: usize = usize::MAX;
+
+#[inline]
+pub(super) fn project(req: usize, band: Range<usize>) -> Option<usize> {
+    if req == ALL {
+        (band.start < band.end).then_some(ALL)
+    } else {
+        band.contains(&req).then(|| req - band.start)
+    }
+}
+
+pub(in crate::engine) struct Workspace<T> {
+    pub(super) tile: tile::Scratch<T>,
+    pub(super) block: block::Buffers<T>,
+}
+
+impl<T> Workspace<T> {
+    pub(super) fn new() -> Self {
+        Self {
+            tile: tile::Scratch::new(),
+            block: block::Buffers::new(),
+        }
+    }
+}
+
+pub(crate) const MAX_PARTITION_BUCKETS: usize = {
+    let (a, b) = (1usize << block::MAX_RADIX_BITS, tile::MAX_DIGIT_BUCKETS);
+    if a < b { a } else { b }
 };
 
-/// Positions to finish in the current slice. Movement always completes every band.
-#[derive(Clone, Copy)]
-enum Requirement {
-    All,
-    Nth(usize),
+pub(crate) fn distribute<T, K: RadixKey>(
+    values: &mut [T],
+    shift: usize,
+    width: usize,
+    mut category: impl FnMut(&T) -> K,
+) {
+    let mut ws = Workspace::new();
+    assert!((1..=MAX_PARTITION_BUCKETS.ilog2() as usize).contains(&width));
+    if values.len() <= tile_capacity::<T>(TILE_BYTES) {
+        let mut c = MaybeUninit::uninit();
+        ws.tile.counting_passes(
+            values,
+            &[Digit::new(shift, width)],
+            &mut c,
+            &mut ByKey(category),
+        );
+    } else {
+        let sh = K::Encoded::from_usize(shift);
+        let mut cls = move |r: &T| (category(r).encode() >> sh).to_usize();
+        block::partition(values, width, &mut cls, &mut ws.block, &mut |_, _, _, _| {});
+    }
 }
 
-impl Requirement {
-    fn project(self, band: core::ops::Range<usize>) -> Option<Self> {
-        match self {
-            Self::All if !band.is_empty() => Some(Self::All),
-            Self::Nth(index) if band.contains(&index) => Some(Self::Nth(index - band.start)),
-            _ => None,
+fn sample_index(len: usize, stratum: usize) -> usize {
+    let stride = len / len.min(KEY_SAMPLE_LEN);
+    let frac = (stratum as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    stratum * stride + ((u128::from(frac) * stride as u128) >> 64) as usize
+}
+
+struct KeySample<V> {
+    keys: [V; KEY_SAMPLE_LEN],
+    len: usize,
+}
+
+impl<V: Unsigned> KeySample<V> {
+    fn collect<T, E: Extract<T, Value = V>>(records: &[T], extractor: &mut E) -> Self {
+        let len = records.len().min(KEY_SAMPLE_LEN);
+        let mut keys = [V::from_usize(0); KEY_SAMPLE_LEN];
+        for (s, slot) in keys[..len].iter_mut().enumerate() {
+            *slot = extractor.key(&records[sample_index(records.len(), s)]);
         }
+        keys[..len].sort_unstable();
+        Self { keys, len }
+    }
+    fn mode(&self) -> Option<V> {
+        self.keys[..self.len]
+            .chunk_by(|a, b| a == b)
+            .max_by_key(|r| r.len())
+            .filter(|r| r.len() * 4 >= self.len)
+            .map(|r| r[0])
+    }
+    fn occupancy(&self, mask: V) -> usize {
+        self.keys[..self.len]
+            .chunk_by(|a, b| (*a & mask) == (*b & mask))
+            .count()
     }
 }
 
-/// The candidate bits left when every child holds the top bit of a nonzero
-/// `varying` constant, as after a run or equality split.
-fn without_top_bit(varying: u128) -> u128 {
-    varying & !(1 << (bit_len(varying) - 1))
-}
-
-/// How a node partition leaves its children.
-#[derive(Clone, Copy)]
-struct Split {
-    /// Bits of the classifier's bucket index.
-    radix: usize,
-    /// Key bits that may still vary inside each unfinished child.
-    candidate: u128,
-    /// A bucket that is already complete, such as an equality partition's
-    /// equal band.
-    finished: Option<usize>,
-}
-
-impl Split {
-    /// The split an equality classification leaves: the equal bucket is
-    /// complete and every other bucket holds the top varying bit constant, so
-    /// every unfinished child consumes it, as after a digit or run split.
-    fn equality<E, V: Unsigned>(rank: &Rank<E, V>, varying: u128) -> Self {
-        Self {
-            radix: 2,
-            candidate: without_top_bit(varying),
-            finished: Some(rank.equal_bucket()),
+#[cold]
+#[inline(never)]
+fn choose_packed_split<V: Unsigned>(
+    len: usize,
+    bytes: usize,
+    varying: u128,
+    init: usize,
+    max_r: usize,
+    kids: usize,
+    sample: &KeySample<V>,
+) -> Option<PackedRuns> {
+    let mut packed = PackedRuns::from_top_bits(varying, init)?;
+    let (floors, total) = (block::block_floors(bytes), varying.count_ones() as usize);
+    while packed.width() < total && packed.width() + 2 <= max_r {
+        let wider = (packed.width() + 2).min(total);
+        if (1usize << wider).saturating_mul(floors) > 2usize.saturating_mul(len) {
+            break;
         }
-    }
-
-    /// The split a digit classification leaves: every child holds `digit`
-    /// constant, so those bits leave the remaining candidate mask.
-    fn digit<V: Unsigned>(digit: Digit, varying: u128) -> Self {
-        Self {
-            radix: digit.width,
-            candidate: varying & !digit.mask::<V>().to_u128(),
-            finished: None,
+        let Some(next) = PackedRuns::from_top_bits(varying, wider) else {
+            break;
+        };
+        let buckets = 1usize << packed.width();
+        let occ = sample.occupancy(V::from_u128(packed.mask()));
+        if occ >= kids || occ * 4 >= buckets || (buckets > 4 * sample.len && occ * 2 >= sample.len)
+        {
+            break;
         }
+        packed = next;
     }
-
-    /// The split a packed two-run classification leaves: every child holds
-    /// both runs constant, so those bits leave the remaining candidate mask.
-    fn packed(runs: PackedRuns, varying: u128) -> Self {
-        Self {
-            radix: runs.width(),
-            candidate: varying & !runs.mask(),
-            finished: None,
-        }
-    }
-
-    /// Partitions all records and finishes requested tile-sized children
-    /// while they are cache-hot, using the extractor `lend` returns for child
-    /// work. Returns each bucket's end; larger children remain.
-    fn partition<T, E: Extract<T>, C: Classify<T>>(
-        self,
-        records: &mut [T],
-        classifier: C,
-        lend: fn(&mut C) -> &mut E,
-        scratch: &mut Workspace<T>,
-        tile_len: usize,
-        required: Requirement,
-    ) -> Vec<usize> {
-        let tile = &mut scratch.tile;
-        let mut visit =
-            |bucket: usize, range: core::ops::Range<usize>, child: &mut [T], classifier: &mut C| {
-                if child.len() <= tile_len
-                    && self.finished != Some(bucket)
-                    && required.project(range).is_some()
-                {
-                    tile.finish_child::<_>(child, self.candidate, lend(classifier));
-                }
-            };
-        block::partition(
-            records,
-            self.radix,
-            classifier,
-            &mut scratch.block,
-            &mut visit,
-        )
-    }
+    Some(packed)
 }
 
-/// Consumes a prepared root after optional 128-bit half-key narrowing.
-trait RefineRoot<T, E: Extract<T>> {
-    fn refine(self, sorter: &mut Sorter<'_, T, E>, records: &mut [T], varying: u128);
-}
-
-impl<T, E: Extract<T>> RefineRoot<T, E> for Requirement {
-    #[inline(always)]
-    fn refine(self, sorter: &mut Sorter<'_, T, E>, records: &mut [T], varying: u128) {
-        sorter.sort_node(records, varying, self);
-    }
-}
-
-/// Refines requested ranks through shared node and tile decisions.
-/// Unrequested bands have completed movement but receive no further key work.
-struct Sorter<'a, T, E> {
-    scratch: &'a mut Workspace<T>,
-    extractor: &'a mut E,
+fn choose_split<V: Unsigned>(
+    len: usize,
+    bytes: usize,
+    shards: usize,
+    top: usize,
+    var: u128,
     tile_len: usize,
+    sample: &KeySample<V>,
+) -> NodePlan<V> {
+    let kids = (len / (tile_len.max(64) / 2).max(1)).max(2);
+    let bits = (kids - 1).ilog2() as usize + 1;
+    let max_r = (1..=MAX_SPLIT_BITS)
+        .rfind(|&r| len <= block::max_pass_records(bytes, 1usize << r, shards))
+        .unwrap_or(1);
+    let step = if shards == 1 && bits >= SPLIT_BITS + 2 {
+        ((bits - 1) % SPLIT_BITS + 1).max(4)
+    } else {
+        bits
+    };
+    let cap = SPLIT_BITS.min(max_r);
+    let init = step.clamp(3.min(cap), cap);
+    let top_run = (var << (128 - top)).leading_ones() as usize;
+    if top_run < init
+        && top_run < top
+        && let Some(p) = choose_packed_split(len, bytes, var, init, max_r, kids, sample)
+    {
+        return NodePlan::Packed(p);
+    }
+    let mut w = init.min(top).max(1);
+    while w < top && w + 2 <= max_r {
+        let mask = Digit::new(top - w, w).mask::<V>();
+        if (1usize << w) <= 4 * sample.len && sample.occupancy(mask) * 4 >= 1usize << w {
+            break;
+        }
+        let wider = (w + 2).min(top);
+        if var & (((1u128 << (wider - w)) - 1) << (top - wider)) == 0 {
+            break;
+        }
+        w = wider;
+    }
+    NodePlan::Digit(Digit::new(top - w, w))
 }
 
-/// Sorts the complete input through the shared ordered-refinement entry.
+#[derive(Clone, Copy)]
+enum NodePlan<V> {
+    Equal(V),
+    Runs { boundary: usize, set: bool },
+    Digit(Digit),
+    Packed(PackedRuns),
+}
+
+fn complete_split<V>(varying: u128) -> Option<NodePlan<V>> {
+    let low = varying.trailing_zeros() as usize;
+    let span = bit_len(varying) - low;
+    if span <= SPLIT_BITS {
+        return Some(NodePlan::Digit(Digit::new(low, span)));
+    }
+    (varying.count_ones() as usize <= SPLIT_BITS)
+        .then(|| PackedRuns::from_top_bits(varying, SPLIT_BITS))
+        .flatten()
+        .map(NodePlan::Packed)
+}
+
+fn plan_node<T, E: Extract<T>>(
+    records: &[T],
+    varying: u128,
+    tile_len: usize,
+    shards: usize,
+    ext: &mut E,
+) -> NodePlan<E::Value> {
+    if let Some(plan) = complete_split(varying) {
+        return plan;
+    }
+    let sample = (records.len() >= 4 * tile_len).then(|| KeySample::collect(records, ext));
+    if let Some(equal) = sample.as_ref().and_then(KeySample::mode) {
+        return NodePlan::Equal(equal);
+    }
+    let top = bit_len(varying);
+    let bit = 1u128 << (top - 1);
+    let mut holds = records.iter().map(|r| ext.key(r).to_u128() & bit != 0);
+    if let Some(first) = holds.next()
+        && let Some(pos) = holds.position(|h| h != first)
+        && holds.all(|h| h != first)
+    {
+        return NodePlan::Runs {
+            boundary: 1 + pos,
+            set: first,
+        };
+    }
+    let s = sample.unwrap_or_else(|| KeySample::collect(records, ext));
+    choose_split(
+        records.len(),
+        size_of::<T>(),
+        shards,
+        top,
+        varying,
+        tile_len,
+        &s,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum SplitKind<V> {
+    Equal(Rank<V>),
+    Digit(V),
+    Packed(PackedRuns),
+}
+
+#[derive(Clone, Copy)]
+struct Split<V> {
+    radix: usize,
+    candidate: u128,
+    finished: Option<usize>,
+    kind: SplitKind<V>,
+}
+
+impl<V: Unsigned> NodePlan<V> {
+    fn into_split(self, v: u128) -> Result<Split<V>, (usize, bool)> {
+        let (radix, candidate, finished, kind) = match self {
+            Self::Runs { boundary, set } => return Err((boundary, set)),
+            Self::Equal(eq) => {
+                let r = Rank::new(eq, v);
+                (
+                    2,
+                    v & !(1 << (bit_len(v) - 1)),
+                    Some(r.equal_bucket()),
+                    SplitKind::Equal(r),
+                )
+            }
+            Self::Digit(d) => (
+                d.width,
+                v & !d.mask::<V>().to_u128(),
+                None,
+                SplitKind::Digit(V::from_usize(d.shift)),
+            ),
+            Self::Packed(p) => (p.width(), v & !p.mask(), None, SplitKind::Packed(p)),
+        };
+        Ok(Split {
+            radix,
+            candidate,
+            finished,
+            kind,
+        })
+    }
+}
+
+macro_rules! run_narrowed {
+    ($ext:ident, $v:expr, $tile:expr, $m:ident($rec:expr, $req:expr)) => {{
+        let ws = &mut Workspace::new();
+        if E::Value::BITS > 64 && $v >> 64 == 0 {
+            Sorter(ws, &mut key::KeyHalf::<_, 0>($ext), $tile).$m($rec, $v, $req);
+        } else if E::Value::BITS > 64 && $v as u64 == 0 {
+            Sorter(ws, &mut key::KeyHalf::<_, 64>($ext), $tile).$m($rec, $v >> 64, $req);
+        } else {
+            Sorter(ws, &mut $ext, $tile).$m($rec, $v, $req);
+        }
+    }};
+}
+#[cfg(feature = "rayon")]
+pub(super) use run_narrowed;
+
+struct Sorter<'a, T, E>(&'a mut Workspace<T>, &'a mut E, usize);
+
 pub(crate) fn sort<T, E: Extract<T>>(records: &mut [T], extractor: E) {
-    refine_with_tile_bytes(records, extractor, Requirement::All, TILE_BYTES);
+    refine_with_tile_bytes(records, extractor, ALL, TILE_BYTES);
 }
 
-/// Places the stable ranked record and returns the three disjoint regions.
 pub(crate) fn select_nth<T, E: Extract<T>>(
     values: &mut [T],
     index: usize,
     extractor: E,
 ) -> (&mut [T], &mut T, &mut [T]) {
     assert!(index < values.len(), "selection index out of bounds");
-    refine_with_tile_bytes(values, extractor, Requirement::Nth(index), TILE_BYTES);
+    refine_with_tile_bytes(values, extractor, index, TILE_BYTES);
     let (before, rest) = values.split_at_mut(index);
     let (selected, after) = rest.split_first_mut().unwrap();
     (before, selected, after)
 }
 
-/// Executes refinement with an explicit budget, shared by the production entry
-/// and ownership tests that need node routes with small inputs.
 fn refine_with_tile_bytes<T, E: Extract<T>>(
     records: &mut [T],
-    mut extractor: E,
-    required: Requirement,
+    mut ext: E,
+    req: usize,
     tile_bytes: usize,
 ) {
-    let record_bytes = core::mem::size_of::<T>();
-    if records.len() < 2 || record_bytes == 0 {
+    if records.len() < 2 || size_of::<T>() == 0 {
         return;
     }
     let tile_len = tile_capacity::<T>(tile_bytes);
-    if let Requirement::Nth(index) = required
+    if req < records.len()
         && records.len() > tile_len
-        && spans::SourceOrder::finish_cut(records, index, &mut extractor)
+        && spans::SourceOrder::finish_cut(records, req, &mut ext)
     {
         return;
     }
-    let Some(varying) = prepare::<_, _>(records, &mut extractor, tile_len) else {
-        return;
-    };
-    dispatch_root(records, extractor, varying, tile_len, required);
-}
-
-/// Allocates reusable scratch lazily, and narrows a 128-bit key through one
-/// `KeyHalf` when only one 64-bit half varies.
-#[inline(always)]
-fn dispatch_root<T, E: Extract<T>, R>(
-    records: &mut [T],
-    mut extractor: E,
-    varying: u128,
-    tile_len: usize,
-    runner: R,
-) where
-    R: RefineRoot<T, E> + RefineRoot<T, KeyHalf<E, 0>> + RefineRoot<T, KeyHalf<E, 64>>,
-{
-    let scratch = &mut Workspace::new();
-    // Keep the existing narrow kernels when only one half of a 128-bit key varies.
-    if E::Value::BITS > 64 {
-        if varying >> 64 == 0 {
-            let mut half = KeyHalf::<_, 0>(extractor);
-            let mut sorter = Sorter {
-                scratch,
-                extractor: &mut half,
-                tile_len,
-            };
-            runner.refine(&mut sorter, records, varying);
-            return;
-        }
-        if varying & ((1u128 << 64) - 1) == 0 {
-            let mut half = KeyHalf::<_, 64>(extractor);
-            let mut sorter = Sorter {
-                scratch,
-                extractor: &mut half,
-                tile_len,
-            };
-            runner.refine(&mut sorter, records, varying >> 64);
-            return;
-        }
+    if let Some(v) = prepare_slice::<true, _, _>(records, E::KEY_MASK, &mut ext, tile_len) {
+        run_narrowed!(ext, v, tile_len, sort_node(records, req));
     }
-    let mut sorter = Sorter {
-        scratch,
-        extractor: &mut extractor,
-        tile_len,
-    };
-    runner.refine(&mut sorter, records, varying);
 }
 
 #[cfg(test)]
 fn sort_with_tile_bytes<T, E: Extract<T>>(records: &mut [T], extractor: E, tile_bytes: usize) {
-    refine_with_tile_bytes(records, extractor, Requirement::All, tile_bytes);
+    refine_with_tile_bytes(records, extractor, ALL, tile_bytes);
 }
 
-/// Finishes ordered or small roots, otherwise returns their varying bits.
-/// Shared by serial, parallel and index roots before allocating partition scratch.
-fn prepare<T, E: Extract<T>>(
-    records: &mut [T],
-    extractor: &mut E,
-    tile_len: usize,
-) -> Option<u128> {
-    prepare_slice::<true, _, _>(records, E::KEY_MASK, extractor, tile_len)
-}
-
-/// Finishes ordered, constant, or (at the root) small/near-ordered slices;
-/// otherwise returns the varying bits within `candidate`.
 #[inline(always)]
-fn prepare_slice<const INSERTION_PROBE: bool, T, E: Extract<T>>(
+fn prepare_slice<const PROBE: bool, T, E: Extract<T>>(
     records: &mut [T],
-    candidate: u128,
-    extractor: &mut E,
+    cand: u128,
+    ext: &mut E,
     tile_len: usize,
 ) -> Option<u128> {
-    let sampled = probe_order(records, extractor);
-    if INSERTION_PROBE
-        && sampled == Order::Unsorted
-        && insertion_probe::<_, _>(records, extractor, tile_len)
-    {
+    let sampled = probe_order(records, ext);
+    if PROBE && sampled == Order::Unsorted && insertion_probe(records, ext, tile_len) {
         return None;
     }
-    match resolve_varying(records, sampled, candidate, extractor) {
-        Ok(varying) => Some(varying),
-        Err(order) => {
-            finish_ordered(records, order, extractor);
+    match resolve_varying(records, sampled, cand, ext) {
+        Ok(v) => Some(v),
+        Err(ord) => {
+            finish_ordered(records, ord, ext);
             None
         }
     }
 }
 
-/// Resolves a probed order and candidate-masked variation scan into either
-/// nonzero varying bits (`Ok`) or a confirmed `Ascending`/`Descending` order
-/// (`Err`). Owns the flat-sample confirmation rule shared by in-place
-/// preparation and read-only parallel argsort.
 #[inline(always)]
 fn resolve_varying<T, E: Extract<T>>(
     records: &[T],
     sampled: Order,
-    candidate: u128,
-    extractor: &mut E,
+    cand: u128,
+    ext: &mut E,
 ) -> Result<u128, Order> {
-    if matches!(sampled, Order::Ascending | Order::Descending { .. }) {
+    if sampled <= Order::DescendingTies {
         return Err(sampled);
     }
-    let varying = extractor.scan_varying_bits(records, candidate);
+    let varying = order::scan_varying_bits(records, cand, ext);
     if varying == 0 {
         return Err(Order::Ascending);
     }
     if sampled == Order::Flat {
-        let order = confirm_order(records, extractor);
-        if matches!(order, Order::Ascending | Order::Descending { .. }) {
-            return Err(order);
+        let ord = confirm_order(records, ext);
+        if ord <= Order::DescendingTies {
+            return Err(ord);
         }
     }
     Ok(varying)
 }
 
-/// Tries to finish `records` with a budgeted insertion pass and returns whether it
-/// did.
-///
-/// A small tile finishes by stable insertion; another tile gets one
-/// swap per four records. Before shifting records or allocating a tile-sized key
-/// buffer, inputs longer than 64 records screen a 64-key stack prefix against the
-/// same 1/4 swap ratio so random and skewed inputs reject without heap traffic or
-/// wasted record moves, and multi-tile inputs with a sorted prefix confirm the
-/// rest of the probe window in place without allocating.
-/// A pass that runs out of budget leaves `records` a stable permutation of its input.
-fn insertion_probe<T, E: Extract<T>>(
-    records: &mut [T],
-    extractor: &mut E,
-    tile_len: usize,
-) -> bool {
-    const HEAD_PROBE_LEN: usize = 64;
-    // A failed limited pass on a small leaf would scan varying bits only to
-    // select comparison finishing again. Keep its result unit-returning, so
-    // stable direct insertion discards the unused count inside SIMD dispatch.
+fn insertion_probe<T, E: Extract<T>>(records: &mut [T], ext: &mut E, tile_len: usize) -> bool {
+    const HEAD: usize = 64;
     if records.len() <= insertion_limit::<T>().min(tile_len) {
-        extractor.finish_insertion(records);
+        order::finish_insertion(records, ext);
         return true;
     }
     let probe_len = tile_len.max(2).min(records.len());
-    // Bound failed probes without changing the unlimited insertion leaf.
-    let probe_budget = probe_len / 4;
-    if probe_len > HEAD_PROBE_LEN {
-        let mut head = [E::Value::from_usize(0); HEAD_PROBE_LEN];
-        for (slot, record) in head.iter_mut().zip(&records[..HEAD_PROBE_LEN]) {
-            *slot = extractor.key(record);
+    let budget = probe_len / 4;
+    if probe_len > HEAD {
+        let mut head = [E::Value::from_usize(0); HEAD];
+        for (s, r) in head.iter_mut().zip(&records[..HEAD]) {
+            *s = ext.key(r);
         }
-        // Use scalar insertion on the 64-key stack buffer so rejecting ~10 random
-        // keys does not pay runtime SIMD dispatch.
-        match crate::engine::order::insertion_loop(
-            &mut head,
-            HEAD_PROBE_LEN / 4,
-            &mut Direct,
-            crate::engine::order::by_key,
-        ) {
+        match order::insertion_loop(&mut head, HEAD / 4, &mut Direct, order::by_key) {
             None => return false,
             Some(0)
                 if probe_len < records.len()
-                    && extractor.confirm_ascending(
-                        &records[HEAD_PROBE_LEN..probe_len],
-                        head[HEAD_PROBE_LEN - 1],
-                    ) =>
+                    && order::confirm_ascending(&records[HEAD..probe_len], ext, head[HEAD - 1]) =>
             {
                 return false;
             }
@@ -364,316 +424,216 @@ fn insertion_probe<T, E: Extract<T>>(
         }
     }
     if probe_len == records.len() {
-        return extractor.insertion_sort(records, probe_budget).is_some();
+        return order::insertion_sort(records, budget, ext).is_some();
     }
-    let mut keys: Vec<_> = records[..probe_len]
-        .iter()
-        .map(|record| extractor.key(record))
-        .collect();
-    match Direct.insertion_sort(&mut keys, probe_budget) {
+    let mut keys: Vec<_> = records[..probe_len].iter().map(|r| ext.key(r)).collect();
+    match order::insertion_sort(&mut keys, budget, &mut Direct) {
         Some(0) | None => false,
         Some(swaps) => {
-            // The successful probe bounds swaps by probe_len, so the quotient
-            // fits usize even when the intermediate product does not.
-            let budget = (swaps as u128 * records.len() as u128 / probe_len as u128) as usize;
-            extractor.insertion_sort(records, budget).is_some()
+            let scaled = (swaps as u128 * records.len() as u128 / probe_len as u128) as usize;
+            order::insertion_sort(records, scaled, ext).is_some()
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Order {
     Ascending,
-    /// Keys descend; `strict` is false once an adjacent pair ties.
-    Descending {
-        strict: bool,
-    },
-    /// Every sampled pair had equal keys; gaps may still contain differing keys.
+    DescendingStrict,
+    DescendingTies,
     Flat,
     Unsorted,
 }
 
-/// Finishes a confirmed order without changing the order of equal-key records.
-#[inline]
-fn finish_ordered<T, E: Extract<T>>(records: &mut [T], order: Order, extractor: &mut E) {
-    if let Order::Descending { strict } = order {
-        if strict {
-            reverse_strictly(records);
-        } else {
-            reverse_stably(records, extractor);
+fn finish_ordered<T, E: Extract<T>>(records: &mut [T], ord: Order, ext: &mut E) {
+    if ord == Order::Ascending {
+        return;
+    }
+    records.reverse();
+    if ord == Order::DescendingTies {
+        let mut start = 0;
+        while start < records.len() {
+            let (k, mut end) = (ext.key(&records[start]), start + 1);
+            while end < records.len() && ext.key(&records[end]) == k {
+                end += 1;
+            }
+            records[start..end].reverse();
+            start = end;
         }
     }
 }
 
-/// Target pair count for choosing the stride on large inputs. A contiguous
-/// region covering a fraction `f` of the input meets about `f * ORDER_SAMPLES` pairs.
-const ORDER_SAMPLES: usize = 4096;
-/// Minimum stride: the sample reads at most two keys per this many records,
-/// bounding its cost on ordered inputs, which also pay the confirming scan.
-const ORDER_SAMPLE_MIN_STRIDE: usize = 128;
-/// Short inputs confirm directly: their sample would hold fewer than 64 pairs
-/// and could save at most part of one short scan.
-const ORDER_SAMPLE_MIN_LEN: usize = 8192;
-
-/// Samples strided adjacent pairs on large inputs; returns `None` when a full
-/// confirmation scan is needed.
 #[inline(always)]
-fn sample_order_pairs<T, E: Extract<T>>(records: &[T], extractor: &mut E) -> Option<Order> {
-    if records.len() < ORDER_SAMPLE_MIN_LEN {
+fn sample_order_pairs<T, E: Extract<T>>(records: &[T], ext: &mut E) -> Option<Order> {
+    if records.len() < 8192 {
         return None;
     }
-    let stride = (records.len() / ORDER_SAMPLES).max(ORDER_SAMPLE_MIN_STRIDE);
-    let (mut ascending, mut descending) = (true, true);
-    for index in (stride..records.len()).step_by(stride) {
-        // SAFETY: the range starts at `stride >= 1`, so `index - 1` is in bounds.
-        let before = extractor.key(unsafe { records.get_unchecked(index - 1) });
-        // SAFETY: the range ends before `records.len()`.
-        let after = extractor.key(unsafe { records.get_unchecked(index) });
-        ascending &= before <= after;
-        descending &= before >= after;
-        if !ascending && !descending {
+    let (stride, mut asc, mut desc) = ((records.len() / 4096).max(128), true, true);
+    for idx in (stride..records.len()).step_by(stride) {
+        // SAFETY: `1 <= stride <= idx < records.len()`.
+        let b = ext.key(unsafe { records.get_unchecked(idx - 1) });
+        // SAFETY: `idx < records.len()`.
+        let a = ext.key(unsafe { records.get_unchecked(idx) });
+        (asc, desc) = (asc && b <= a, desc && b >= a);
+        if !asc && !desc {
             return Some(Order::Unsorted);
         }
     }
-    (ascending && descending).then_some(Order::Flat)
+    (asc && desc).then_some(Order::Flat)
 }
 
-/// Confirms short inputs directly; larger inputs sample adjacent pairs before
-/// confirming candidate order with a full scan.
 #[inline(never)]
-fn probe_order<T, E: Extract<T>>(records: &[T], extractor: &mut E) -> Order {
-    sample_order_pairs(records, extractor).unwrap_or_else(|| confirm_order(records, extractor))
+fn probe_order<T, E: Extract<T>>(records: &[T], ext: &mut E) -> Order {
+    sample_order_pairs(records, ext).unwrap_or_else(|| confirm_order(records, ext))
 }
 
-/// Rejects a mixed prefix, then confirms one direction while preserving strictness.
-fn confirm_order<T, E: Extract<T>>(records: &[T], extractor: &mut E) -> Order {
-    // Three keys are the shortest mixed-direction witness. Reject it
-    // before starting the directional scan.
-    let first = extractor.key(&records[0]);
+fn confirm_order<T, E: Extract<T>>(records: &[T], ext: &mut E) -> Order {
+    let first = ext.key(&records[0]);
     let mut tail = records[1..].iter();
-    let Some(mut current) = tail.next().map(|record| extractor.key(record)) else {
+    let Some(mut cur) = tail.next().map(|r| ext.key(r)) else {
         return Order::Ascending;
     };
-    let mut ascending = first <= current;
-    let mut descending = first >= current;
-    let mut strict = first != current;
-    if let Some(after) = tail.next().map(|record| extractor.key(record)) {
-        ascending &= current <= after;
-        descending &= current >= after;
-        strict &= current != after;
-        if !ascending && !descending {
+    let (mut asc, mut desc, mut strict) = (first <= cur, first >= cur, first != cur);
+    if let Some(after) = tail.next().map(|r| ext.key(r)) {
+        (asc, desc) = (asc && cur <= after, desc && cur >= after);
+        (strict, cur) = (strict && cur != after, after);
+        if !asc && !desc {
             return Order::Unsorted;
         }
-        current = after;
     }
-    if ascending
-        && descending
-        && let Some((last, middle)) = tail.as_slice().split_last()
+    if asc
+        && desc
+        && let Some((last, mid)) = tail.as_slice().split_last()
     {
-        // An equal prefix leaves just one possible direction between the
-        // endpoints. Equal endpoints require a constant middle.
-        let last = extractor.key(last);
-        if current == last {
-            return if extractor.confirm_equal(middle, current) {
+        let last = ext.key(last);
+        if cur == last {
+            return if order::confirm_equal(mid, ext, cur) {
                 Order::Ascending
             } else {
                 Order::Unsorted
             };
         }
-        ascending = current < last;
+        asc = cur < last;
     }
-    if ascending {
-        // The prefix is already encoded and checked; scan only the remaining suffix.
-        let tail = tail.as_slice();
-        return if extractor.confirm_ascending(tail, current) {
+    if asc {
+        return if order::confirm_ascending(tail.as_slice(), ext, cur) {
             Order::Ascending
         } else {
             Order::Unsorted
         };
     }
-    extractor
-        .confirm_descending(tail.as_slice(), current, strict)
-        .map_or(Order::Unsorted, |strict| Order::Descending { strict })
-}
-
-/// Finishes a strictly descending array: every key is distinct, so one
-/// reversal sorts it without moving equal keys past each other.
-// Keep the reversal loop out of the general sort path.
-#[inline(never)]
-fn reverse_strictly<T>(records: &mut [T]) {
-    records.reverse();
-}
-
-/// Sorts a descending array, stably, by reversing it and then reversing each
-/// run of equal keys back. Reversal alone would swap equal keys past each other.
-fn reverse_stably<T, E: Extract<T>>(records: &mut [T], extractor: &mut E) {
-    records.reverse();
-    let mut start = 0;
-    while start < records.len() {
-        let key = extractor.key(&records[start]);
-        let mut end = start + 1;
-        while end < records.len() && extractor.key(&records[end]) == key {
-            end += 1;
-        }
-        records[start..end].reverse();
-        start = end;
+    match order::confirm_descending(tail.as_slice(), ext, cur, strict) {
+        Some(true) => Order::DescendingStrict,
+        Some(false) => Order::DescendingTies,
+        None => Order::Unsorted,
     }
 }
 
 impl<T, E: Extract<T>> Sorter<'_, T, E> {
-    /// Consumes an ordered-run decision without probing or partitioning again.
-    fn split_ordered(
-        &mut self,
-        records: &mut [T],
-        boundary: usize,
-        set: bool,
-        varying: u128,
-        required: Requirement,
-    ) {
-        // Rotation preserves each run's internal order.
-        let boundary = if set {
-            let len = records.len();
-            records.rotate_left(boundary);
-            len - boundary
-        } else {
-            boundary
-        };
-        let candidate = without_top_bit(varying);
-        let len = records.len();
-        if let Some(child) = required.project(0..boundary) {
-            self.sort_child(&mut records[..boundary], candidate, child);
-        }
-        if let Some(child) = required.project(boundary..len) {
-            self.sort_child(&mut records[boundary..], candidate, child);
-        }
-    }
-
-    /// Finishes a child using remaining variation, order and the shared node policy.
-    fn sort_child(&mut self, records: &mut [T], candidate: u128, required: Requirement) {
-        if records.len() < 2 || candidate == 0 {
-            return;
-        }
-        if let Some(varying) =
-            prepare_slice::<false, _, _>(records, candidate, self.extractor, self.tile_len)
+    fn sort_child(&mut self, records: &mut [T], cand: u128, req: usize) {
+        if records.len() >= 2
+            && cand != 0
+            && let Some(v) = prepare_slice::<false, _, _>(records, cand, self.1, self.2)
         {
-            self.sort_node(records, varying, required);
+            self.sort_node(records, v, req);
         }
     }
 
-    /// Routes a slice whose order has already been probed.
-    fn sort_node(&mut self, records: &mut [T], varying: u128, required: Requirement) {
-        let len = records.len();
-        if len < 2 || varying == 0 {
+    fn sort_node(&mut self, records: &mut [T], varying: u128, req: usize) {
+        if records.len() < 2 || varying == 0 {
             return;
         }
-        if len <= self.tile_len {
-            self.scratch
-                .tile
-                .sort::<E>(records, varying, self.extractor);
-            return;
+        if records.len() <= self.2 {
+            return self.0.tile.sort::<E>(records, varying, self.1);
         }
-        if let Some(order) =
-            spans::SourceOrder::for_node(records, varying, required, self.extractor, size_of::<T>())
+        let (low, span) = (varying.trailing_zeros() as usize, bit_len(varying));
+        if (req == ALL || span - low <= SPLIT_BITS)
+            && key::try_count_window::<T, E>(records, low, span - low, false)
         {
-            order.apply(records);
             return;
         }
-        let plan = plan_node(records, varying, self.tile_len, 1, self.extractor);
-        self.execute_node(records, varying, plan, required);
+        if let Some(ord) =
+            spans::SourceOrder::for_node(records, varying, req, self.1, size_of::<T>())
+        {
+            return ord.apply(records);
+        }
+        let plan = plan_node(records, varying, self.2, 1, self.1);
+        self.execute_node(records, varying, plan, req);
     }
 
-    /// Executes an already selected partition; parallel fallbacks do not resample.
     fn execute_node(
         &mut self,
         records: &mut [T],
         varying: u128,
         plan: NodePlan<E::Value>,
-        required: Requirement,
+        req: usize,
     ) {
-        let (ends, split) = match plan {
-            NodePlan::Runs { boundary, set } => {
-                self.split_ordered(records, boundary, set, varying, required);
-                return;
-            }
-            NodePlan::Equal(equal) => {
-                let rank = Rank::new(&mut *self.extractor, equal, varying);
-                let split = Split::equality(&rank, varying);
-                let ends = split.partition(
-                    records,
-                    rank,
-                    |rank| &mut *rank.extractor,
-                    self.scratch,
-                    self.tile_len,
-                    required,
-                );
-                (ends, split)
-            }
-            NodePlan::Digit(digit) => {
-                let split = Split::digit::<E::Value>(digit, varying);
-                // A digit covering all remaining variation leaves constant buckets;
-                // interchangeable records can be counted instead of moved.
-                if split.candidate == 0
-                    && key::try_count_window::<T, E>(records, digit.shift, digit.width, false)
-                {
-                    return;
+        let split = match plan.into_split(varying) {
+            Err((mut boundary, set)) => {
+                if set {
+                    records.rotate_left(boundary);
+                    boundary = records.len() - boundary;
                 }
-                let ends = split.partition(
-                    records,
-                    KeyDigit::new(&mut *self.extractor, digit.shift),
-                    |digit| &mut *digit.extractor,
-                    self.scratch,
-                    self.tile_len,
-                    required,
-                );
-                (ends, split)
-            }
-            NodePlan::Packed(runs) => {
-                self.execute_packed_node(records, varying, runs, required);
+                let (cand, len) = (varying & !(1 << (bit_len(varying) - 1)), records.len());
+                if let Some(c) = project(req, 0..boundary) {
+                    self.sort_child(&mut records[..boundary], cand, c);
+                }
+                if let Some(c) = project(req, boundary..len) {
+                    self.sort_child(&mut records[boundary..], cand, c);
+                }
                 return;
+            }
+            Ok(s) => s,
+        };
+        let (tile, blk, tile_len) = (&mut self.0.tile, &mut self.0.block, self.2);
+        let mut fin = |b, r, ch: &mut [T], e: &mut E| {
+            if ch.len() <= tile_len && split.finished != Some(b) && project(req, r).is_some() {
+                tile.finish_child(ch, split.candidate, e);
             }
         };
-        self.refine_children(records, &ends, split, required);
-    }
-
-    /// Cold two-run packed node partition kept out of the contiguous node path.
-    #[cold]
-    #[inline(never)]
-    fn execute_packed_node(
-        &mut self,
-        records: &mut [T],
-        varying: u128,
-        runs: PackedRuns,
-        required: Requirement,
-    ) {
-        let split = Split::packed(runs, varying);
-        let ends = split.partition(
-            records,
-            KeyRuns::new(&mut *self.extractor, runs),
-            |runs| &mut *runs.extractor,
-            self.scratch,
-            self.tile_len,
-            required,
-        );
-        self.refine_children(records, &ends, split, required);
-    }
-
-    #[inline]
-    fn refine_children(
-        &mut self,
-        records: &mut [T],
-        ends: &[usize],
-        split: Split,
-        required: Requirement,
-    ) {
+        macro_rules! run {
+            ($c:expr) => {
+                block::partition(records, split.radix, $c, blk, &mut |b, rg, ch, c| {
+                    fin(b, rg, ch, c.0)
+                })
+            };
+        }
+        let ends = match split.kind {
+            SplitKind::Equal(r) => run!(KeyRank(&mut *self.1, r)),
+            SplitKind::Digit(sh) => run!(KeyDigit(&mut *self.1, sh)),
+            SplitKind::Packed(p) => run!(KeyRuns(&mut *self.1, p)),
+        };
         let mut start = 0;
         for (bucket, &end) in ends.iter().enumerate() {
-            if end - start > self.tile_len
+            if end - start > self.2
                 && split.finished != Some(bucket)
-                && let Some(child) = required.project(start..end)
+                && let Some(child) = project(req, start..end)
             {
                 self.sort_child(&mut records[start..end], split.candidate, child);
             }
             start = end;
+        }
+    }
+}
+
+impl<E: Extract<usize>> Sorter<'_, usize, E> {
+    pub(super) fn refine_ties(&mut self, words: &mut [usize], bits: usize, rem: u128) {
+        let mask = (1usize << bits) - 1;
+        if rem == 0 {
+            return words.iter_mut().for_each(|w| *w &= mask);
+        }
+        let mut i = 0;
+        while i < words.len() {
+            let (p, s) = (words[i] >> bits, i);
+            words[i] &= mask;
+            i += 1;
+            while i < words.len() && words[i] >> bits == p {
+                words[i] &= mask;
+                i += 1;
+            }
+            if i - s >= 2 {
+                self.sort_child(&mut words[s..i], rem, ALL);
+            }
         }
     }
 }
@@ -699,8 +659,6 @@ mod tests {
             let mut values = records();
             let tile_bytes = core::mem::size_of_val(&values) / 2;
             let peer = if rank == 0 { 1 } else { 2 };
-            // The boundary probe stops at the opposite end. Only the winner
-            // scan reaches the peer next to the displaced endpoint.
             let panic = catch_unwind(AssertUnwindSafe(|| {
                 refine_with_tile_bytes(
                     &mut values,
@@ -711,7 +669,7 @@ mod tests {
                         }
                         key.get()
                     }),
-                    Requirement::Nth(rank),
+                    rank,
                     tile_bytes,
                 );
             }))
@@ -730,12 +688,10 @@ mod tests {
                     edits[*id] += 1;
                     key.replace(key.get() + 1)
                 }),
-                Requirement::Nth(rank),
+                rank,
                 tile_bytes,
             );
             values.sort_by_key(|r| r.0);
-            // The opposite endpoint is read by both the boundary probe and
-            // the winner scan and returns a different key the second time.
             assert!(edits[3 - rank] >= 2);
             assert_eq!(
                 values.map(|(id, key)| (id, key.get())),
@@ -757,10 +713,10 @@ mod tests {
                     .collect();
                 let expected = if records.windows(2).all(|pair| pair[0] <= pair[1]) {
                     Order::Ascending
+                } else if records.windows(2).all(|pair| pair[0] > pair[1]) {
+                    Order::DescendingStrict
                 } else if records.windows(2).all(|pair| pair[0] >= pair[1]) {
-                    Order::Descending {
-                        strict: records.windows(2).all(|pair| pair[0] > pair[1]),
-                    }
+                    Order::DescendingTies
                 } else {
                     Order::Unsorted
                 };
@@ -778,14 +734,8 @@ mod tests {
 
     #[test]
     fn confirm_order_finds_unsampled_inversion() {
-        let len = if cfg!(miri) {
-            130
-        } else {
-            ORDER_SAMPLE_MIN_LEN
-        };
+        let len = if cfg!(miri) { 130 } else { 8192 };
         let mut values: Vec<_> = (0..len as u64).collect();
-        // At the sampling threshold, pairs end at multiples of 128. The
-        // swap sits between two pairs. Miri uses direct confirmation.
         let index = len / 2 + 1;
         values.swap(index, index + 1);
         assert!(confirm_order(&values, &mut Direct) == Order::Unsorted);
@@ -796,23 +746,19 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "sampling adds no distinct ownership boundary")]
     fn child_flat_sample_does_not_certify_order() {
-        let mut records = alloc::vec![0u64; 3 * ORDER_SAMPLE_MIN_LEN];
-        // Index four belongs to neither sampled pair at this stride.
+        let mut records = alloc::vec![0u64; 3 * 8192];
         records[4] = 1;
         let mut expected = records.clone();
         expected.sort();
         let mut scratch = Workspace::new();
-        Sorter {
-            scratch: &mut scratch,
-            extractor: &mut Direct,
-            tile_len: tile_capacity::<u64>(TILE_BYTES),
-        }
-        .sort_child(&mut records, u64::MAX as u128, Requirement::All);
+        Sorter(&mut scratch, &mut Direct, tile_capacity::<u64>(TILE_BYTES)).sort_child(
+            &mut records,
+            u64::MAX as u128,
+            ALL,
+        );
         assert_eq!(records, expected);
     }
 
-    // Tiny tiles exercise block materialization and cache-hot callbacks under
-    // Miri without requiring thousands of large records.
     #[test]
     fn key_panic_keeps_borrowed_records() {
         let len = if cfg!(miri) { 65 } else { 513 };
@@ -872,7 +818,10 @@ mod tests {
 
     #[test]
     fn variation_stays_within_candidate() {
-        assert_eq!(Direct.scan_varying_bits(&[0u64, u64::MAX], 0xff), 0xff);
+        assert_eq!(
+            order::scan_varying_bits(&[0u64, u64::MAX], 0xff, &mut Direct),
+            0xff
+        );
     }
 
     #[test]
@@ -885,38 +834,36 @@ mod tests {
                     .iter()
                     .fold(0, |bits, key| bits | (key ^ records[0]));
                 assert_eq!(
-                    Direct.scan_varying_bits(&records, candidate),
+                    order::scan_varying_bits(&records, candidate, &mut Direct),
                     expected & candidate
                 );
             }
             let narrow = alloc::vec![17u8; len];
-            assert_eq!(Direct.scan_varying_bits(&narrow, u8::MAX as u128), 0);
+            assert_eq!(
+                order::scan_varying_bits(&narrow, u8::MAX as u128, &mut Direct),
+                0
+            );
         }
     }
 
-    /// Places a new, smaller key on exactly the records each node samples, so
-    /// an equality split peels only its sampled records and leaves every
-    /// other record in one outer band. Equality splits that keep the top
-    /// varying bit nest once per peel: quadratic work and linear depth.
     #[test]
     fn peeled_equality_chains_stay_shallow() {
         const TILE_BYTES: usize = 128;
         let levels = if cfg!(miri) { 4 } else { 200 };
         let min_sampled = 4 * tile_capacity::<u64>(TILE_BYTES);
-        let len = min_sampled + levels * plan::KEY_SAMPLE_LEN;
+        let len = min_sampled + levels * KEY_SAMPLE_LEN;
         let mut remaining: Vec<usize> = (0..len).collect();
         let mut keys = alloc::vec![0u64; len];
         let mut pivot = u64::MAX;
-        while remaining.len() >= min_sampled + plan::KEY_SAMPLE_LEN {
-            let sampled: Vec<_> = (0..plan::KEY_SAMPLE_LEN)
-                .map(|stratum| plan::sample_index(remaining.len(), stratum))
+        while remaining.len() >= min_sampled + KEY_SAMPLE_LEN {
+            let sampled: Vec<_> = (0..KEY_SAMPLE_LEN)
+                .map(|stratum| sample_index(remaining.len(), stratum))
                 .collect();
             for &index in sampled.iter().rev() {
                 keys[remaining.remove(index)] = pivot;
             }
             pivot -= 1;
         }
-        // Unordered keys below every pivot keep their band unordered.
         for (index, &slot) in remaining.iter().enumerate() {
             keys[slot] = (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 8;
         }
@@ -936,8 +883,6 @@ mod tests {
                 .windows(2)
                 .all(|pair| pair[0].1 < pair[1].1 || pair[0].0 < pair[1].0)
         );
-        // Each node level reads a key a few times per record; the bound
-        // depends on key width, not on the number of peels.
         assert!(calls < 64 * len, "{calls} key calls for {len} records");
     }
 
@@ -955,30 +900,24 @@ mod tests {
                 if planning.get() {
                     return pivot;
                 }
-                // Every record first enters the same outer band. Later keys
-                // differ only in the bit the equality split consumed, so
-                // continued sorting must leave their original order intact.
                 record.value.replace((record.id as u16 % 2) << 8)
             });
             let tile_len = tile_capacity::<Tracked<Cell<u16>>>(128);
-            // Select the real equality plan, then change keys at its execution
-            // boundary. No fixture needs to count probes, samples or scans.
             let plan = plan_node(&records, 0x1ff, tile_len, 1, &mut extractor);
             assert!(matches!(plan, NodePlan::Equal(equal) if equal == pivot));
             planning.set(false);
-            Sorter::<_, _> {
-                scratch: &mut scratch,
-                extractor: &mut extractor,
-                tile_len,
-            }
-            .execute_node(&mut records, 0x1ff, plan, Requirement::All);
+            Sorter(&mut scratch, &mut extractor, tile_len).execute_node(
+                &mut records,
+                0x1ff,
+                plan,
+                ALL,
+            );
 
             drops.assert_live(&records);
             for (id, record) in records.iter().enumerate() {
                 assert_eq!(record.id, id);
                 assert_eq!(record.value.get(), (id as u16 % 2) << 8);
             }
-            // The owned records remain usable through another public key width.
             crate::sort_by_key(&mut records, |record| (record.id as u128) << 64);
             assert!(
                 records
@@ -992,16 +931,11 @@ mod tests {
 
     #[test]
     fn padded_tuple_key_mask_propagates() {
-        // 72-bit tuple stored in u128: the top 56 bits are guaranteed zero.
-        // Both Direct and ByKey must carry the 72-bit effective mask so root
-        // preparation stops early once all 72 bits vary, while full-width keys
-        // keep every bit.
         type Key = (u64, u8);
         type Extractor = ByKey<fn(&u8) -> Key>;
         let mask = (1u128 << 72) - 1;
         assert_eq!(<Direct as Extract<Key>>::KEY_MASK, mask);
         assert_eq!(<Extractor as Extract<u8>>::KEY_MASK, mask);
-        assert_eq!(<&mut Extractor as Extract<u8>>::KEY_MASK, mask);
         assert_eq!(<Direct as Extract<u64>>::KEY_MASK, u64::MAX as u128);
         assert_eq!(
             <Direct as Extract<core::cmp::Reverse<(u16, u8)>>>::KEY_MASK,
@@ -1029,7 +963,7 @@ mod tests {
                 calls += 1;
                 *k
             });
-            assert_eq!(ext.scan_varying_bits(&keys, mask), mask);
+            assert_eq!(order::scan_varying_bits(&keys, mask, &mut ext), mask);
             assert!(calls < keys.len(), "read all {calls} records");
         }
         assert_early_stop(false, &[true]);

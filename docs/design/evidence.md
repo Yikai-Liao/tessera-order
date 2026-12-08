@@ -191,11 +191,11 @@ Ownership is concentrated rather than proven minimal (paths under `rust/tessera-
 
 | Change | Authority and invariant | Coordinated docs/model edits |
 |---|---|---|
-| Sampling | `refine/plan.rs::KeySample` advises equality/occupancy (never certifies ownership/progress); `refine.rs::probe_order` samples adjacent order. | `explain/routing.md` |
+| Sampling | `refine.rs::KeySample` advises equality/occupancy (never certifies ownership/progress); `refine.rs::probe_order` samples adjacent order. | `explain/routing.md` |
 | Tile capacity | `tile.rs::capacity` and `finishing_capacity` derive counts from byte and `Cursor` budgets. | `explain/tiles.md` (planned via `trace.rs`) |
-| Partition selection | `plan_node` feeds serial `execute_node` and parallel `sort_root`; both classify with `KeyDigit`/`Rank` and `Split::equality`, consuming the top varying bit. | `explain/routing.md`, recovery/inconsistent-key tests |
-| Block layout | `block.rs` owns chains, [block sizing and scratch/free-reserve split](../explain/block-partition.md#choosing-the-block-size), and scatter recovery; `block/finish.rs` owns descriptor costs and one source ledger for serial and parallel completion. | `explain/block-partition.md` (replayed via `trace.rs`) |
-| Task size | `refine/parallel.rs` owns cutoff, shard quota and scratch pool; `block/parallel.rs` clamps shards and runs bucket finishing. Reentrant callbacks forbid assuming one live buffer per worker. | `design/engine.md`, parallel/memory tests |
+| Partition selection | `plan_node` feeds serial `execute_node` and parallel `sort_root`; both classify with `KeyDigit`/`KeyRank`/`KeyRuns` and `Split::finished`, consuming the top varying bit. | `explain/routing.md`, recovery/inconsistent-key tests |
+| Block layout | `block.rs` owns chains, [block sizing and scratch/free-reserve split](../explain/block-partition.md#choosing-the-block-size), scatter recovery, `SyncMode`-parameterized descriptor costs and one source ledger for serial and parallel completion. | `explain/block-partition.md` (replayed via `trace.rs`) |
+| Task size | `refine/parallel.rs` owns cutoff, shard quota and scratch pool; `block::partition_parallel` clamps shards and runs bucket finishing. Reentrant callbacks forbid assuming one live buffer per worker. | `design/engine.md`, parallel/memory tests |
 
 <a id="post-ledger-simplification-proposal"></a>
 <a id="post-ledger-simplification"></a>
@@ -226,7 +226,7 @@ Previously, equality splits left outer bands with all candidate bits, allowing c
 
 #### Reconstruct direct keys from counts
 
-Sealed `RadixKey` encodings are bitwise bijections (preserving NaN payloads, signed zero, `Reverse` and omitted `KeyHalf` halves). `KeyCounts` reconstructs each bucket's key from one encoded key's shared outside bits plus the bucket digit, so parallel counting reduces histograms only ([PR #146](https://github.com/Yikai-Liao/tessera-order/pull/146)). `Extract::DIRECT` couples uncached tile scatter with serial/parallel count-fill eligibility through one sealed unsafe fact, preventing disagreement; widening the existing counting-window width requires a separate budgeted routing experiment (table init, reduction and O(P·2^width) space).
+Sealed `RadixKey` encodings are bitwise bijections (preserving NaN payloads, signed zero, `Reverse` and omitted `KeyHalf` halves). `count_keys` reconstructs each bucket's key from one encoded key's shared outside bits plus the bucket digit, so parallel counting reduces histograms only ([PR #146](https://github.com/Yikai-Liao/tessera-order/pull/146)). `Extract::DIRECT` couples uncached tile scatter with serial/parallel count-fill eligibility through one sealed unsafe fact, covering `1..=8`-bit stack histograms and density-gated `9..=16`-bit windows (`n >= 4,096` with average occupancy `>= 2` serial or `>= 4` parallel records per bucket).
 
 <a id="p5-recursive-parallel-nodes"></a>
 

@@ -6,7 +6,6 @@ use super::*;
 use crate::engine::key::{ByKey, RadixKey};
 use core::cell::Cell;
 
-/// The pivot has its stable identity. The two sides have the correct members.
 pub(super) fn assert_members(actual: &[usize], expected: &[usize], index: usize) {
     assert_eq!(actual[index], expected[index]);
     for range in [0..index, index + 1..expected.len()] {
@@ -22,8 +21,6 @@ fn check_keys<K: RadixKey>(keys: &[K]) {
     let len = keys.len();
     let mut expected: Vec<_> = (0..len).collect();
     expected.sort_by_key(|&id| keys[id].encode());
-    // Under Miri, exercise both ends and an interior rank for every key shape
-    // and tile budget. Native tests also check ranks next to and between them.
     let ranks: &[_] = if cfg!(miri) {
         &[0, len / 2, len - 1]
     } else {
@@ -35,13 +32,11 @@ fn check_keys<K: RadixKey>(keys: &[K]) {
             refine_with_tile_bytes(
                 &mut records,
                 ByKey(|record: &(K, usize)| record.0),
-                Requirement::Nth(index),
+                index,
                 tile_bytes,
             );
             let ids: Vec<_> = records.iter().map(|record| record.1).collect();
             assert_members(&ids, &expected, index);
-            // All equal-key members, including skipped ones, must remain in their
-            // original relative order so later refinement needs no original index.
             records.sort_by_key(|record| record.0.encode());
             assert_eq!(
                 records.iter().map(|record| record.1).collect::<Vec<_>>(),
@@ -108,9 +103,6 @@ fn partial_ranks_match_stable_record_identities() {
 #[test]
 fn skipped_bands_receive_only_parent_classification() {
     let len = if cfg!(miri) { 97 } else { 193 };
-    // Both cache-hot tile finishing and deferred large-child continuation must
-    // prune before key analysis. Execute a real decision to isolate that rule
-    // from root probes and the planner's advisory sampling.
     for tile_len in [2, len / 3 * 2] {
         let mut records: Vec<_> = (0..len)
             .map(|id| {
@@ -130,19 +122,11 @@ fn skipped_bands_receive_only_parent_classification() {
             );
             record.0
         });
-        Sorter::<_, _> {
-            scratch: &mut Workspace::new(),
-            extractor: &mut extractor,
-            tile_len,
-        }
-        .execute_node(
+        Sorter(&mut Workspace::new(), &mut extractor, tile_len).execute_node(
             &mut records,
             u64::MAX as u128,
-            NodePlan::Digit(Digit {
-                shift: 63,
-                width: 1,
-            }),
-            Requirement::Nth(index),
+            NodePlan::Digit(Digit::new(63, 1)),
+            index,
         );
         assert_members(
             &records.iter().map(|record| record.1).collect::<Vec<_>>(),
@@ -178,16 +162,11 @@ fn equality_band_satisfies_rank_without_analysis() {
         );
         record.0
     });
-    Sorter::<_, _> {
-        scratch: &mut Workspace::new(),
-        extractor: &mut extractor,
-        tile_len: 2,
-    }
-    .execute_node(
+    Sorter(&mut Workspace::new(), &mut extractor, 2).execute_node(
         &mut records,
         u64::MAX as u128,
         NodePlan::Equal(equal),
-        Requirement::Nth(middle),
+        middle,
     );
     assert_members(
         &records.iter().map(|record| record.1).collect::<Vec<_>>(),
@@ -217,19 +196,14 @@ fn rotated_runs_project_post_rotation_coordinates() {
             );
             record.0
         });
-        Sorter::<_, _> {
-            scratch: &mut Workspace::new(),
-            extractor: &mut extractor,
-            tile_len: 2,
-        }
-        .execute_node(
+        Sorter(&mut Workspace::new(), &mut extractor, 2).execute_node(
             &mut records,
             u64::MAX as u128,
             NodePlan::Runs {
                 boundary: high_len,
                 set: true,
             },
-            Requirement::Nth(index),
+            index,
         );
         assert_members(
             &records.iter().map(|record| record.1).collect::<Vec<_>>(),
@@ -270,38 +244,28 @@ fn partial_child_failure_restores_records_and_releases_workspace() {
                     }
                     record.value.0
                 });
-                Sorter::<_, _> {
-                    scratch: &mut workspace,
-                    extractor: &mut extractor,
-                    tile_len,
-                }
-                .execute_node(
+                Sorter(&mut workspace, &mut extractor, tile_len).execute_node(
                     &mut records,
                     u64::MAX as u128,
-                    NodePlan::Digit(Digit {
-                        shift: 63,
-                        width: 1,
-                    }),
-                    Requirement::Nth(2),
+                    NodePlan::Digit(Digit::new(63, 1)),
+                    2,
                 );
             });
             assert!(entered.get(), "fixture never reached child analysis");
             assert_eq!(outcome.is_err(), !changing);
             drops.assert_live(&records);
 
-            // No movement state survives return or unwind. Reuse the same
-            // capacity for an independent complete operation on these records.
             let mut expected: Vec<_> = records
                 .iter()
                 .map(|record| (record.value.0, record.id))
                 .collect();
             expected.sort_by_key(|record| record.0);
-            Sorter {
-                scratch: &mut workspace,
-                extractor: &mut ByKey(|record: &Tracked<(u64, Cell<bool>)>| record.value.0),
+            Sorter(
+                &mut workspace,
+                &mut ByKey(|record: &Tracked<(u64, Cell<bool>)>| record.value.0),
                 tile_len,
-            }
-            .sort_child(&mut records, u64::MAX as u128, Requirement::All);
+            )
+            .sort_child(&mut records, u64::MAX as u128, ALL);
             assert_eq!(
                 records
                     .iter()
@@ -353,7 +317,6 @@ fn packed_two_run_node_splits_preserve_order_and_stability() {
         assert_eq!(keyed, expected);
     }
 
-    // Cross-half u128 two-run keys spanning bit 127 and bits 0..40.
     let wide_len = if cfg!(miri) { 96 } else { 10_000 };
     let wide: Vec<(u128, usize)> = (0..wide_len)
         .map(|id| {
@@ -374,7 +337,6 @@ fn packed_two_run_node_splits_preserve_order_and_stability() {
 
     #[cfg(all(feature = "rayon", not(miri)))]
     {
-        // Exceed MIN_PARALLEL_BYTES (1 MiB) so parallel::sort_root executes NodePlan::Packed.
         let par_len = 140_000;
         let par_input: Vec<u64> = (0..par_len)
             .map(|_| (next_u64() & (1 << 63)) | (next_u64() & ((1 << 40) - 1)))

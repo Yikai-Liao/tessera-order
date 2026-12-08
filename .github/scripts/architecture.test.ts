@@ -138,6 +138,9 @@ test("only the engine's top-level Workspace declaration is checked", () => {
     "pub(crate) struct Workspace<T> { block: T }",
     "pub struct r#Workspace<T>(T);",
   ]);
+  rejects(`${engine}/refine.rs`, "engine-boundary", [
+    "pub(crate) struct Workspace<T> { block: T }",
+  ]);
   const local =
     "mod nested { pub(crate) struct Workspace; impl Workspace { pub(crate) fn f() {} } }";
   accepts(`${engine}/refine.rs`, local);

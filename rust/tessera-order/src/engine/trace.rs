@@ -96,17 +96,6 @@ pub(crate) fn emit(event: impl FnOnce() -> Event) {
     let _ = event;
 }
 
-/// Classifies through the figure's closure.
-#[cfg(feature = "trace")]
-struct ByFn<F>(F);
-
-#[cfg(feature = "trace")]
-impl<F: FnMut(&u32) -> usize> crate::engine::block::Classify<u32> for ByFn<F> {
-    fn bucket(&mut self, record: &u32) -> usize {
-        (self.0)(record)
-    }
-}
-
 /// Partitions `keys` stably into the `2^radix` buckets `bucket` assigns, in
 /// blocks of `block_size` keys, and returns every step in order.
 ///
@@ -132,7 +121,7 @@ pub fn partition(
         keys,
         radix,
         block_size,
-        ByFn(bucket),
+        bucket,
         &mut buffers,
         &mut |_, _, _, _| {},
     );
@@ -151,7 +140,7 @@ pub fn top_window(remaining: u128, width: u32) -> Option<(u32, u32, u128)> {
         "window width must be in 1..=128"
     );
     (remaining != 0).then(|| {
-        let (d, window) = crate::engine::tile::plan::top_window(remaining, width as usize);
+        let (d, window) = crate::engine::tile::top_window(remaining, width as usize);
         (d.shift as u32, d.width as u32, window)
     })
 }
@@ -169,27 +158,27 @@ pub fn plan_tile(
     record_bytes: u32,
     simd_msd: bool,
 ) -> (u32, alloc::vec::Vec<[u32; 2]>) {
-    use crate::engine::{portable_simd::SIMD_MIN, thresholds::insertion_limit_bytes, tile::plan};
+    use crate::engine::{portable_simd::SIMD_MIN, thresholds::insertion_limit_bytes, tile};
     assert!((1..=16).contains(&table_width), "table width in 1..=16");
     if varying == 0 {
         return (0, alloc::vec::Vec::new());
     }
     let len = records as usize;
-    let (radix_leaf, digits) = match plan::plan_digits(
+    let (radix_leaf, digits) = match tile::plan_digits(
         varying,
         table_width as usize,
         len,
         simd_msd && len >= SIMD_MIN,
     ) {
-        plan::TilePlan::Msd(d) => (2, alloc::vec![[d.shift as u32, d.width as u32]]),
-        plan::TilePlan::Lsd { digits, passes } => (
+        tile::TilePlan::Msd(d) => (2, alloc::vec![[d.shift as u32, d.width as u32]]),
+        tile::TilePlan::Lsd { digits, passes } => (
             3,
             digits[..passes]
                 .iter()
                 .map(|d| [d.shift as u32, d.width as u32])
                 .collect(),
         ),
-        plan::TilePlan::Insertion => unreachable!(),
+        tile::TilePlan::Insertion => unreachable!(),
     };
     let leaf = if records < 2 {
         0

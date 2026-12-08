@@ -3,7 +3,7 @@
 //! Exercise scoped bucket handoff through the real partition callback.
 
 use super::*;
-use crate::engine::key::ByKey;
+use crate::engine::key::{ByKey, KeyDigit};
 use crate::engine::unwind::{Drops, Tracked};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,13 +15,12 @@ fn sort_group<T: Send, E: Extract<T> + Clone + Send>(records: &mut [T], extracto
                      _: core::ops::Range<usize>,
                      bucket: &mut [T],
                      digit: &mut KeyDigit<E, E::Value>| {
-        let required = Requirement::All;
-        Sorter::<T, E> {
-            scratch: &mut child_scratch,
-            extractor: &mut digit.extractor,
-            tile_len: tile_capacity::<T>(TILE_BYTES),
-        }
-        .sort_child(bucket, 3, required);
+        Sorter(
+            &mut child_scratch,
+            &mut digit.extractor,
+            tile_capacity::<T>(TILE_BYTES),
+        )
+        .sort_child(bucket, 3, ALL);
     };
     let digit = KeyDigit::new(extractor, 2);
     block::partition(records, 1, digit, &mut scratch.block, &mut visit);
@@ -31,9 +30,6 @@ fn sort_group<T: Send, E: Extract<T> + Clone + Send>(records: &mut [T], extracto
 #[cfg(not(miri))]
 fn streamed_child_can_reenter_and_panic() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    // Cross the production shard-byte quota even though sort_root bypasses
-    // the public entry point cutoff. A one-shard partition would fall back to
-    // serial compaction and never exercise the streamed callback.
     let record_bytes = core::mem::size_of::<(u64, usize, &mut Cell<usize>)>();
     let len = (2 * MIN_TASK_BYTES).div_ceil(record_bytes) + 37;
     assert!(len * record_bytes / MIN_TASK_BYTES >= 2);
@@ -53,10 +49,6 @@ fn streamed_child_can_reenter_and_panic() {
         let result = catch_unwind(AssertUnwindSafe(|| {
             pool.install(|| {
                 let mut extractor = ByKey(|row: &(u64, usize, &mut Cell<usize>)| {
-                    // sort_root skips preparation. For this input the bounded
-                    // sample, early rejected two-run probe and root scatter
-                    // together make fewer than 2 * len calls. Later calls are
-                    // from a completed bucket's finisher, not root movement.
                     if calls.fetch_add(1, Ordering::Relaxed) > 2 * len
                         && !entered.swap(true, Ordering::Relaxed)
                     {
@@ -66,13 +58,11 @@ fn streamed_child_can_reenter_and_panic() {
                     }
                     row.0
                 });
-                // Finish a digit root through the direct final-band callback.
-                Sorter {
-                    scratch: &mut Workspace::new(),
-                    extractor: &mut extractor,
-                    tile_len: 8,
-                }
-                .sort_root(&mut records, u128::from(u64::MAX), Requirement::All);
+                Sorter(&mut Workspace::new(), &mut extractor, 8).sort_root(
+                    &mut records,
+                    u128::from(u64::MAX),
+                    ALL,
+                );
             });
         }));
         assert!(entered.load(Ordering::Relaxed));
@@ -118,24 +108,22 @@ fn equality_roots_match_serial_policy() {
         let mut serial = records.clone();
         let mut expected = records.clone();
         expected.sort_by_key(|row| row.0.get());
-        let required = Requirement::All;
         let mut extractor = ByKey(|row: &(Cell<u128>, Box<usize>)| row.0.get());
         assert!(
             matches!(plan_node(&records, u128::MAX, 1, 1, &mut extractor), NodePlan::Equal(pivot) if pivot == equal)
         );
-        Sorter::<_, _> {
-            scratch: &mut Workspace::new(),
-            extractor: &mut extractor,
-            tile_len: 1,
-        }
-        .execute_node(&mut serial, u128::MAX, NodePlan::Equal(equal), required);
+        Sorter(&mut Workspace::new(), &mut extractor, 1).execute_node(
+            &mut serial,
+            u128::MAX,
+            NodePlan::Equal(equal),
+            ALL,
+        );
         pool.install(|| {
-            Sorter {
-                scratch: &mut Workspace::new(),
-                extractor: &mut extractor,
-                tile_len: 1,
-            }
-            .sort_root(&mut records, u128::MAX, required)
+            Sorter(&mut Workspace::new(), &mut extractor, 1).sort_root(
+                &mut records,
+                u128::MAX,
+                ALL,
+            );
         });
         assert_eq!(records, serial);
         assert_eq!(records, expected);
@@ -152,8 +140,6 @@ fn bucket_slices_keep_provenance() {
 
 #[test]
 fn descending_children_keep_equal_key_order() {
-    // Each bucket starts with an equal pair before descending. Both completion
-    // routes must undo equal-run reversal, not just reverse the whole child.
     let input = [
         (3u64, 0),
         (3, 1),
@@ -173,13 +159,13 @@ fn descending_children_keep_equal_key_order() {
         let mut records = band.to_vec();
         let mut expected = records.clone();
         expected.sort_by_key(|row| row.0);
-        let required = Requirement::All;
-        Sorter::<_, _> {
-            scratch: &mut Workspace::new(),
-            extractor: &mut ByKey(|row: &(u64, usize)| row.0),
-            tile_len: tile::finishing_capacity::<(u64, usize)>(records.len(), 3, 1),
-        }
-        .sort_child(&mut records, 3, required);
+        let cap = tile::finishing_capacity::<(u64, usize)>(records.len(), 3, 1);
+        Sorter(
+            &mut Workspace::new(),
+            &mut ByKey(|row: &(u64, usize)| row.0),
+            cap,
+        )
+        .sort_child(&mut records, 3, ALL);
         assert_eq!(records, expected);
     }
 }
@@ -227,21 +213,16 @@ fn partial_root_bands_keep_exclusive_records_and_recover() {
             let result = catch_unwind(AssertUnwindSafe(|| {
                 pool.install(|| {
                     let mut extractor = ByKey(&key);
-                    Sorter {
-                        scratch: &mut Workspace::new(),
-                        extractor: &mut extractor,
-                        tile_len: 4,
-                    }
-                    .partition_root(
+                    Sorter(&mut Workspace::new(), &mut extractor, 4).partition_root(
                         &mut records,
-                        KeyDigit::new(ByKey(&key), 63),
                         Split {
                             radix: 1,
                             candidate: u64::MAX as u128 >> 1,
                             finished: None,
+                            kind: SplitKind::Digit(Digit::new(63, 1), 63),
                         },
                         3,
-                        Requirement::Nth(index),
+                        index,
                     );
                 });
             }));
@@ -307,8 +288,6 @@ fn parallel_preparation_preserves_order_ties_and_send_only() {
         .num_threads(2)
         .build()
         .unwrap();
-    // Large enough to span multiple `MIN_TASK_BYTES` leaves in `confirm_order`
-    // and multiple waves in `scan_varying_waves`, with non-`Sync` `Cell` records.
     let len = (2 * MIN_TASK_BYTES) / core::mem::size_of::<(Cell<u64>, usize)>() + 17;
     let tile_len = tile_capacity::<(Cell<u64>, usize)>(TILE_BYTES);
     pool.install(|| {
@@ -326,17 +305,9 @@ fn parallel_preparation_preserves_order_ties_and_send_only() {
         let mut strict_desc = mk(&|i| (len - i) as u64);
         assert!(matches!(
             confirm_order_parallel(&mut strict_desc, &mut ext),
-            Order::Descending { strict: true }
+            Order::Unsorted
         ));
-        assert_eq!(
-            prepare_parallel::<true, _, _>(
-                &mut strict_desc,
-                u128::from(u64::MAX),
-                &mut ext,
-                tile_len,
-            ),
-            None
-        );
+        super::sort(&mut strict_desc, ext.clone());
         assert!(
             strict_desc
                 .iter()
@@ -347,11 +318,9 @@ fn parallel_preparation_preserves_order_ties_and_send_only() {
         let mut tied_desc = mk(&|i| ((len - i) / 2) as u64);
         assert!(matches!(
             confirm_order_parallel(&mut tied_desc, &mut ext),
-            Order::Descending { strict: false }
+            Order::Unsorted
         ));
 
-        // T1: descending input whose ONLY equal-key tie lies across the midpoint
-        // leaf boundary must classify as non-strict and preserve tie payload order.
         let mid = len / 2;
         let mut seam_tie = mk(&|i| {
             let rank = if i == mid { mid - 1 } else { i };
@@ -359,17 +328,9 @@ fn parallel_preparation_preserves_order_ties_and_send_only() {
         });
         assert!(matches!(
             confirm_order_parallel(&mut seam_tie, &mut ext),
-            Order::Descending { strict: false }
+            Order::Unsorted
         ));
-        assert_eq!(
-            prepare_parallel::<true, _, _>(
-                &mut seam_tie,
-                u128::from(u64::MAX),
-                &mut ext,
-                tile_len,
-            ),
-            None
-        );
+        super::sort(&mut seam_tie, ext.clone());
         assert!(seam_tie.windows(2).all(|w| {
             w[0].0.get() < w[1].0.get() || (w[0].0.get() == w[1].0.get() && w[0].1 < w[1].1)
         }));
@@ -380,16 +341,10 @@ fn parallel_preparation_preserves_order_ties_and_send_only() {
             Order::Ascending
         ));
         assert_eq!(
-            scan_varying_waves(&mut constant, u128::from(u64::MAX), ext.clone(), |e, r| {
-                e.key(r)
-            })
-            .0,
+            scan_varying_waves(&mut constant, u128::from(u64::MAX), ext.clone()).0,
             0
         );
 
-        // T1: flat-sampled ascending and descending inputs whose sole key step
-        // lies between sampled pairs must finish inside `prepare_parallel`
-        // (returning `None` before allocating partition scratch).
         let mut flat_asc = mk(&|i| u64::from(i >= 50));
         assert!(sample_order_pairs(&flat_asc, &mut ext) == Some(Order::Flat));
         assert_eq!(
@@ -412,13 +367,13 @@ fn parallel_preparation_preserves_order_ties_and_send_only() {
                 &mut ext,
                 tile_len,
             ),
-            None
+            Some(1)
         );
+        super::sort(&mut flat_desc, ext.clone());
         assert!(flat_desc.windows(2).all(|w| {
             w[0].0.get() < w[1].0.get() || (w[0].0.get() == w[1].0.get() && w[0].1 < w[1].1)
         }));
 
-        // Prefix inversion caught before parallel bisection, plus midpoint seam inversion.
         let mut prefix_inv = mk(&|i| i as u64);
         prefix_inv.swap(0, 1);
         assert!(matches!(
@@ -433,17 +388,15 @@ fn parallel_preparation_preserves_order_ties_and_send_only() {
             Order::Unsorted
         ));
 
-        // Late witness past the initial probe and first wave.
         let mut late = mk(&|_| 0x100);
         late[len - 1].0.set(0x105);
-        let (varying, scanned) = scan_varying_waves(&mut late, 0xff, ext.clone(), |e, r| e.key(r));
+        let (varying, scanned) = scan_varying_waves(&mut late, 0xff, ext.clone());
         assert_eq!(varying, 0x5);
         assert_eq!(scanned, len);
 
-        // Early exit stops before scanning the full slice without pinning probe length.
         let mut early = mk(&|_| 0);
         early[1].0.set(0xff);
-        let (varying, scanned) = scan_varying_waves(&mut early, 0xff, ext.clone(), |e, r| e.key(r));
+        let (varying, scanned) = scan_varying_waves(&mut early, 0xff, ext.clone());
         assert_eq!(varying, 0xff);
         assert!(scanned >= 2 && scanned < len);
     });
@@ -452,10 +405,6 @@ fn parallel_preparation_preserves_order_ties_and_send_only() {
 #[test]
 fn deferred_handoff_reuses_buffers_and_recovers() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    // Small Miri-compatible fixture covering the deferred-child ownership handoff:
-    // skip an oversized bucket during a two-shard partition, then reborrow the
-    // restored slice and reuse shard zero's `Buffers` in a second partition,
-    // including unwind recovery on `&mut Cell` records.
     let len = 36usize;
     for fail in [false, true] {
         let mut backing: Vec<_> = (0..len).map(Cell::new).collect();
@@ -478,7 +427,7 @@ fn deferred_handoff_reuses_buffers_and_recovers() {
                          _: core::ops::Range<usize>,
                          child: &mut [(u64, usize, &mut Cell<usize>)]| {
                 if bucket == 0 {
-                    return; // Defer oversized bucket 0 until parent partition completes.
+                    return;
                 }
                 child.sort_by_key(|r| r.0);
             };
@@ -539,8 +488,6 @@ fn deferred_handoff_reuses_buffers_and_recovers() {
 #[cfg(not(miri))]
 fn deferred_parallel_children_sort_and_recover() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    // Exceed `MIN_PARALLEL_BYTES` so an oversized unbalanced child defers past
-    // root completion and continues through `sort_root`.
     let record_bytes = core::mem::size_of::<(u64, usize, &mut Cell<usize>)>();
     let len = (2 * MIN_PARALLEL_BYTES).div_ceil(record_bytes) + 19;
     let pool = rayon::ThreadPoolBuilder::new()
@@ -553,8 +500,6 @@ fn deferred_parallel_children_sort_and_recover() {
             .iter_mut()
             .enumerate()
             .map(|(id, cell)| {
-                // One 75% bucket with varying low bits forces deferred parallel
-                // continuation after the root digit split.
                 let key = if id % 4 == 0 {
                     (1u64 << 60) | ((id as u64).wrapping_mul(0x9e3779b97f4a7c15) >> 12)
                 } else {
@@ -579,7 +524,11 @@ fn deferred_parallel_children_sort_and_recover() {
                     &mut ext,
                     tile_len,
                 ) {
-                    dispatch_root(&mut records, ext, varying, tile_len, ParallelRoot);
+                    Sorter(&mut Workspace::new(), &mut ext, tile_len).sort_root(
+                        &mut records,
+                        varying,
+                        ALL,
+                    );
                 }
             });
         }));

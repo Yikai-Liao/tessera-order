@@ -1,44 +1,86 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Bounded tile finishing owns scratch layout, cached classification and restoration.
-//! Callers supply records, remaining variation and an extractor; raw pass pointers
-//! and the live-copy guard never cross this boundary. The private leaf planner
-//! consumes this module's cursor limits without depending on node execution.
+//! Bounded tile planning and finishing: scratch layout, cached classification and restoration.
 
-pub(in crate::engine) mod plan;
-
-use crate::engine::key::{self, Digit, Extract, Unsigned};
-use crate::engine::thresholds::{MAX_CURSOR_BYTES, MAX_TILE_RECORDS, insertion_limit};
+use crate::engine::{
+    key::{self, Digit, Extract, Unsigned},
+    order,
+    thresholds::{MAX_CURSOR_BYTES, MAX_TILE_RECORDS, insertion_limit},
+};
 use alloc::vec::Vec;
-use core::mem::MaybeUninit;
-use plan::{TilePlan, plan_tile};
+use core::{mem::MaybeUninit, ptr};
 
-/// Positions and cached bucket IDs used by tile passes.
 pub(crate) type Cursor = u16;
-
-/// Largest power-of-two table fitting the cursor budget.
-pub(super) const MAX_DIGIT_BUCKETS: usize =
-    1 << (MAX_CURSOR_BYTES / core::mem::size_of::<Cursor>()).ilog2();
-
-/// Converts a byte budget once into the record capacity used by every route.
-/// A tile holds at least one record and all its cursors must fit in Cursor.
-pub(super) fn capacity<T>(tile_bytes: usize) -> usize {
-    (tile_bytes / core::mem::size_of::<T>().max(1)).clamp(1, MAX_TILE_RECORDS)
-}
-
-/// Record-byte budget for finishing a complete parallel child as one tile.
-/// Retains the largest former staged-tile allowance without tying capacity to
-/// record width, root length, fan-out or a movement strategy.
+pub(super) const MAX_DIGIT_BUCKETS: usize = 1 << (MAX_CURSOR_BYTES / size_of::<Cursor>()).ilog2();
+const MAX_TILE_DIGIT_BITS: usize = MAX_DIGIT_BUCKETS.ilog2() as usize;
 #[cfg(feature = "rayon")]
 const FINISH_TILE_BYTES: usize = 1024 * 1024;
 
-/// Enlarges capacity only when the whole child fits both the byte budget and
-/// the cursor representation, and — when finishing chooses an MSD pass — fits
-/// the `2 * MAX_DIGIT_BUCKETS` admission heuristic derived from the maximum
-/// cursor-table size. That cap does not guarantee per-bucket occupancy (sparse
-/// digits may choose a narrower window); it sends oversized MSD children back
-/// to ordinary descendant tiles while keeping flat 1–2 pass LSD children up to
-/// `FINISH_TILE_BYTES`.
+pub(in crate::engine) enum TilePlan {
+    Insertion,
+    Msd(Digit),
+    Lsd { digits: [Digit; 2], passes: usize },
+}
+
+pub(in crate::engine) fn top_window(remaining: u128, width: usize) -> (Digit, u128) {
+    let high = remaining.ilog2() as usize;
+    let window = u128::MAX << (high + 1).saturating_sub(width);
+    let low = (remaining & window).trailing_zeros() as usize;
+    (Digit::new(low, high - low + 1), window)
+}
+
+pub(in crate::engine) fn plan_digits(
+    varying: u128,
+    width: usize,
+    len: usize,
+    simd_msd: bool,
+) -> TilePlan {
+    let (high, window) = top_window(varying, width);
+    let remaining = varying & !window;
+    if remaining == 0 {
+        return TilePlan::Lsd {
+            digits: [high; 2],
+            passes: 1,
+        };
+    }
+    let (low, _) = top_window(remaining, 128);
+    if low.width > width {
+        return TilePlan::Msd(high);
+    }
+    let (mut digits, mut slots) = ([high, low], (1 << high.width) + (1 << low.width));
+    for hw in 1..high.width {
+        let (h, win) = top_window(varying, hw);
+        let (l, _) = top_window(varying & !win, 128);
+        let cost = (1 << h.width) + (1 << l.width);
+        if l.width <= width && cost < slots {
+            (digits, slots) = ([h, l], cost);
+        }
+    }
+    if simd_msd && (1usize << high.width) >= len && slots > (1usize << high.width) {
+        TilePlan::Msd(high)
+    } else {
+        TilePlan::Lsd { digits, passes: 2 }
+    }
+}
+
+#[inline]
+fn plan_tile<T>(len: usize, varying: u128, simd_msd: bool) -> TilePlan {
+    if len <= insertion_limit::<T>() {
+        return TilePlan::Insertion;
+    }
+    let widest = (len.saturating_mul(size_of::<T>()) / size_of::<Cursor>())
+        .max(1)
+        .ilog2() as usize;
+    let width = widest
+        .min(len.max(1).ilog2() as usize + 2)
+        .clamp(6, MAX_TILE_DIGIT_BITS);
+    plan_digits(varying, width, len, simd_msd)
+}
+
+pub(super) fn capacity<T>(tile_bytes: usize) -> usize {
+    (tile_bytes / size_of::<T>().max(1)).clamp(1, MAX_TILE_RECORDS)
+}
+
 #[cfg(feature = "rayon")]
 pub(super) fn finishing_capacity<T>(len: usize, candidate: u128, ordinary: usize) -> usize {
     let fits = len <= capacity::<T>(FINISH_TILE_BYTES)
@@ -48,26 +90,8 @@ pub(super) fn finishing_capacity<T>(len: usize, candidate: u128, ordinary: usize
     if fits { ordinary.max(len) } else { ordinary }
 }
 
-/// Reusable record scratch; each sort restores its complete record set before return.
 pub(super) struct Scratch<T>(Vec<MaybeUninit<T>>);
 
-/// One stable counting pass: histogram, prefix sum, then scatter from `source`
-/// to `destination`. Returns the size of the largest bucket.
-///
-/// Without `E::DIRECT`, the histogram stores each record's bucket and the scatter
-/// reads it back, so a key function that changes its answer cannot send two
-/// records to one slot. Otherwise the scatter recomputes the key.
-///
-/// # Safety
-///
-/// - `0 < len <= Cursor::MAX`.
-/// - `source` holds `len` initialized records; `destination` has `len`
-///   writable slots in a separate allocation.
-/// - `cursor` has `MAX_DIGIT_BUCKETS` writable `Cursor` slots.
-/// - Without `E::DIRECT`, `bucket_ids` has `len` aligned `Cursor` slots
-///   disjoint from both record buffers and the cursor table.
-/// - If `key` panics, `destination` holds a partial copy that must be neither
-///   read nor dropped.
 #[inline]
 unsafe fn counting_pass<T, E: Extract<T>>(
     source: *const T,
@@ -78,248 +102,166 @@ unsafe fn counting_pass<T, E: Extract<T>>(
     bucket_ids: *mut Cursor,
     extractor: &mut E,
 ) -> Cursor {
-    // SAFETY: the caller supplies initialized source records, disjoint writable
-    // output and cursor/cache storage as specified by this function's contract.
+    // SAFETY: caller provides initialized `source`, disjoint `destination`, and valid `cursor`/`bucket_ids`.
     unsafe {
         let mask = digit.mask::<E::Value>();
-        let shift = E::Value::from_usize(digit.shift);
-        let buckets = 1usize << digit.width;
-        for slot in 0..buckets {
-            // SAFETY: the caller guarantees room for `buckets` entries.
-            *cursor.add(slot) = 0;
-        }
-        for index in 0..len {
-            // SAFETY: the caller guarantees `len` initialized records.
-            let key = extractor.key(&*source.add(index));
-            let bucket = ((key & mask) >> shift).to_usize();
-            if E::DIRECT.is_none() {
-                // SAFETY: the caller supplies len aligned Cursor slots.
-                *bucket_ids.add(index) = bucket as Cursor;
+        let (shift, buckets) = (E::Value::from_usize(digit.shift), 1usize << digit.width);
+        ptr::write_bytes(cursor, 0, buckets);
+        for i in 0..len {
+            let b = ((extractor.key(&*source.add(i)) & mask) >> shift).to_usize();
+            if !E::PURE_KEY {
+                *bucket_ids.add(i) = b as Cursor;
             }
-            // SAFETY: the digit mask keeps the index below `buckets`, and no bucket
-            // can hold more than `len <= Cursor::MAX` records.
-            *cursor.add(bucket) += 1;
+            *cursor.add(b) += 1;
         }
-        // SAFETY: the caller guarantees `buckets` writable cursor slots.
-        let starts = core::slice::from_raw_parts_mut(cursor, buckets);
-        let largest = crate::engine::portable_simd::prefix_sum(starts);
-        for index in 0..len {
-            let record = source.add(index);
-            let bucket = if E::DIRECT.is_some() {
-                // Only sealed library encoders use the uncached path; their
-                // classification is deterministic and cannot panic.
-                ((extractor.key(&*record) & mask) >> shift).to_usize()
+        let s = core::slice::from_raw_parts_mut(cursor, buckets);
+        let largest = crate::engine::portable_simd::prefix_sum(s);
+        for i in 0..len {
+            let rec = source.add(i);
+            let b = if E::PURE_KEY {
+                ((extractor.key(&*rec) & mask) >> shift).to_usize()
             } else {
-                // SAFETY: histogram initialized every cached classification before
-                // any record was copied. Scatter runs no user code on this path.
-                *bucket_ids.add(index) as usize
+                *bucket_ids.add(i) as usize
             };
-            let slot = *cursor.add(bucket);
-            *cursor.add(bucket) = slot.wrapping_add(1);
-            // SAFETY: cached classifications or deterministic sealed encoders
-            // give disjoint output intervals that initialize every output slot
-            // strictly below `len`.
-            core::ptr::write(destination.add(slot as usize), core::ptr::read(record));
+            let slot = *cursor.add(b);
+            *cursor.add(b) = slot.wrapping_add(1);
+            ptr::write(destination.add(slot as usize), ptr::read(rec));
         }
         largest
     }
 }
 
 impl<T> Scratch<T> {
-    /// Creates empty storage without allocating.
     pub(super) fn new() -> Self {
         Self(Vec::new())
     }
 
-    /// Stably sorts a cursor-bounded slice, restoring its records on key panic.
-    pub(super) fn sort<E: Extract<T>>(
-        &mut self,
-        records: &mut [T],
-        varying: u128,
-        extractor: &mut E,
-    ) {
+    pub(super) fn sort<E: Extract<T>>(&mut self, records: &mut [T], varying: u128, ext: &mut E) {
         let len = records.len();
-        debug_assert!(len <= MAX_TILE_RECORDS);
         if len < 2 || varying == 0 {
             return;
         }
-        let simd_msd = len >= crate::engine::portable_simd::SIMD_MIN
-            && E::DIRECT.is_some_and(|direct| (direct.can_finish_msd)());
-        match plan_tile::<T>(len, varying, simd_msd) {
-            TilePlan::Insertion => extractor.finish_insertion(records),
-            TilePlan::Msd(digit) => {
-                self.partition_tile::<_>(records, digit, varying, extractor);
-            }
-            TilePlan::Lsd { digits, passes } => {
-                // A terminal digit can count interchangeable keys without scratch.
-                let digit = digits[0];
-                if passes == 1
-                    && key::try_count_window::<T, E>(records, digit.shift, digit.width, false)
-                {
-                    return;
-                }
-                let mut counts = MaybeUninit::<[Cursor; MAX_DIGIT_BUCKETS]>::uninit();
-                self.counting_passes(records, &digits[..passes], &mut counts, extractor);
-            }
+        if len <= insertion_limit::<T>() {
+            return order::finish_insertion(records, ext);
+        }
+        let (low, w) = (varying.trailing_zeros() as usize, key::bit_len(varying));
+        if w - low <= 8 && key::try_count_window::<T, E>(records, low, w - low, false) {
+            return;
+        }
+        match plan_tile::<T>(len, varying, false) {
+            TilePlan::Insertion => order::finish_insertion(records, ext),
+            TilePlan::Msd(digit) => self.partition_tile::<_>(records, digit, varying, ext),
+            TilePlan::Lsd { digits, passes } => self.run_lsd(records, &digits[..passes], ext),
         }
     }
 
-    /// Finishes a cursor-bounded child within `candidate`. Insertion-sized
-    /// children skip the variation scan; node and tile partitions share this rule.
     pub(super) fn finish_child<E: Extract<T>>(
         &mut self,
         records: &mut [T],
         candidate: u128,
-        extractor: &mut E,
+        ext: &mut E,
     ) {
-        debug_assert!(records.len() <= MAX_TILE_RECORDS);
         if candidate == 0 || records.len() < 2 {
             return;
         }
         if records.len() > insertion_limit::<T>() {
-            let varying = extractor.scan_varying_bits(records, candidate);
-            self.sort::<_>(records, varying, extractor);
+            self.sort::<_>(
+                records,
+                order::scan_varying_bits(records, candidate, ext),
+                ext,
+            );
         } else {
-            extractor.finish_insertion(records);
+            order::finish_insertion(records, ext);
         }
     }
 
-    /// Reserves `len` scratch records and, when bucket IDs are cached, `len`
-    /// aligned `Cursor` slots after them.
-    ///
-    /// Returns the scratch records and the ID slots, or a null ID pointer when
-    /// classification is not cached.
     fn reserve_scratch<E: Extract<T>>(&mut self, len: usize) -> (*mut T, *mut Cursor) {
-        // Cached IDs share the record allocation, without another allocation
-        // or zero initialization.
-        if E::DIRECT.is_none() {
-            let bytes = core::mem::size_of::<T>();
-            let extra = (len * core::mem::size_of::<Cursor>() + core::mem::align_of::<Cursor>()
-                - 1)
-            .div_ceil(bytes);
-            let required = len
-                .checked_add(extra)
-                .expect("tile scratch capacity overflow");
-            if self.0.capacity() < required {
-                self.0.reserve_exact(required - self.0.len());
+        if !E::PURE_KEY {
+            let tail =
+                (len * size_of::<Cursor>() + align_of::<Cursor>() - 1).div_ceil(size_of::<T>());
+            let req = len.checked_add(tail).expect("tile scratch overflow");
+            if self.0.capacity() < req {
+                self.0.reserve_exact(req - self.0.len());
             }
         }
         if self.0.len() < len {
             self.0.reserve_exact(len - self.0.len());
-            self.0.resize_with(len, MaybeUninit::<T>::uninit);
+            self.0.resize_with(len, MaybeUninit::uninit);
         }
-        let records = self.0.as_mut_ptr().cast::<T>();
-        let ids = if E::DIRECT.is_none() {
-            // SAFETY: capacity includes len records followed by 2*len+1 bytes.
-            // The allocation includes worst-case alignment padding after records.
+        let base = self.0.as_mut_ptr().cast::<T>();
+        let ids = if !E::PURE_KEY {
+            // SAFETY: capacity holds `len` records plus aligned `Cursor` tail.
             unsafe {
-                let start = records.add(len).cast::<u8>();
-                start
-                    .add(start.align_offset(core::mem::align_of::<Cursor>()))
-                    .cast::<Cursor>()
+                let p = base.add(len).cast::<u8>();
+                p.add(p.align_offset(align_of::<Cursor>())).cast::<Cursor>()
             }
         } else {
-            core::ptr::null_mut()
+            ptr::null_mut()
         };
-        (records, ids)
+        (base, ids)
     }
 
-    /// Runs one stable counting pass per digit, the last digit first, and
-    /// returns the largest bucket of the first digit.
-    ///
-    /// The records end in the tile, also when a key function panics. `cursor`
-    /// then holds each bucket's end for the first digit.
-    // Keep `counting_passes` inlined into its callers so single-pass MSD and
-    // two-pass LSD retain their specialized control flow without extra spills.
-    // Counter and placement evidence: docs/design/evidence.md#landed-with-open-losses.
     #[inline(always)]
     pub(super) fn counting_passes<E: Extract<T>>(
         &mut self,
         records: &mut [T],
         digits: &[Digit],
         cursor: &mut MaybeUninit<[Cursor; MAX_DIGIT_BUCKETS]>,
-        extractor: &mut E,
+        ext: &mut E,
     ) -> Cursor {
         let len = records.len();
-        debug_assert!(len <= MAX_TILE_RECORDS);
-        let (scratch, bucket_ids) = self.reserve_scratch::<E>(len);
-        let cursor = cursor.as_mut_ptr().cast::<Cursor>();
-        let tile = records.as_mut_ptr();
+        let (mut dest, ids) = self.reserve_scratch::<E>(len);
+        let (cur, tile) = (cursor.as_mut_ptr().cast::<Cursor>(), records.as_mut_ptr());
         let mut guard = RestoreTile {
             tile,
             len,
             source: tile,
         };
-        let mut destination = scratch;
         let mut largest = 0;
-        for &digit in digits.iter().rev() {
-            // SAFETY: scratch and tile are disjoint len-slot buffers, and the
-            // guard's source holds the records. Cached IDs use the reserved
-            // scratch tail. Extract guarantees safe
-            // re-evaluation whenever classification caching is disabled.
-            largest = unsafe {
-                counting_pass::<T, E>(
-                    guard.source,
-                    destination,
-                    len,
-                    digit,
-                    cursor,
-                    bucket_ids,
-                    extractor,
-                )
-            };
-            // Only a completed pass makes its output the live record set.
-            core::mem::swap(&mut guard.source, &mut destination);
+        for &d in digits.iter().rev() {
+            // SAFETY: `guard.source` and `dest` are disjoint `len`-record buffers.
+            largest = unsafe { counting_pass::<T, E>(guard.source, dest, len, d, cur, ids, ext) };
+            core::mem::swap(&mut guard.source, &mut dest);
         }
         largest
     }
 
-    /// Partitions a tile through scratch, then finishes each bucket.
+    #[inline(never)]
+    fn run_lsd<E: Extract<T>>(&mut self, records: &mut [T], digits: &[Digit], ext: &mut E) {
+        self.counting_passes(records, digits, &mut MaybeUninit::uninit(), ext);
+    }
+
+    #[inline(never)]
     fn partition_tile<E: Extract<T>>(
         &mut self,
         records: &mut [T],
         digit: Digit,
         varying: u128,
-        extractor: &mut E,
+        ext: &mut E,
     ) {
-        let len = records.len();
         let mut counts = MaybeUninit::<[Cursor; MAX_DIGIT_BUCKETS]>::uninit();
-        let largest = self.counting_passes(records, &[digit], &mut counts, extractor);
-        if largest <= 1
-            || E::DIRECT.is_some_and(|direct| (direct.finish_msd)(records, largest as usize))
-        {
+        let largest = self.counting_passes(records, &[digit], &mut counts, ext) as usize;
+        if largest <= 1 {
             return;
         }
-        // With insertion-sized buckets, whole-tile insertion has the same inversion
-        // count as separate bucket sorts and skips the boundary walk.
-        if largest as usize <= insertion_limit::<T>() {
-            extractor.finish_insertion(records);
-            return;
+        if largest <= insertion_limit::<T>() {
+            return order::finish_insertion(records, ext);
         }
-        // Read boundaries from the completed cursors; recomputing them from keys
-        // measured 48% slower when there was roughly one bucket per record.
-        let candidate = varying & !digit.mask::<E::Value>().to_u128();
-        // SAFETY: a completed pass initialized exactly this cursor prefix.
+        let (candidate, mut start) = (varying & !digit.mask::<E::Value>().to_u128(), 0);
+        // SAFETY: `counting_passes` initialized `1 << digit.width` cursor ends.
         let ends = unsafe {
             core::slice::from_raw_parts(counts.as_ptr().cast::<Cursor>(), 1usize << digit.width)
         };
-        let mut start = 0;
         for &end in ends {
             let end = end as usize;
-            debug_assert!(start <= end && end <= len);
             if end > start + 1 {
-                self.finish_child::<_>(&mut records[start..end], candidate, extractor);
+                self.finish_child::<_>(&mut records[start..end], candidate, ext);
             }
             start = end;
         }
     }
 }
 
-/// Tracks which buffer holds the records of a tile between counting passes.
-///
-/// `source` points at the records written by the last completed pass, either
-/// the tile itself or scratch. On drop, including during a key-function panic,
-/// records in scratch are copied back so the tile again owns all of them.
 struct RestoreTile<T> {
     tile: *mut T,
     len: usize,
@@ -329,11 +271,8 @@ struct RestoreTile<T> {
 impl<T> Drop for RestoreTile<T> {
     fn drop(&mut self) {
         if self.source != self.tile {
-            // SAFETY: source holds initialized records in scratch; tile holds
-            // Copy values or stale non-Copy bytes. The allocations do not overlap.
-            unsafe {
-                core::ptr::copy_nonoverlapping(self.source, self.tile, self.len);
-            }
+            // SAFETY: `source` holds the live records in disjoint scratch.
+            unsafe { ptr::copy_nonoverlapping(self.source, self.tile, self.len) };
         }
     }
 }
@@ -342,6 +281,7 @@ impl<T> Drop for RestoreTile<T> {
 mod tests {
     use super::*;
     use crate::engine::key::ByKey;
+
     #[test]
     #[cfg(feature = "rayon")]
     fn finishing_capacity_bounds_the_whole_child() {
@@ -390,11 +330,7 @@ mod tests {
             let mut expected = records.clone();
             expected.sort();
             let mut scratch = Scratch::new();
-            scratch.sort(
-                &mut records,
-                255,
-                &mut key::KeyHalf::<_, SHIFT>(key::Direct),
-            );
+            scratch.sort(&mut records, mask, &mut key::Direct);
             assert_eq!(records, expected);
             assert!(
                 scratch.0.is_empty(),
@@ -407,16 +343,11 @@ mod tests {
 
     #[test]
     fn changing_keys_finish_tile() {
-        // Keep a late varying witness after 128 constant child-scan keys.
-        // Miri must retain that suffix, not just exceed the insertion leaf.
         let len = if cfg!(miri) { 193 } else { 1000 };
         let mut records: Vec<_> = (0..len).collect();
         let mut scratch = Scratch::new();
         let mut calls = 0;
         let mut changed = false;
-        // Each histogram puts all records in one bucket. The following child
-        // scan reintroduces every bit, including the consumed partition digit.
-        // Tiles do not sample; the 128-key delay tests a late scan witness.
         let constant_calls = 128 + records.len();
         let mut extractor = ByKey(|_: &u64| {
             assert!(calls < 12_000, "tile recursion did not make progress");
@@ -435,13 +366,12 @@ mod tests {
         assert_eq!(records, (0..len).collect::<Vec<_>>());
     }
 
-    /// Narrowing must retain callback caching through both scatter and recovery.
     fn check_narrowed_callback<const SHIFT: usize>() {
         for panic_at in [None, Some(33)] {
             let mut values: Vec<_> = (0..65).collect();
             let mut records: Vec<_> = values.iter_mut().enumerate().collect();
             let mut calls = 0u128;
-            let key = ByKey(|_: &(usize, &mut usize)| {
+            let mut key = ByKey(|_: &(usize, &mut usize)| {
                 calls += 1;
                 assert_ne!(Some(calls), panic_at);
                 calls << SHIFT
@@ -449,9 +379,9 @@ mod tests {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 Scratch::new().partition_tile::<_>(
                     &mut records,
-                    Digit { shift: 0, width: 6 },
-                    63,
-                    &mut crate::engine::key::KeyHalf::<_, SHIFT>(key),
+                    Digit::new(SHIFT, 6),
+                    63u128 << SHIFT,
+                    &mut key,
                 );
             }));
             assert_eq!(result.is_err(), panic_at.is_some());
@@ -476,9 +406,6 @@ mod tests {
     fn cache_tail_after_odd_records() {
         #[derive(Clone, Debug, PartialEq, Eq)]
         struct Odd([u8; 3]);
-        // Alignment after odd-sized records is independent of table width.
-        // Miri keeps the cached scatter and tail padding with a small table;
-        // native tests also initialize and scan the wide cursor prefix.
         let width = if cfg!(miri) { 6 } else { 14 };
         let mask = (1u16 << width) - 1;
         let mut records: Vec<_> = (0..65u16)
@@ -493,7 +420,7 @@ mod tests {
         let mut key = ByKey(|x: &Odd| u16::from_le_bytes([x.0[0], x.0[1]]));
         scratch.partition_tile::<_>(
             &mut records,
-            Digit { shift: 0, width },
+            Digit::new(0, width),
             u128::from(mask),
             &mut key,
         );

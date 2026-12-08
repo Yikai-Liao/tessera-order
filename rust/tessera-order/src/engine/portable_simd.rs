@@ -8,7 +8,6 @@ use fearless_simd::prelude::*;
 use fearless_simd::{Level, Simd, dispatch, u8x16, u16x8};
 
 pub(crate) const SIMD_MIN: usize = 64;
-pub(crate) const SIMD_PAIR_MIN: usize = 32;
 const PEEL: usize = 4;
 const MSD_STREAMS: usize = 4;
 
@@ -16,7 +15,11 @@ const MSD_STREAMS: usize = 4;
 pub trait SimdKey: Copy {
     const SIMD: bool = false;
     type Vec<S: Simd>: SimdInt<S>;
-    fn splat_encoded<S: Simd>(_simd: S, _v: Option<Self>) -> Self::Vec<S> {
+    #[inline(always)]
+    fn lanes<S: Simd>() -> usize {
+        1
+    }
+    fn max_lane<S: Simd>() -> <Self::Vec<S> as SimdBase<S>>::Element {
         unreachable!()
     }
     fn load_encoded<S: Simd>(_simd: S, _slice: &[Self]) -> Self::Vec<S> {
@@ -46,6 +49,7 @@ pub(crate) const fn direct_keys<K: RadixKey>(count: Option<CountFn<K>>) -> Direc
 
 pub(crate) const fn word_keys() -> DirectKeys<usize> {
     DirectKeys {
+        count: None,
         bits: None,
         desc: None,
         ..direct_keys::<usize>(None)
@@ -54,7 +58,7 @@ pub(crate) const fn word_keys() -> DirectKeys<usize> {
 
 #[inline(always)]
 fn msd_supported<S: Simd, K: SimdKey>(simd: S) -> bool {
-    K::SIMD && !simd.level().is_fallback() && K::Vec::<S>::LEN >= 8
+    !simd.level().is_fallback() && K::lanes::<S>() >= 8
 }
 
 #[inline]
@@ -79,14 +83,14 @@ fn finish_msd_simd<K: RadixKey>(keys: &mut [K], largest: usize) -> bool {
 
 #[inline(always)]
 fn finish_msd_with<S: Simd, K: RadixKey>(simd: S, keys: &mut [K], largest: usize) -> bool {
-    let (w, len) = (K::Vec::<S>::LEN, keys.len());
+    let (w, len) = (K::lanes::<S>(), keys.len());
     if !msd_supported::<S, K>(simd) || len < 2 * w || largest > w + 1 {
         return false;
     }
     if largest <= 1 {
         return true;
     }
-    let max_v = K::splat_encoded(simd, None);
+    let max_v = K::Vec::<S>::splat(simd, K::max_lane::<S>());
     let lane0 = K::Vec::<S>::from_fn(simd, |i| <K::Vec<S> as SimdBase<S>>::Element::from(i == 0))
         .simd_ne(<K::Vec<S> as SimdBase<S>>::Element::from(false));
     macro_rules! sort_pair {
@@ -107,10 +111,11 @@ fn finish_msd_with<S: Simd, K: RadixKey>(simd: S, keys: &mut [K], largest: usize
     macro_rules! repair {
         ($win:expr) => {{
             let win = $win;
-            let (lo, hi) = sort_pair!(
+            let (a, b) = (
                 K::load_encoded(simd, &win[..w]),
-                K::load_encoded(simd, &win[w..2 * w])
+                K::load_encoded(simd, &win[w..2 * w]),
             );
+            let (lo, hi) = sort_pair!(a, b);
             K::store_decoded::<S>(lo, &mut win[..w]);
             K::store_decoded::<S>(hi, &mut win[w..2 * w]);
         }};
@@ -219,13 +224,13 @@ fn scan_bits_with<const ANY: bool, S: Simd, K: RadixKey>(
     values: &[K],
     candidate: u128,
 ) -> u128 {
-    let lanes = K::Vec::<S>::LEN;
-    let anchor = K::splat_encoded(simd, Some(values[0]));
+    let lanes = K::lanes::<S>();
+    let anchor = K::load_encoded(simd, &[values[0]; 64][..lanes]);
     let (first, w) = (values[0].encode().to_u128(), size_of::<K>());
     let mut acc = K::Vec::<S>::splat(simd, false.into());
     let (mut tail, mut idx, mut batch) = (0u128, 1, (4 * lanes).max(64));
     loop {
-        let end = (idx + batch).min(values.len());
+        let end = idx + batch.min(values.len() - idx);
         while idx + 4 * lanes <= end {
             let b = &values[idx..idx + 4 * lanes];
             acc |= ((K::load_encoded(simd, &b[..lanes]) ^ anchor)
@@ -275,8 +280,8 @@ fn first_bad_scalar<const OR_EQUAL: bool, K: RadixKey>(values: &[K]) -> Option<u
 
 #[inline(always)]
 fn scan_pairs<const OR_EQUAL: bool, S: Simd, K: RadixKey>(simd: S, values: &[K]) -> Option<usize> {
-    let (lanes, mut base) = (K::Vec::<S>::LEN, 0);
-    if K::SIMD && values.len() >= SIMD_PAIR_MIN && lanes > 1 {
+    let (lanes, mut base) = (K::lanes::<S>(), 0);
+    if values.len() >= SIMD_MIN && lanes > 1 {
         let peel = PEEL.min(values.len() - 1);
         if let Some(i) = first_bad_scalar::<OR_EQUAL, K>(&values[..=peel]) {
             return Some(i);
@@ -320,28 +325,21 @@ fn scan_pairs<const OR_EQUAL: bool, S: Simd, K: RadixKey>(simd: S, values: &[K])
     first_bad_scalar::<OR_EQUAL, K>(&values[base..]).map(|i| base + i)
 }
 
-#[cfg(target_pointer_width = "64")]
-type PtrU = u64;
-#[cfg(target_pointer_width = "64")]
-type PtrI = i64;
-#[cfg(target_pointer_width = "32")]
-type PtrU = u32;
-#[cfg(target_pointer_width = "32")]
-type PtrI = i32;
-
 macro_rules! simd_keys {
     (int: $($ty:ty),+; ptr: $(($ptr:ty, $fixed:ty)),+; flt: $(($f:ty, $u:ty)),+) => {
         $( impl SimdKey for $ty {
             const SIMD: bool = true;
             type Vec<S: Simd> = <Self as SimdIntElement>::Native<S>;
-            #[inline(always)] fn splat_encoded<S: Simd>(simd: S, v: Option<Self>) -> Self::Vec<S> { Self::Vec::<S>::splat(simd, v.unwrap_or(Self::MAX)) }
+            #[inline(always)] fn lanes<S: Simd>() -> usize { Self::Vec::<S>::LEN }
+            #[inline(always)] fn max_lane<S: Simd>() -> Self { Self::MAX }
             #[inline(always)] fn load_encoded<S: Simd>(simd: S, s: &[Self]) -> Self::Vec<S> { Self::Vec::<S>::from_slice(simd, s) }
             #[inline(always)] fn store_decoded<S: Simd>(v: Self::Vec<S>, s: &mut [Self]) { v.store_slice(s); }
         } )+
         $( impl SimdKey for $ptr {
             const SIMD: bool = true;
             type Vec<S: Simd> = <$fixed as SimdKey>::Vec<S>;
-            #[inline(always)] fn splat_encoded<S: Simd>(simd: S, v: Option<Self>) -> Self::Vec<S> { <$fixed as SimdKey>::splat_encoded(simd, v.map(|x| x as $fixed)) }
+            #[inline(always)] fn lanes<S: Simd>() -> usize { <$fixed as SimdKey>::lanes::<S>() }
+            #[inline(always)] fn max_lane<S: Simd>() -> $fixed { <$fixed as SimdKey>::max_lane::<S>() }
             // SAFETY: pointer-sized integers share `$fixed`'s exact layout and validity.
             #[inline(always)] fn load_encoded<S: Simd>(simd: S, s: &[Self]) -> Self::Vec<S> { <$fixed as SimdKey>::load_encoded(simd, unsafe { core::slice::from_raw_parts(s.as_ptr().cast(), s.len()) }) }
             // SAFETY: pointer-sized integers share `$fixed`'s exact layout and validity.
@@ -350,7 +348,8 @@ macro_rules! simd_keys {
         $( impl SimdKey for $f {
             const SIMD: bool = true;
             type Vec<S: Simd> = <<Self as SimdFloatElement>::Native<S> as SimdFloat<S>>::Bits;
-            #[inline(always)] fn splat_encoded<S: Simd>(simd: S, v: Option<Self>) -> Self::Vec<S> { Self::Vec::<S>::splat(simd, v.map_or(<$u>::MAX, RadixKey::encode)) }
+            #[inline(always)] fn lanes<S: Simd>() -> usize { <Self as SimdFloatElement>::Native::<S>::LEN }
+            #[inline(always)] fn max_lane<S: Simd>() -> $u { <$u>::MAX }
             #[inline(always)] fn load_encoded<S: Simd>(simd: S, s: &[Self]) -> Self::Vec<S> {
                 let (sign, zero): (Self::Vec<S>, Self::Vec<S>) = (((1 as $u) << (<$u>::BITS - 1)).simd_into(simd), (0 as $u).simd_into(simd));
                 let bits = <Self as SimdFloatElement>::Native::<S>::from_slice(simd, s).to_bits();
@@ -364,8 +363,10 @@ macro_rules! simd_keys {
         } )+
     };
 }
-simd_keys!(int: u8, u16, u32, u64, i8, i16, i32, i64; ptr: (usize, PtrU), (isize, PtrI); flt: (f32, u32), (f64, u64));
-
+#[cfg(target_pointer_width = "64")]
+simd_keys!(int: u8, u16, u32, u64, i8, i16, i32, i64; ptr: (usize, u64), (isize, i64); flt: (f32, u32), (f64, u64));
+#[cfg(target_pointer_width = "32")]
+simd_keys!(int: u8, u16, u32, u64, i8, i16, i32, i64; ptr: (usize, u32), (isize, i32); flt: (f32, u32), (f64, u64));
 impl<const N: usize> SimdKey for [u8; N] {
     type Vec<S: Simd> = S::u64s;
 }
@@ -373,25 +374,24 @@ impl<K: RadixKey> SimdKey for core::cmp::Reverse<K> {
     const SIMD: bool = K::SIMD;
     type Vec<S: Simd> = K::Vec<S>;
     #[inline(always)]
-    fn splat_encoded<S: Simd>(simd: S, v: Option<Self>) -> Self::Vec<S> {
-        v.map_or_else(
-            || K::splat_encoded(simd, None),
-            |x| !K::splat_encoded(simd, Some(x.0)),
-        )
+    fn lanes<S: Simd>() -> usize {
+        K::lanes::<S>()
+    }
+    #[inline(always)]
+    fn max_lane<S: Simd>() -> <Self::Vec<S> as SimdBase<S>>::Element {
+        K::max_lane::<S>()
     }
     #[inline(always)]
     fn load_encoded<S: Simd>(simd: S, s: &[Self]) -> Self::Vec<S> {
         // SAFETY: `Reverse<K>` is `#[repr(transparent)]` over `K`.
-        !K::load_encoded(simd, unsafe {
-            core::slice::from_raw_parts(s.as_ptr().cast(), s.len())
-        })
+        let raw = unsafe { core::slice::from_raw_parts(s.as_ptr().cast(), s.len()) };
+        !K::load_encoded(simd, raw)
     }
     #[inline(always)]
     fn store_decoded<S: Simd>(v: Self::Vec<S>, s: &mut [Self]) {
         // SAFETY: `Reverse<K>` is `#[repr(transparent)]` over `K`.
-        K::store_decoded::<S>(!v, unsafe {
-            core::slice::from_raw_parts_mut(s.as_mut_ptr().cast(), s.len())
-        });
+        let raw = unsafe { core::slice::from_raw_parts_mut(s.as_mut_ptr().cast(), s.len()) };
+        K::store_decoded::<S>(!v, raw);
     }
 }
 
@@ -561,7 +561,7 @@ mod tests {
         ))]
         {
             fn lanes<S: Simd, K: SimdKey>(_: S) -> usize {
-                if K::SIMD { K::Vec::<S>::LEN } else { 1 }
+                K::lanes::<S>()
             }
             for level in test_levels() {
                 dispatch!(level, simd => {
@@ -799,7 +799,7 @@ mod tests {
     fn msd_info<K: SimdKey>(level: Level) -> (usize, bool) {
         dispatch!(level, simd => {
             fn info<S: Simd, K: SimdKey>(simd: S) -> (usize, bool) {
-                (if K::SIMD { K::Vec::<S>::LEN } else { 1 }, msd_supported::<S, K>(simd))
+                (K::lanes::<S>(), msd_supported::<S, K>(simd))
             }
             info::<_, K>(simd)
         })

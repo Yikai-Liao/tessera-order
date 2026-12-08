@@ -4,13 +4,13 @@
 
 use crate::engine::{
     key::{DirectKeys, Extract, Unsigned},
-    portable_simd::{SIMD_MIN, SIMD_PAIR_MIN},
+    portable_simd::SIMD_MIN,
 };
 use core::mem::ManuallyDrop;
 
 #[inline(always)]
-fn direct<T, E: Extract<T>>(r: &[T], min: usize) -> Option<DirectKeys<T>> {
-    E::DIRECT.filter(|_| r.len() >= min)
+fn direct<T, E: Extract<T>>(r: &[T]) -> Option<DirectKeys<T>> {
+    E::DIRECT.filter(|_| r.len() >= SIMD_MIN)
 }
 
 #[inline]
@@ -26,7 +26,7 @@ pub(crate) fn by_key<T, E: Extract<T>>(records: &[T], extractor: &mut E) -> Opti
 
 #[inline]
 pub(crate) fn first_inversion<T, E: Extract<T>>(r: &[T], e: &mut E) -> Option<usize> {
-    direct::<T, E>(r, SIMD_MIN)
+    direct::<T, E>(r)
         .and_then(|d| d.inv)
         .map_or_else(|| by_key(r, e), |f| f(r))
 }
@@ -35,7 +35,7 @@ pub(crate) fn scan_varying_bits<T, E: Extract<T>>(r: &[T], candidate: u128, e: &
     if candidate == 0 || r.len() < 2 {
         return 0;
     }
-    if let Some(f) = direct::<T, E>(r, SIMD_MIN).and_then(|d| d.bits) {
+    if let Some(f) = direct::<T, E>(r).and_then(|d| d.bits) {
         return f(r, candidate, false);
     }
     let first = e.key(&r[0]);
@@ -70,12 +70,15 @@ impl<T> Drop for Hole<T> {
 
 #[inline]
 pub(crate) fn finish_insertion<T, E: Extract<T>>(r: &mut [T], e: &mut E) {
-    let _ = insertion_sort(r, usize::MAX, e);
+    let _ = match direct::<T, E>(r).and_then(|d| d.ins) {
+        Some(f) => f(r, usize::MAX),
+        None => insertion_loop(r, usize::MAX, e, by_key),
+    };
 }
 
 #[inline]
 pub(crate) fn insertion_sort<T, E: Extract<T>>(r: &mut [T], b: usize, e: &mut E) -> Option<usize> {
-    match direct::<T, E>(r, SIMD_MIN).and_then(|d| d.ins) {
+    match direct::<T, E>(r).and_then(|d| d.ins) {
         Some(f) => f(r, b),
         None => insertion_loop(r, b, e, by_key),
     }
@@ -103,12 +106,11 @@ pub(crate) fn insertion_loop<T, E: Extract<T>>(
         if swaps > budget {
             return None;
         }
-        let key = extractor.key(&hole.value);
         while hole.dest > base {
             // SAFETY: `base <= hole.dest - 1` is initialized and distinct from `hole.dest`.
             let prev = unsafe { hole.dest.sub(1) };
             // SAFETY: `prev` is initialized and distinct from `hole.dest`.
-            if unsafe { extractor.key(&*prev) } <= key {
+            if unsafe { extractor.key(&*prev) } <= extractor.key(&hole.value) {
                 break;
             }
             // SAFETY: shifts `prev` right into `hole.dest`, moving the hole to `prev`.
@@ -129,7 +131,7 @@ pub(crate) fn insertion_loop<T, E: Extract<T>>(
 
 #[inline]
 pub(crate) fn confirm_ascending<T, E: Extract<T>>(r: &[T], e: &mut E, mut prev: E::Value) -> bool {
-    if let Some(f) = direct::<T, E>(r, SIMD_PAIR_MIN).and_then(|d| d.inv) {
+    if let Some(f) = direct::<T, E>(r).and_then(|d| d.inv) {
         return prev <= e.key(&r[0]) && f(r).is_none();
     }
     let (chunks, tail) = r.as_chunks::<4>();
@@ -158,7 +160,7 @@ pub(crate) fn confirm_descending<T, E: Extract<T>>(
     mut prev: E::Value,
     mut strict: bool,
 ) -> Option<bool> {
-    if let Some(f) = direct::<T, E>(r, SIMD_PAIR_MIN).and_then(|d| d.desc) {
+    if let Some(f) = direct::<T, E>(r).and_then(|d| d.desc) {
         let k0 = e.key(&r[0]);
         return (prev >= k0).then(|| f(r, strict && prev != k0))?;
     }
@@ -185,17 +187,18 @@ pub(crate) fn confirm_descending<T, E: Extract<T>>(
 
 #[inline]
 pub(crate) fn confirm_equal<T, E: Extract<T>>(r: &[T], e: &mut E, anchor: E::Value) -> bool {
-    if let Some(f) = direct::<T, E>(r, SIMD_MIN).and_then(|d| d.bits) {
+    if let Some(f) = direct::<T, E>(r).and_then(|d| d.bits) {
         return e.key(&r[0]) == anchor && f(r, E::KEY_MASK, true) == 0;
     }
-    let (chunks, tail) = r.as_chunks::<4>();
-    chunks.iter().all(|c| {
-        let mut ok = true;
-        for rec in c {
-            ok &= e.key(rec) == anchor;
+    r.chunks(64).all(|block| {
+        let (mut u, mut inter) = (anchor, anchor);
+        for rec in block {
+            let k = e.key(rec);
+            u |= k;
+            inter = inter & k;
         }
-        ok
-    }) && tail.iter().all(|rec| e.key(rec) == anchor)
+        u == inter
+    })
 }
 
 #[cfg(test)]

@@ -56,22 +56,15 @@ impl<T> Workspace<T> {
     }
 }
 
-pub(crate) const MAX_PARTITION_BUCKETS: usize = 1 << block::MAX_RADIX_BITS;
+pub(crate) const MAX_PARTITION_BUCKETS: usize = 1 << MAX_SPLIT_BITS;
 
-pub(crate) fn distribute<T, K: RadixKey, F: FnMut(&T) -> K>(
-    v: &mut [T],
-    s: usize,
-    w: usize,
-    mut f: F,
-) {
-    assert!((1..=MAX_PARTITION_BUCKETS.ilog2() as usize).contains(&w));
-    let mut ws = Workspace::new();
+pub(crate) fn distribute<T, K: RadixKey, F: FnMut(&T) -> K>(v: &mut [T], s: usize, w: usize, f: F) {
+    assert!((1..=MAX_SPLIT_BITS).contains(&w));
     if v.len() <= tile_capacity::<T>(TILE_BYTES) {
-        ws.tile.lsd_passes(v, &[Digit::new(s, w)], &mut ByKey(f));
+        tile::Scratch::new().lsd_passes(v, &[Digit::new(s, w)], &mut ByKey(f));
     } else {
-        let k = K::Encoded::from_usize(s);
-        let mut cls = move |r: &T| (f(r).encode() >> k).to_usize();
-        block::partition(v, w, &mut cls, &mut ws.block, &mut |_, _, _, _| {});
+        let cls = KeyDigit(ByKey(f), K::Encoded::from_usize(s));
+        block::partition(v, w, cls, &mut block::Buffers::new(), &mut |_, _, _, _| {});
     }
 }
 
@@ -84,25 +77,24 @@ fn sample_index(len: usize, stratum: usize) -> usize {
 struct KeySample<V>([V; KEY_SAMPLE_LEN], usize);
 
 impl<V: Unsigned> KeySample<V> {
-    fn collect<T, E: Extract<T, Value = V>>(records: &[T], extractor: &mut E) -> Self {
+    fn collect<T, E: Extract<T, Value = V>>(records: &[T], ext: &mut E) -> Self {
         let len = records.len().min(KEY_SAMPLE_LEN);
         let mut keys = [V::from_usize(0); KEY_SAMPLE_LEN];
         for (s, slot) in keys[..len].iter_mut().enumerate() {
-            *slot = extractor.key(&records[sample_index(records.len(), s)]);
+            *slot = ext.key(&records[sample_index(records.len(), s)]);
         }
         keys[..len].sort_unstable();
         Self(keys, len)
     }
     fn mode(&self) -> Option<V> {
-        self.0[..self.1]
+        let r = self.0[..self.1]
             .chunk_by(|a, b| a == b)
-            .max_by_key(|r| r.len())
-            .filter(|r| r.len() * 4 >= self.1)
-            .map(|r| r[0])
+            .max_by_key(|r| r.len())?;
+        (r.len() * 4 >= self.1).then_some(r[0])
     }
-    fn occupancy(&self, mask: V) -> usize {
+    fn occupancy(&self, m: V) -> usize {
         self.0[..self.1]
-            .chunk_by(|a, b| (*a & mask) == (*b & mask))
+            .chunk_by(|a, b| (*a & m) == (*b & m))
             .count()
     }
 }
@@ -112,30 +104,32 @@ impl<V: Unsigned> KeySample<V> {
 fn choose_packed_split<V: Unsigned>(
     len: usize,
     bytes: usize,
-    varying: u128,
+    var: u128,
     init: usize,
     max_r: usize,
     kids: usize,
     sample: &KeySample<V>,
 ) -> Option<PackedRuns> {
-    let mut packed = PackedRuns::from_top_bits(varying, init)?;
-    let (floors, total) = (block::block_floors(bytes), varying.count_ones() as usize);
-    while packed.width() < total && packed.width() + 2 <= max_r {
-        let wider = (packed.width() + 2).min(total);
-        if (1usize << wider).saturating_mul(floors) > 2usize.saturating_mul(len) {
+    let mut p = PackedRuns::from_top_bits(var, init)?;
+    let (cap_b, total) = (
+        len.saturating_mul(2) / block::block_floors(bytes),
+        var.count_ones() as usize,
+    );
+    while p.width() < total && p.width() + 2 <= max_r {
+        let (b, wider) = (1usize << p.width(), (p.width() + 2).min(total));
+        let occ = sample.occupancy(V::from_u128(p.mask()));
+        if (1 << wider) <= cap_b
+            && occ < kids
+            && occ * 4 < b
+            && (b <= 4 * sample.1 || occ * 2 < sample.1)
+            && let Some(next) = PackedRuns::from_top_bits(var, wider)
+        {
+            p = next;
+        } else {
             break;
         }
-        let Some(next) = PackedRuns::from_top_bits(varying, wider) else {
-            break;
-        };
-        let buckets = 1usize << packed.width();
-        let occ = sample.occupancy(V::from_u128(packed.mask()));
-        if occ >= kids || occ * 4 >= buckets || (buckets > 4 * sample.1 && occ * 2 >= sample.1) {
-            break;
-        }
-        packed = next;
     }
-    Some(packed)
+    Some(p)
 }
 
 fn choose_split<V: Unsigned>(
@@ -147,8 +141,8 @@ fn choose_split<V: Unsigned>(
     tile_len: usize,
     sample: &KeySample<V>,
 ) -> NodePlan<V> {
-    let kids = (len / (tile_len.max(64) / 2).max(1)).max(2);
-    let bits = (kids - 1).ilog2() as usize + 1;
+    let kids = (len / (tile_len.max(64) / 2)).max(2);
+    let bits = bit_len((kids - 1) as u128);
     let max_r = (1..=MAX_SPLIT_BITS)
         .rfind(|&r| len <= block::max_pass_records(bytes, 1usize << r, shards))
         .unwrap_or(1);
@@ -159,21 +153,17 @@ fn choose_split<V: Unsigned>(
     };
     let cap = SPLIT_BITS.min(max_r);
     let init = step.clamp(3.min(cap), cap);
-    let top_run = (var << (128 - top)).leading_ones() as usize;
-    if top_run < init
-        && top_run < top
+    if ((var << (128 - top)).leading_ones() as usize) < init.min(top)
         && let Some(p) = choose_packed_split(len, bytes, var, init, max_r, kids, sample)
     {
         return NodePlan::Packed(p);
     }
     let mut w = init.min(top).max(1);
     while w < top && w + 2 <= max_r {
-        let mask = Digit::new(top - w, w).mask::<V>();
-        if (1usize << w) <= 4 * sample.1 && sample.occupancy(mask) * 4 >= 1usize << w {
-            break;
-        }
-        let wider = (w + 2).min(top);
-        if var & (((1u128 << (wider - w)) - 1) << (top - wider)) == 0 {
+        let (b, wider) = (1usize << w, (w + 2).min(top));
+        if var & (((1u128 << (wider - w)) - 1) << (top - wider)) == 0
+            || (b <= 4 * sample.1 && sample.occupancy(Digit::new(top - w, w).mask()) * 4 >= b)
+        {
             break;
         }
         w = wider;
@@ -189,16 +179,16 @@ enum NodePlan<V> {
     Packed(PackedRuns),
 }
 
+#[inline]
 fn complete_split<V>(varying: u128) -> Option<NodePlan<V>> {
     let low = varying.trailing_zeros() as usize;
-    let span = bit_len(varying) - low;
-    if span <= SPLIT_BITS {
-        return Some(NodePlan::Digit(Digit::new(low, span)));
+    if bit_len(varying) - low <= SPLIT_BITS {
+        Some(NodePlan::Digit(Digit::new(low, bit_len(varying) - low)))
+    } else if varying.count_ones() as usize <= SPLIT_BITS {
+        PackedRuns::from_top_bits(varying, SPLIT_BITS).map(NodePlan::Packed)
+    } else {
+        None
     }
-    (varying.count_ones() as usize <= SPLIT_BITS)
-        .then(|| PackedRuns::from_top_bits(varying, SPLIT_BITS))
-        .flatten()
-        .map(NodePlan::Packed)
 }
 
 fn plan_node<T, E: Extract<T>>(
@@ -211,26 +201,24 @@ fn plan_node<T, E: Extract<T>>(
     if let Some(plan) = complete_split(varying) {
         return plan;
     }
-    let sample = (records.len() >= 4 * tile_len).then(|| KeySample::collect(records, ext));
-    if let Some(equal) = sample.as_ref().and_then(KeySample::mode) {
-        return NodePlan::Equal(equal);
+    let n = records.len();
+    let sample = (n >= 4 * tile_len).then(|| KeySample::collect(records, ext));
+    if let Some(eq) = sample.as_ref().and_then(KeySample::mode) {
+        return NodePlan::Equal(eq);
     }
     let top = bit_len(varying);
     let bit = 1u128 << (top - 1);
     let mut holds = records.iter().map(|r| ext.key(r).to_u128() & bit != 0);
-    if let Some(first) = holds.next()
-        && let Some(pos) = holds.position(|h| h != first)
-        && holds.all(|h| h != first)
+    if let Some(set) = holds.next()
+        && let Some(pos) = holds.position(|h| h != set)
+        && holds.all(|h| h != set)
     {
         return NodePlan::Runs {
             boundary: 1 + pos,
-            set: first,
+            set,
         };
     }
-    let (s, n) = (
-        sample.unwrap_or_else(|| KeySample::collect(records, ext)),
-        records.len(),
-    );
+    let s = sample.unwrap_or_else(|| KeySample::collect(records, ext));
     choose_split(n, size_of::<T>(), shards, top, varying, tile_len, &s)
 }
 
@@ -246,25 +234,18 @@ struct Split<V>(usize, u128, Option<usize>, SplitKind<V>);
 
 impl<V: Unsigned> NodePlan<V> {
     fn into_split(self, v: u128) -> Result<Split<V>, (usize, bool)> {
-        match self {
-            Self::Runs { boundary, set } => Err((boundary, set)),
+        Ok(match self {
+            Self::Runs { boundary, set } => return Err((boundary, set)),
             Self::Equal(eq) => {
-                let r = Rank::new(eq, v);
-                Ok(Split(
-                    2,
-                    v & !(1 << (bit_len(v) - 1)),
-                    Some(r.equal_bucket()),
-                    SplitKind::Equal(r),
-                ))
+                let (r, rem) = (Rank::new(eq, v), v & !(1 << (bit_len(v) - 1)));
+                Split(2, rem, Some(r.equal_bucket()), SplitKind::Equal(r))
             }
-            Self::Digit(d) => Ok(Split(
-                d.width,
-                v & !d.mask::<V>().to_u128(),
-                None,
-                SplitKind::Digit(V::from_usize(d.shift)),
-            )),
-            Self::Packed(p) => Ok(Split(p.width(), v & !p.mask(), None, SplitKind::Packed(p))),
-        }
+            Self::Digit(d) => {
+                let rem = v & !d.mask::<V>().to_u128();
+                Split(d.width, rem, None, SplitKind::Digit(V::from_usize(d.shift)))
+            }
+            Self::Packed(p) => Split(p.width(), v & !p.mask(), None, SplitKind::Packed(p)),
+        })
     }
 }
 

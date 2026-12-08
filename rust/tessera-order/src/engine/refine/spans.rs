@@ -319,22 +319,20 @@ impl SourceOrder {
 }
 
 fn place_extreme<T, E: Extract<T>>(s: &mut [T], last: bool, anchor: E::Value, ext: &mut E) -> bool {
-    let (o, end, mut w, mut best, mut peer) = (
-        usize::from(!last),
-        if last { s.len() - 1 } else { 0 },
-        0,
-        None,
-        false,
-    );
-    for (i, r) in (o..).zip(&s[o..s.len() - usize::from(last)]) {
-        let k = ext.key(r);
+    let mut peer = false;
+    let mut key = |i: usize| {
+        let k = ext.key(&s[i]);
         peer |= k == anchor;
-        if best.is_none_or(|b| if last { k >= b } else { k < b }) {
-            (w, best) = (i, Some(k));
-        }
+        k
+    };
+    let w = if last {
+        (0..s.len() - 1).max_by_key(|&i| key(i))
+    } else {
+        (1..s.len()).min_by_key(|&i| key(i))
     }
+    .unwrap();
     if !peer {
-        s.swap(end, w);
+        s.swap(if last { s.len() - 1 } else { 0 }, w);
     } else if last {
         s[w..].rotate_left(1);
     } else {

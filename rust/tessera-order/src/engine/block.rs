@@ -58,12 +58,21 @@ const ORD: [(Ordering, Ordering); 2] = [
     (Ordering::Acquire, Ordering::Release),
 ];
 
-struct OwnerGuard<'a, const PARALLEL: bool>(&'a AtomicU32, u32, u32);
+struct OwnerGuard<'a, const PARALLEL: bool>(&'a AtomicU32, u32);
+impl<const PARALLEL: bool> OwnerGuard<'_, PARALLEL> {
+    #[inline(always)]
+    fn set(&mut self, v: u32) {
+        self.1 = v;
+        if !PARALLEL {
+            self.0.store(v, Ordering::Relaxed);
+        }
+    }
+}
 impl<const PARALLEL: bool> Drop for OwnerGuard<'_, PARALLEL> {
     #[inline(always)]
     fn drop(&mut self) {
-        if PARALLEL || self.1 != self.2 {
-            self.0.store(self.1, ORD[PARALLEL as usize].1);
+        if PARALLEL {
+            self.0.store(self.1, Ordering::Release);
         }
     }
 }
@@ -72,12 +81,12 @@ impl<const PARALLEL: bool> Drop for OwnerGuard<'_, PARALLEL> {
 fn lock_owner<const PARALLEL: bool>(cell: &AtomicU32) -> OwnerGuard<'_, PARALLEL> {
     let mut cur = cell.load(Ordering::Relaxed);
     if !PARALLEL {
-        return OwnerGuard(cell, cur, cur);
+        return OwnerGuard(cell, cur);
     }
     loop {
         if cur != LOCKED {
             match cell.compare_exchange_weak(cur, LOCKED, Ordering::Acquire, Ordering::Relaxed) {
-                Ok(_) => return OwnerGuard(cell, cur, cur),
+                Ok(_) => return OwnerGuard(cell, cur),
                 Err(v) => cur = v,
             }
         } else {
@@ -228,9 +237,9 @@ pub(crate) fn partition_sharded<'r, const PARALLEL: bool, T: Send>(
         first += blocks;
     }
     fn step<'a, 'w, T, F: FnMut(&T) -> usize>(
-        (mut p, c): (Partition<'a, 'w, T>, F),
+        (mut p, mut c): (Partition<'a, 'w, T>, F),
     ) -> Partition<'a, 'w, T> {
-        p.step(c);
+        p.step(&mut c, |f, r| f(r));
         p
     }
     let mut parts: Vec<_> = if PARALLEL {
@@ -243,11 +252,11 @@ pub(crate) fn partition_sharded<'r, const PARALLEL: bool, T: Send>(
     if PARALLEL {
         c.buckets
             .par_iter_mut()
-            .for_each(|b| b.finish(&c.storage, None, visit));
+            .for_each(|b| b.finish(&c.storage, visit));
     } else {
         c.buckets
             .iter_mut()
-            .for_each(|b| b.finish(&c.storage, None, visit));
+            .for_each(|b| b.finish(&c.storage, visit));
     }
     c.buckets.iter().map(|b| b.band.end).collect()
 }
@@ -284,7 +293,7 @@ fn run_oversize<T>(
         }
         let size = block_size(records.len(), size_of::<T>(), 1, buckets);
         let mut sorter = Partition::new(records, buckets, size, buffers);
-        sorter.step(|r: &T| cls(r));
+        sorter.step(cls, |f, r| f(r));
         return complete_serial(&mut sorter, None);
     }
     let nd = depth.saturating_sub(1);
@@ -312,14 +321,13 @@ pub(crate) fn partition_in_blocks_with<'r, T, S>(
     radix: usize,
     block_size: usize,
     state: &mut S,
-    mut cls: impl FnMut(&mut S, &T) -> usize,
+    cls: impl FnMut(&mut S, &T) -> usize,
     buffers: &mut Buffers<T>,
     visit: StateVisit<'_, 'r, T, S>,
 ) -> Vec<usize> {
     assert!((1..=MAX_RADIX_BITS).contains(&radix));
     let mut p = Partition::new(records, 1 << radix, block_size, buffers);
-    let s = &mut *state;
-    p.step(move |r| cls(s, r));
+    p.step(state, cls);
     complete_serial(&mut p, Some(&mut |b, r, c| visit(b, r, c, state)))
 }
 
@@ -434,7 +442,7 @@ impl<'a, 'w, T> Partition<'a, 'w, T> {
         }
     }
 
-    fn step(&mut self, cls: impl FnMut(&T) -> usize) {
+    fn step<S: ?Sized>(&mut self, state: &mut S, cls: impl FnMut(&mut S, &T) -> usize) {
         assert!(!self.owns_recovery);
         self.buffers.writers.clear();
         self.buffers.writers.reserve_exact(self.bucket_count);
@@ -457,7 +465,7 @@ impl<'a, 'w, T> Partition<'a, 'w, T> {
             });
         }
         self.owns_recovery = true;
-        self.scatter(0, cls);
+        self.scatter(0, state, cls);
     }
 
     fn bucket_blocks(&self, bucket: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -474,7 +482,12 @@ impl<'a, 'w, T> Partition<'a, 'w, T> {
     }
 
     #[inline(never)]
-    fn scatter(&mut self, mut begin: usize, mut classify: impl FnMut(&T) -> usize) {
+    fn scatter<S: ?Sized>(
+        &mut self,
+        mut begin: usize,
+        state: &mut S,
+        mut classify: impl FnMut(&mut S, &T) -> usize,
+    ) {
         let (input_ptr, input_len, block_size) = (self.input, self.input_len, self.block_size);
         let buckets = self.buffers.writers.as_mut_slice();
         let mut refill = Refill {
@@ -494,7 +507,7 @@ impl<'a, 'w, T> Partition<'a, 'w, T> {
             let length = block_size.min(input_len - begin_rec);
             let mut write = |offset: usize| {
                 // SAFETY: `offset < length` is an initialized unread record.
-                let b = classify(unsafe { &*source.add(offset) }) & mask;
+                let b = classify(state, unsafe { &*source.add(offset) }) & mask;
                 // SAFETY: `b <= mask < buckets.len()`.
                 let bucket = unsafe { buckets.get_unchecked_mut(b) };
                 let (next, end) = (bucket.next, bucket.end);
@@ -544,7 +557,8 @@ impl<T> Drop for Partition<'_, '_, T> {
                     .sum();
                 self.scatter(
                     self.pos.1 * self.block_size + held - self.pos.0 * self.block_size,
-                    |_| 0,
+                    &mut (),
+                    |_, _| 0,
                 );
             }
             complete_serial(self, None);
@@ -571,7 +585,7 @@ struct Completion<T, const PARALLEL: bool> {
 impl<T, const PARALLEL: bool> Drop for Completion<T, PARALLEL> {
     fn drop(&mut self) {
         for b in &mut self.buckets {
-            b.finish::<T, PARALLEL, fn(usize, Range<usize>, &mut [T])>(&self.storage, None, None);
+            b.finish::<T, PARALLEL, fn(usize, Range<usize>, &mut [T])>(&self.storage, None);
         }
     }
 }
@@ -596,9 +610,13 @@ impl<T, const PARALLEL: bool> Storage<T, PARALLEL> {
         // SAFETY: `physical < owners.len()` addresses live scratch or input.
         unsafe {
             if physical < self.scratch_blocks {
-                let sh = self.local_scratch_shift;
-                (*self.scratch_bases.get_unchecked(physical >> sh))
-                    .add((physical & ((1usize << sh) - 1)) * self.block_size)
+                if PARALLEL {
+                    let sh = self.local_scratch_shift;
+                    (*self.scratch_bases.get_unchecked(physical >> sh))
+                        .add((physical & ((1usize << sh) - 1)) * self.block_size)
+                } else {
+                    (*self.scratch_bases.get_unchecked(0)).add(physical * self.block_size)
+                }
             } else {
                 self.input
                     .add((physical - self.scratch_blocks) * self.block_size)
@@ -606,10 +624,20 @@ impl<T, const PARALLEL: bool> Storage<T, PARALLEL> {
         }
     }
 
+    #[inline(always)]
     fn take_free(&self, current: usize, local: &mut Vec<u32>) -> usize {
         if let Some(p) = local.pop() {
             return p as usize;
         }
+        if !PARALLEL {
+            unreachable!();
+        }
+        self.steal_free(current)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn steal_free(&self, current: usize) -> usize {
         let buckets = self.free.len() - 1;
         assert!(buckets > 0);
         loop {
@@ -675,11 +703,11 @@ impl<T, const PARALLEL: bool> Storage<T, PARALLEL> {
             if overlapped {
                 // SAFETY: source overlaps only its own final band; `ptr::copy` handles overlap.
                 unsafe { ptr::copy(src_ptr, output, slen) };
-                owner.1 = FINAL;
+                owner.set(FINAL);
             } else {
                 // SAFETY: verified source block is disjoint from `[start..start + slen)`.
                 unsafe { ptr::copy_nonoverlapping(src_ptr, output, slen) };
-                owner.1 = FREE;
+                owner.set(FREE);
                 local.push(physical as u32);
             }
             return slen;
@@ -687,12 +715,15 @@ impl<T, const PARALLEL: bool> Storage<T, PARALLEL> {
     }
 
     fn protect(&self, physical: usize, local: &mut Vec<u32>, cache: usize) {
+        if self.owners[physical].load(ORD[PARALLEL as usize].0) == FINAL {
+            return;
+        }
         loop {
             {
                 let mut owner = lock_owner::<PARALLEL>(&self.owners[physical]);
                 if owner.1 >= FINAL {
                     if owner.1 == FREE {
-                        owner.1 = FINAL;
+                        owner.set(FINAL);
                         trace::emit(|| Event::Final { physical });
                     }
                     return;
@@ -700,7 +731,7 @@ impl<T, const PARALLEL: bool> Storage<T, PARALLEL> {
             }
             let free = self.take_free(cache, local);
             if free == physical {
-                lock_owner::<PARALLEL>(&self.owners[physical]).1 = FINAL;
+                lock_owner::<PARALLEL>(&self.owners[physical]).set(FINAL);
                 trace::emit(|| Event::Final { physical });
                 return;
             }
@@ -720,7 +751,7 @@ impl<T, const PARALLEL: bool> Storage<T, PARALLEL> {
                 unsafe {
                     ptr::copy_nonoverlapping(self.address(physical), self.address(free), len)
                 };
-                free_owner.1 = logical as u32;
+                free_owner.set(logical as u32);
                 self.sources[logical]
                     .location
                     .store(free as u32, ORD[PARALLEL as usize].1);
@@ -733,7 +764,7 @@ impl<T, const PARALLEL: bool> Storage<T, PARALLEL> {
                 local.push(free as u32);
                 trace::emit(|| Event::Final { physical });
             }
-            owner.1 = FINAL;
+            owner.set(FINAL);
             return;
         }
     }
@@ -743,22 +774,21 @@ impl Bucket {
     fn finish<'r, T: 'r, const PARALLEL: bool, V: FnOnce(usize, Range<usize>, &'r mut [T])>(
         &mut self,
         storage: &Storage<T, PARALLEL>,
-        local_free: Option<&mut Vec<u32>>,
         visit: Option<V>,
     ) {
         if self.pending_sources.is_empty() {
             return;
         }
-        let mut pos = self.band.start;
-        if let Some(local) = local_free {
-            for logical in self.pending_sources.clone() {
-                pos += storage.transfer(logical, pos, local, self.cache);
-            }
-        } else {
-            let slot = self.cache.min(storage.free.len() - 1);
+        let (mut pos, slot) = (self.band.start, self.cache.min(storage.free.len() - 1));
+        if PARALLEL {
             for logical in self.pending_sources.clone() {
                 pos +=
                     storage.transfer(logical, pos, &mut lock_vec(&storage.free[slot]), self.cache);
+            }
+        } else {
+            let mut local = lock_vec(&storage.free[0]);
+            for logical in self.pending_sources.clone() {
+                pos += storage.transfer(logical, pos, &mut local, self.cache);
             }
         }
         self.pending_sources.start = self.pending_sources.end;
@@ -880,11 +910,9 @@ fn complete_serial<'r, T>(
     // SAFETY: `completion` finishes or drops before `partition` or its scratch ends.
     let mut c =
         unsafe { build_completion::<false, _>(input, len, core::slice::from_mut(partition)) };
-    let mut local = lock_vec(&c.storage.free[0]);
     c.buckets
         .iter_mut()
-        .for_each(|b| b.finish(&c.storage, Some(&mut local), visit.as_deref_mut()));
-    drop(local);
+        .for_each(|b| b.finish(&c.storage, visit.as_deref_mut()));
     c.buckets.iter().map(|b| b.band.end).collect()
 }
 
@@ -1075,9 +1103,9 @@ mod tests {
         let mut calls = 0;
         let panic = unwind::catch(|| {
             let mut sorter = Partition::new(&mut records, 4, block_size, &mut buffers);
-            sorter.step(|record: &(u32, u32)| {
-                calls += 1;
-                if calls == at {
+            sorter.step(&mut calls, |c, record: &(u32, u32)| {
+                *c += 1;
+                if *c == at {
                     std::panic::panic_any(0x71u32);
                 }
                 (record.0 & 3) as usize
@@ -1145,7 +1173,7 @@ mod tests {
                 let mut visited = 0;
                 let payload = {
                     let mut sorter = Partition::new(&mut records, 4, block_size, &mut buffers);
-                    sorter.step(|record: &(u32, u32)| (record.0 & 3) as usize);
+                    sorter.step(&mut (), |_, record: &(u32, u32)| (record.0 & 3) as usize);
                     let mut callback = |_: usize, _: Range<usize>, bucket: &mut [(u32, u32)]| {
                         assert!(
                             bucket

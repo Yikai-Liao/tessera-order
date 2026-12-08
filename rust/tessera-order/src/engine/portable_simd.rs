@@ -16,7 +16,7 @@ const MSD_STREAMS: usize = 4;
 pub trait SimdKey: Copy {
     const SIMD: bool = false;
     type Vec<S: Simd>: SimdInt<S>;
-    fn max_lane<S: Simd>() -> <Self::Vec<S> as SimdBase<S>>::Element {
+    fn splat_encoded<S: Simd>(_simd: S, _v: Option<Self>) -> Self::Vec<S> {
         unreachable!()
     }
     fn load_encoded<S: Simd>(_simd: S, _slice: &[Self]) -> Self::Vec<S> {
@@ -86,7 +86,7 @@ fn finish_msd_with<S: Simd, K: RadixKey>(simd: S, keys: &mut [K], largest: usize
     if largest <= 1 {
         return true;
     }
-    let max_v = K::Vec::<S>::splat(simd, K::max_lane::<S>());
+    let max_v = K::splat_encoded(simd, None);
     let lane0 = K::Vec::<S>::from_fn(simd, |i| <K::Vec<S> as SimdBase<S>>::Element::from(i == 0))
         .simd_ne(<K::Vec<S> as SimdBase<S>>::Element::from(false));
     macro_rules! sort_pair {
@@ -220,7 +220,7 @@ fn scan_bits_with<const ANY: bool, S: Simd, K: RadixKey>(
     candidate: u128,
 ) -> u128 {
     let lanes = K::Vec::<S>::LEN;
-    let anchor = K::load_encoded(simd, &[values[0]; 64][..lanes]);
+    let anchor = K::splat_encoded(simd, Some(values[0]));
     let (first, w) = (values[0].encode().to_u128(), size_of::<K>());
     let mut acc = K::Vec::<S>::splat(simd, false.into());
     let (mut tail, mut idx, mut batch) = (0u128, 1, (4 * lanes).max(64));
@@ -334,14 +334,14 @@ macro_rules! simd_keys {
         $( impl SimdKey for $ty {
             const SIMD: bool = true;
             type Vec<S: Simd> = <Self as SimdIntElement>::Native<S>;
-            #[inline(always)] fn max_lane<S: Simd>() -> Self { Self::MAX }
+            #[inline(always)] fn splat_encoded<S: Simd>(simd: S, v: Option<Self>) -> Self::Vec<S> { Self::Vec::<S>::splat(simd, v.unwrap_or(Self::MAX)) }
             #[inline(always)] fn load_encoded<S: Simd>(simd: S, s: &[Self]) -> Self::Vec<S> { Self::Vec::<S>::from_slice(simd, s) }
             #[inline(always)] fn store_decoded<S: Simd>(v: Self::Vec<S>, s: &mut [Self]) { v.store_slice(s); }
         } )+
         $( impl SimdKey for $ptr {
             const SIMD: bool = true;
             type Vec<S: Simd> = <$fixed as SimdKey>::Vec<S>;
-            #[inline(always)] fn max_lane<S: Simd>() -> $fixed { <$fixed as SimdKey>::max_lane::<S>() }
+            #[inline(always)] fn splat_encoded<S: Simd>(simd: S, v: Option<Self>) -> Self::Vec<S> { <$fixed as SimdKey>::splat_encoded(simd, v.map(|x| x as $fixed)) }
             // SAFETY: pointer-sized integers share `$fixed`'s exact layout and validity.
             #[inline(always)] fn load_encoded<S: Simd>(simd: S, s: &[Self]) -> Self::Vec<S> { <$fixed as SimdKey>::load_encoded(simd, unsafe { core::slice::from_raw_parts(s.as_ptr().cast(), s.len()) }) }
             // SAFETY: pointer-sized integers share `$fixed`'s exact layout and validity.
@@ -350,7 +350,7 @@ macro_rules! simd_keys {
         $( impl SimdKey for $f {
             const SIMD: bool = true;
             type Vec<S: Simd> = <<Self as SimdFloatElement>::Native<S> as SimdFloat<S>>::Bits;
-            #[inline(always)] fn max_lane<S: Simd>() -> $u { <$u>::MAX }
+            #[inline(always)] fn splat_encoded<S: Simd>(simd: S, v: Option<Self>) -> Self::Vec<S> { Self::Vec::<S>::splat(simd, v.map_or(<$u>::MAX, RadixKey::encode)) }
             #[inline(always)] fn load_encoded<S: Simd>(simd: S, s: &[Self]) -> Self::Vec<S> {
                 let (sign, zero): (Self::Vec<S>, Self::Vec<S>) = (((1 as $u) << (<$u>::BITS - 1)).simd_into(simd), (0 as $u).simd_into(simd));
                 let bits = <Self as SimdFloatElement>::Native::<S>::from_slice(simd, s).to_bits();
@@ -373,8 +373,11 @@ impl<K: RadixKey> SimdKey for core::cmp::Reverse<K> {
     const SIMD: bool = K::SIMD;
     type Vec<S: Simd> = K::Vec<S>;
     #[inline(always)]
-    fn max_lane<S: Simd>() -> <Self::Vec<S> as SimdBase<S>>::Element {
-        K::max_lane::<S>()
+    fn splat_encoded<S: Simd>(simd: S, v: Option<Self>) -> Self::Vec<S> {
+        v.map_or_else(
+            || K::splat_encoded(simd, None),
+            |x| !K::splat_encoded(simd, Some(x.0)),
+        )
     }
     #[inline(always)]
     fn load_encoded<S: Simd>(simd: S, s: &[Self]) -> Self::Vec<S> {

@@ -44,6 +44,7 @@ impl SourceOrder {
             })
             .flatten();
         let limit = Self::limit::<E::Value>(len, size_of::<T>());
+        let mut one_sided = None;
         match (hi, lo) {
             (None, None) => return true,
             (Some(b), None) | (None, Some(b)) => {
@@ -68,9 +69,9 @@ impl SourceOrder {
                                 src.reverse();
                             }
                             let n = if upper { 0 } else { src.len() };
-                            Self::around_band(len, &src, src.iter().copied(), n, band)
-                                .apply(records);
-                            return true;
+                            one_sided =
+                                Some(Self::around_band(len, &src, src.iter().copied(), n, band));
+                            break;
                         }
                     } else if src.len() == cap {
                         break;
@@ -81,11 +82,17 @@ impl SourceOrder {
             }
             _ => {}
         }
-        let end = if rank < len / 2 { left } else { right };
-        if end.len() > limit {
-            return false;
-        }
-        Self::ordered_end(records, end, ext).apply(records);
+        let order = match one_sided {
+            Some(o) => o,
+            None => {
+                let end = if rank < len / 2 { left } else { right };
+                if end.len() > limit {
+                    return false;
+                }
+                Self::ordered_end(records, end, ext)
+            }
+        };
+        order.apply(records);
         true
     }
 
@@ -216,6 +223,7 @@ impl SourceOrder {
         Some(Self::around_band(records.len(), &pos, ord, lo, band))
     }
 
+    #[inline]
     fn ordered_end<T, E: Extract<T>>(records: &[T], end: Range<usize>, ext: &mut E) -> Self {
         let (len, count, upper) = (records.len(), end.len(), end.start != 0);
         let orient = move |k: E::Value, s: usize| if upper { (!k, !s) } else { (k, s) };
@@ -271,14 +279,14 @@ impl SourceOrder {
             };
             while dest < slot {
                 let end = src.get(gi).copied().unwrap_or(len);
-                let n = (slot - dest).min(end - bg);
-                push_span(&mut spans, bg..bg + n);
-                dest += n;
-                (bg, gi) = if bg + n < end {
-                    (bg + n, gi)
-                } else {
-                    (end + 1, gi + 1)
-                };
+                if bg < end {
+                    let n = (slot - dest).min(end - bg);
+                    push_span(&mut spans, bg..bg + n);
+                    (bg, dest) = (bg + n, dest + n);
+                }
+                if bg == end {
+                    (bg, gi) = (end + 1, gi + 1);
+                }
             }
             push_span(&mut spans, exc..exc + 1);
             dest += 1;

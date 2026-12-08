@@ -433,24 +433,29 @@ pub(crate) fn try_count_window<T, E: Extract<T>>(
     varying: u128,
     parallel: bool,
 ) -> bool {
-    let Some(d) = E::DIRECT else { return false };
-    let Some(count) = d.count else { return false };
+    let Some(count) = E::DIRECT.and_then(|d| d.count.map(|c| (c, d.shift))) else {
+        return false;
+    };
     if varying == 0 {
         return true;
     }
     let (low, n) = (varying.trailing_zeros() as usize, records.len());
-    let width = bit_len(varying) - low;
-    let ok = width <= SMALL_WINDOW_BITS
-        || (width <= MAX_COUNT_BITS
-            && (varying.count_ones() as usize) + 2 >= width
-            && (4096..=u32::MAX as usize).contains(&n)
-            && (1usize << (width + 1 + usize::from(parallel))) <= n);
-    if ok && n > 0 {
-        count(records, low + d.shift, width, parallel);
+    let w = bit_len(varying) - low;
+    if w > SMALL_WINDOW_BITS
+        && (w > MAX_COUNT_BITS
+            || (varying.count_ones() as usize) + 2 < w
+            || !(4096..=u32::MAX as usize).contains(&n)
+            || (1usize << (w + 1 + usize::from(parallel))) > n)
+    {
+        return false;
     }
-    ok
+    if n > 0 {
+        (count.0)(records, low + count.1, w, parallel);
+    }
+    true
 }
 
+#[inline(never)]
 fn count_keys<K: RadixKey>(records: &mut [K], low: usize, width: usize, parallel: bool) {
     let (buckets, shift) = (1usize << width, K::Encoded::from_usize(low));
     let m = buckets - 1;
@@ -522,10 +527,13 @@ fn count_keys<K: RadixKey>(records: &mut [K], low: usize, width: usize, parallel
         return;
     }
     let mut stack = [0usize; 1 << SMALL_WINDOW_BITS];
-    let mut heap = alloc::vec![0usize; if width > SMALL_WINDOW_BITS { buckets } else { 0 }];
-    let counts = heap
-        .get_mut(..buckets)
-        .unwrap_or_else(|| &mut stack[..buckets]);
+    let mut heap;
+    let counts = if width <= SMALL_WINDOW_BITS {
+        &mut stack[..buckets]
+    } else {
+        heap = alloc::vec![0usize; buckets];
+        &mut heap[..]
+    };
     count_into(records, counts);
     fill(records, counts, 0);
 }

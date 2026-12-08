@@ -56,31 +56,24 @@ impl<T> Workspace<T> {
     }
 }
 
-pub(crate) const MAX_PARTITION_BUCKETS: usize = {
-    let (a, b) = (1usize << block::MAX_RADIX_BITS, tile::MAX_DIGIT_BUCKETS);
-    if a < b { a } else { b }
-};
+pub(crate) const MAX_PARTITION_BUCKETS: usize = 1 << block::MAX_RADIX_BITS;
 
-pub(crate) fn distribute<T, K: RadixKey>(
-    values: &mut [T],
-    shift: usize,
-    width: usize,
-    mut category: impl FnMut(&T) -> K,
+pub(crate) fn distribute<T, K: RadixKey, F: FnMut(&T) -> K>(
+    v: &mut [T],
+    s: usize,
+    w: usize,
+    mut f: F,
 ) {
+    assert!((1..=MAX_PARTITION_BUCKETS.ilog2() as usize).contains(&w));
     let mut ws = Workspace::new();
-    assert!((1..=MAX_PARTITION_BUCKETS.ilog2() as usize).contains(&width));
-    if values.len() <= tile_capacity::<T>(TILE_BYTES) {
+    if v.len() <= tile_capacity::<T>(TILE_BYTES) {
         let mut c = MaybeUninit::uninit();
-        ws.tile.counting_passes(
-            values,
-            &[Digit::new(shift, width)],
-            &mut c,
-            &mut ByKey(category),
-        );
+        ws.tile
+            .counting_passes(v, &[Digit::new(s, w)], &mut c, &mut ByKey(f));
     } else {
-        let sh = K::Encoded::from_usize(shift);
-        let mut cls = move |r: &T| (category(r).encode() >> sh).to_usize();
-        block::partition(values, width, &mut cls, &mut ws.block, &mut |_, _, _, _| {});
+        let k = K::Encoded::from_usize(s);
+        let mut cls = move |r: &T| (f(r).encode() >> k).to_usize();
+        block::partition(v, w, &mut cls, &mut ws.block, &mut |_, _, _, _| {});
     }
 }
 
@@ -240,16 +233,11 @@ fn plan_node<T, E: Extract<T>>(
             set: first,
         };
     }
-    let s = sample.unwrap_or_else(|| KeySample::collect(records, ext));
-    choose_split(
+    let (s, n) = (
+        sample.unwrap_or_else(|| KeySample::collect(records, ext)),
         records.len(),
-        size_of::<T>(),
-        shards,
-        top,
-        varying,
-        tile_len,
-        &s,
-    )
+    );
+    choose_split(n, size_of::<T>(), shards, top, varying, tile_len, &s)
 }
 
 #[derive(Clone, Copy)]
@@ -260,40 +248,29 @@ enum SplitKind<V> {
 }
 
 #[derive(Clone, Copy)]
-struct Split<V> {
-    radix: usize,
-    candidate: u128,
-    finished: Option<usize>,
-    kind: SplitKind<V>,
-}
+struct Split<V>(usize, u128, Option<usize>, SplitKind<V>);
 
 impl<V: Unsigned> NodePlan<V> {
     fn into_split(self, v: u128) -> Result<Split<V>, (usize, bool)> {
-        let (radix, candidate, finished, kind) = match self {
-            Self::Runs { boundary, set } => return Err((boundary, set)),
+        match self {
+            Self::Runs { boundary, set } => Err((boundary, set)),
             Self::Equal(eq) => {
                 let r = Rank::new(eq, v);
-                (
+                Ok(Split(
                     2,
                     v & !(1 << (bit_len(v) - 1)),
                     Some(r.equal_bucket()),
                     SplitKind::Equal(r),
-                )
+                ))
             }
-            Self::Digit(d) => (
+            Self::Digit(d) => Ok(Split(
                 d.width,
                 v & !d.mask::<V>().to_u128(),
                 None,
                 SplitKind::Digit(V::from_usize(d.shift)),
-            ),
-            Self::Packed(p) => (p.width(), v & !p.mask(), None, SplitKind::Packed(p)),
-        };
-        Ok(Split {
-            radix,
-            candidate,
-            finished,
-            kind,
-        })
+            )),
+            Self::Packed(p) => Ok(Split(p.width(), v & !p.mask(), None, SplitKind::Packed(p))),
+        }
     }
 }
 
@@ -445,20 +422,25 @@ enum Order {
     Unsorted,
 }
 
+#[inline]
 fn finish_ordered<T, E: Extract<T>>(records: &mut [T], ord: Order, ext: &mut E) {
-    if ord == Order::Ascending {
-        return;
+    if ord != Order::Ascending {
+        reverse_ordered(records, ord == Order::DescendingTies, ext);
     }
+}
+
+#[inline(never)]
+fn reverse_ordered<T, E: Extract<T>>(records: &mut [T], ties: bool, ext: &mut E) {
     records.reverse();
-    if ord == Order::DescendingTies {
-        let mut start = 0;
-        while start < records.len() {
-            let (k, mut end) = (ext.key(&records[start]), start + 1);
-            while end < records.len() && ext.key(&records[end]) == k {
-                end += 1;
+    if ties {
+        let mut s = 0;
+        while s < records.len() {
+            let (k, mut e) = (ext.key(&records[s]), s + 1);
+            while e < records.len() && ext.key(&records[e]) == k {
+                e += 1;
             }
-            records[start..end].reverse();
-            start = end;
+            records[s..e].reverse();
+            s = e;
         }
     }
 }
@@ -474,7 +456,8 @@ fn sample_order_pairs<T, E: Extract<T>>(records: &[T], ext: &mut E) -> Option<Or
         let b = ext.key(unsafe { records.get_unchecked(idx - 1) });
         // SAFETY: `idx < records.len()`.
         let a = ext.key(unsafe { records.get_unchecked(idx) });
-        (asc, desc) = (asc && b <= a, desc && b >= a);
+        asc &= b <= a;
+        desc &= b >= a;
         if !asc && !desc {
             return Some(Order::Unsorted);
         }
@@ -495,8 +478,10 @@ fn confirm_order<T, E: Extract<T>>(records: &[T], ext: &mut E) -> Order {
     };
     let (mut asc, mut desc, mut strict) = (first <= cur, first >= cur, first != cur);
     if let Some(after) = tail.next().map(|r| ext.key(r)) {
-        (asc, desc) = (asc && cur <= after, desc && cur >= after);
-        (strict, cur) = (strict && cur != after, after);
+        asc &= cur <= after;
+        desc &= cur >= after;
+        strict &= cur != after;
+        cur = after;
         if !asc && !desc {
             return Order::Unsorted;
         }
@@ -546,9 +531,8 @@ impl<T, E: Extract<T>> Sorter<'_, T, E> {
         if records.len() <= self.2 {
             return self.0.tile.sort::<E>(records, varying, self.1);
         }
-        let (low, span) = (varying.trailing_zeros() as usize, bit_len(varying));
-        if (req == ALL || span - low <= SPLIT_BITS)
-            && key::try_count_window::<T, E>(records, low, span - low, false)
+        if (req == ALL || bit_len(varying) - varying.trailing_zeros() as usize <= SPLIT_BITS)
+            && key::try_count_window::<T, E>(records, varying, false)
         {
             return;
         }
@@ -569,17 +553,16 @@ impl<T, E: Extract<T>> Sorter<'_, T, E> {
         req: usize,
     ) {
         let split = match plan.into_split(varying) {
-            Err((mut boundary, set)) => {
+            Err((mut b, set)) => {
                 if set {
-                    records.rotate_left(boundary);
-                    boundary = records.len() - boundary;
+                    records.rotate_left(b);
+                    b = records.len() - b;
                 }
-                let (cand, len) = (varying & !(1 << (bit_len(varying) - 1)), records.len());
-                if let Some(c) = project(req, 0..boundary) {
-                    self.sort_child(&mut records[..boundary], cand, c);
-                }
-                if let Some(c) = project(req, boundary..len) {
-                    self.sort_child(&mut records[boundary..], cand, c);
+                let (cand, n) = (varying & !(1 << (bit_len(varying) - 1)), records.len());
+                for r in [0..b, b..n] {
+                    if let Some(c) = project(req, r.clone()) {
+                        self.sort_child(&mut records[r], cand, c);
+                    }
                 }
                 return;
             }
@@ -587,31 +570,31 @@ impl<T, E: Extract<T>> Sorter<'_, T, E> {
         };
         let (tile, blk, tile_len) = (&mut self.0.tile, &mut self.0.block, self.2);
         let mut fin = |b, r, ch: &mut [T], e: &mut E| {
-            if ch.len() <= tile_len && split.finished != Some(b) && project(req, r).is_some() {
-                tile.finish_child(ch, split.candidate, e);
+            if ch.len() <= tile_len && split.2 != Some(b) && project(req, r).is_some() {
+                tile.finish_child(ch, split.1, e);
             }
         };
         macro_rules! run {
             ($c:expr) => {
-                block::partition(records, split.radix, $c, blk, &mut |b, rg, ch, c| {
+                block::partition(records, split.0, $c, blk, &mut |b, rg, ch, c| {
                     fin(b, rg, ch, c.0)
                 })
             };
         }
-        let ends = match split.kind {
+        let ends = match split.3 {
             SplitKind::Equal(r) => run!(KeyRank(&mut *self.1, r)),
             SplitKind::Digit(sh) => run!(KeyDigit(&mut *self.1, sh)),
             SplitKind::Packed(p) => run!(KeyRuns(&mut *self.1, p)),
         };
         let mut start = 0;
-        for (bucket, &end) in ends.iter().enumerate() {
-            if end - start > self.2
-                && split.finished != Some(bucket)
-                && let Some(child) = project(req, start..end)
+        for (b, &end) in ends.iter().enumerate() {
+            let band = core::mem::replace(&mut start, end)..end;
+            if band.len() > self.2
+                && split.2 != Some(b)
+                && let Some(c) = project(req, band.clone())
             {
-                self.sort_child(&mut records[start..end], split.candidate, child);
+                self.sort_child(&mut records[band], split.1, c);
             }
-            start = end;
         }
     }
 }
@@ -622,17 +605,10 @@ impl<E: Extract<usize>> Sorter<'_, usize, E> {
         if rem == 0 {
             return words.iter_mut().for_each(|w| *w &= mask);
         }
-        let mut i = 0;
-        while i < words.len() {
-            let (p, s) = (words[i] >> bits, i);
-            words[i] &= mask;
-            i += 1;
-            while i < words.len() && words[i] >> bits == p {
-                words[i] &= mask;
-                i += 1;
-            }
-            if i - s >= 2 {
-                self.sort_child(&mut words[s..i], rem, ALL);
+        for ties in words.chunk_by_mut(|a, b| (*a >> bits) == (*b >> bits)) {
+            ties.iter_mut().for_each(|w| *w &= mask);
+            if ties.len() >= 2 {
+                self.sort_child(ties, rem, ALL);
             }
         }
     }

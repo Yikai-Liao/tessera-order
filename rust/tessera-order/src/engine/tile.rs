@@ -144,12 +144,12 @@ impl<T> Scratch<T> {
         if len <= insertion_limit::<T>() {
             return order::finish_insertion(records, ext);
         }
-        let low = varying.trailing_zeros() as usize;
-        if key::try_count_window::<T, E>(records, low, key::bit_len(varying) - low, false) {
+        if key::try_count_window::<T, E>(records, varying, false) {
             return;
         }
-        let simd_msd = E::DIRECT.and_then(|d| d.msd).is_some_and(|f| f(records, 0));
-        match plan_tile::<T>(len, varying, simd_msd) {
+        let msd = (1usize << MAX_TILE_DIGIT_BITS) >= len
+            && E::DIRECT.and_then(|d| d.msd).is_some_and(|f| f(records, 0));
+        match plan_tile::<T>(len, varying, msd) {
             TilePlan::Insertion => order::finish_insertion(records, ext),
             TilePlan::Msd(digit) => self.partition_tile::<_>(records, digit, varying, ext),
             TilePlan::Lsd { digits, passes } => {

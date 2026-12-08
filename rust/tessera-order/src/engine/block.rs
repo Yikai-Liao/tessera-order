@@ -61,6 +61,7 @@ unsafe trait SyncMode {
     fn new<V>(v: V) -> Self::Cell<V>;
     fn acquire<V>(c: &Self::Cell<V>) -> impl DerefMut<Target = V>;
     fn try_acquire<V>(c: &Self::Cell<V>) -> Option<impl DerefMut<Target = V>>;
+    fn exclusive<V>(c: &mut Self::Cell<V>) -> &mut V;
 }
 
 struct Serial;
@@ -80,8 +81,11 @@ unsafe impl SyncMode for Serial {
     #[inline(always)]
     fn try_acquire<V>(c: &Self::Cell<V>) -> Option<impl DerefMut<Target = V>> {
         // SAFETY: single-threaded disjoint borrows.
-        let r = unsafe { &mut *c.get() };
-        Some(r)
+        Some(unsafe { &mut *c.get() })
+    }
+    #[inline(always)]
+    fn exclusive<V>(c: &mut Self::Cell<V>) -> &mut V {
+        c.get_mut()
     }
 }
 
@@ -104,6 +108,9 @@ unsafe impl SyncMode for Parallel {
             Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => None,
         }
+    }
+    fn exclusive<V>(c: &mut Self::Cell<V>) -> &mut V {
+        c.get_mut().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -274,7 +281,7 @@ pub(crate) fn partition_sharded<
             .iter_mut()
             .for_each(|b| b.finish(&c.storage, visit));
     }
-    core::mem::take(&mut c.ends)
+    c.buckets.iter().map(|b| b.band.end).collect()
 }
 
 fn rotate_buckets<T>(slice: &mut [T], a: &[usize], b: &[usize], lo: usize, hi: usize) {
@@ -323,14 +330,8 @@ fn run_oversize<T, C: Classify<T>>(
         } else {
             (records.len() - mid).min(cap)
         };
-        let next = run_oversize(
-            &mut records[mid..mid + step],
-            cap,
-            buckets,
-            nd,
-            cls,
-            buffers,
-        );
+        let sub = &mut records[mid..mid + step];
+        let next = run_oversize(sub, cap, buckets, nd, cls, buffers);
         rotate_buckets(&mut records[..mid + step], &ends, &next, 0, buckets);
         ends.iter_mut().zip(&next).for_each(|(l, &r)| *l += r);
         mid += step;
@@ -630,7 +631,6 @@ struct Bucket {
 struct Completion<T, M: SyncMode> {
     storage: Storage<T, M>,
     buckets: Vec<Bucket>,
-    ends: Vec<usize>,
 }
 
 impl<T, M: SyncMode> Drop for Completion<T, M> {
@@ -686,31 +686,38 @@ impl<T, M: SyncMode> Storage<T, M> {
             if let Some(p) = M::acquire(&self.free[buckets]).pop() {
                 return p as usize;
             }
-            for off in 1..buckets {
-                let slot = (current + off) % buckets;
-                if let Some(p) = M::try_acquire(&self.free[slot]).and_then(|mut f| f.pop()) {
-                    return p as usize;
-                }
+            if let Some(p) = (1..buckets).find_map(|off| {
+                M::try_acquire(&self.free[(current + off) % buckets]).and_then(|mut f| f.pop())
+            }) {
+                return p as usize;
             }
             std::thread::yield_now();
         }
+    }
+
+    fn protect_band(
+        &self,
+        band: Range<usize>,
+        init: usize,
+        local: &mut Vec<u32>,
+        cache: usize,
+    ) -> bool {
+        let (mut skipped, full) = (false, self.owners.len() - self.scratch_blocks);
+        for b in (band.start / self.block_size)..((band.end - 1) / self.block_size + 1).min(full) {
+            if self.scratch_blocks + b == init {
+                skipped = true;
+            } else {
+                self.protect(self.scratch_blocks + b, local, cache);
+            }
+        }
+        skipped
     }
 
     fn transfer(&self, logical: usize, start: usize, local: &mut Vec<u32>, cache: usize) -> usize {
         let src = &self.sources[logical];
         let (slen, lid) = (src.len as usize, logical as u32);
         let init = src.location.load(Ordering::Acquire) as usize;
-        let mut skipped = false;
-        let full_blocks = self.owners.len() - self.scratch_blocks;
-        let last = ((start + slen - 1) / self.block_size + 1).min(full_blocks);
-        for block in (start / self.block_size)..last {
-            let physical = self.scratch_blocks + block;
-            if physical == init {
-                skipped = true;
-            } else {
-                self.protect(physical, local, cache);
-            }
-        }
+        let skipped = self.protect_band(start..start + slen, init, local, cache);
         loop {
             let physical = src.location.load(Ordering::Acquire) as usize;
             let mut owner = M::acquire(&self.owners[physical]);
@@ -754,13 +761,11 @@ impl<T, M: SyncMode> Storage<T, M> {
             }
             let free = self.take_free(cache, local);
             if free == physical {
-                continue;
+                *M::acquire(&self.owners[physical]) = FINAL;
+                trace::emit(|| Event::Final { physical });
+                return;
             }
-            let (a, b) = if physical < free {
-                (physical, free)
-            } else {
-                (free, physical)
-            };
+            let (a, b) = (physical.min(free), physical.max(free));
             let (ga, gb) = (M::acquire(&self.owners[a]), M::acquire(&self.owners[b]));
             let (mut owner, mut free_owner) = if physical < free { (ga, gb) } else { (gb, ga) };
             if *free_owner != FREE {
@@ -802,10 +807,15 @@ impl Bucket {
             return;
         }
         let (mut pos, slot) = (self.band.start, self.cache.min(storage.free.len() - 1));
-        for logical in self.pending_sources.by_ref() {
-            let mut local = M::acquire(&storage.free[slot]);
-            pos += storage.transfer(logical, pos, &mut local, self.cache);
+        for logical in self.pending_sources.clone() {
+            pos += storage.transfer(
+                logical,
+                pos,
+                &mut M::acquire(&storage.free[slot]),
+                self.cache,
+            );
         }
+        self.pending_sources.start = self.pending_sources.end;
         trace::emit(|| Event::Band {
             bucket: self.cache,
             start: self.band.start,
@@ -837,13 +847,12 @@ unsafe fn build_completion<T, M: SyncMode>(
         .iter_mut()
         .map(|p| p.buffers.scratch.as_mut_ptr().cast::<T>())
         .collect();
-    let mut raw_owners = alloc::vec![FREE; count];
-    let mut sources = Vec::with_capacity(max_sources);
-    let (mut buckets, mut ends) = (
+    let (mut owners, mut sources, mut buckets, mut start) = (
+        (0..count).map(|_| M::new(FREE)).collect::<Vec<_>>(),
+        Vec::with_capacity(max_sources),
         Vec::with_capacity(bucket_count),
-        Vec::with_capacity(bucket_count),
+        0,
     );
-    let mut start = 0;
     for bucket in 0..bucket_count {
         let (first_source, mut len) = (sources.len(), 0);
         for (idx, p) in partitions.iter().enumerate() {
@@ -858,7 +867,7 @@ unsafe fn build_completion<T, M: SyncMode>(
                 } else {
                     scratch_blocks + first_block + local - local_scratch
                 };
-                raw_owners[physical] = sources.len() as u32;
+                *M::exclusive(&mut owners[physical]) = sources.len() as u32;
                 trace::emit(|| Event::Source {
                     bucket,
                     physical,
@@ -877,7 +886,6 @@ unsafe fn build_completion<T, M: SyncMode>(
             band: start..start + len,
         });
         start += len;
-        ends.push(start);
     }
     assert_eq!(start, input_len);
     let mut reserve = Vec::with_capacity(if M::LOCAL_CACHES {
@@ -885,8 +893,11 @@ unsafe fn build_completion<T, M: SyncMode>(
     } else {
         count
     });
-    reserve.extend((0..count as u32).filter(|&p| raw_owners[p as usize] == FREE));
-    let owners = raw_owners.into_iter().map(M::new).collect();
+    for (p, o) in owners.iter_mut().enumerate() {
+        if *M::exclusive(o) == FREE {
+            reserve.push(p as u32);
+        }
+    }
     let mut free = Vec::with_capacity(if M::LOCAL_CACHES { bucket_count + 1 } else { 1 });
     if M::LOCAL_CACHES {
         free.extend(buckets.iter().map(|b| {
@@ -908,7 +919,6 @@ unsafe fn build_completion<T, M: SyncMode>(
             free,
         },
         buckets,
-        ends,
     }
 }
 
@@ -924,7 +934,7 @@ fn complete_serial<'r, T>(
     c.buckets
         .iter_mut()
         .for_each(|b| b.finish(&c.storage, visit.as_deref_mut()));
-    core::mem::take(&mut c.ends)
+    c.buckets.iter().map(|b| b.band.end).collect()
 }
 
 #[cfg(test)]

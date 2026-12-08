@@ -215,12 +215,7 @@ fn partial_root_bands_keep_exclusive_records_and_recover() {
                     let mut extractor = ByKey(&key);
                     Sorter(&mut Workspace::new(), &mut extractor, 4).partition_root(
                         &mut records,
-                        Split {
-                            radix: 1,
-                            candidate: u64::MAX as u128 >> 1,
-                            finished: None,
-                            kind: SplitKind::Digit(63),
-                        },
+                        Split(1, u64::MAX as u128 >> 1, None, SplitKind::Digit(63)),
                         3,
                         index,
                     );

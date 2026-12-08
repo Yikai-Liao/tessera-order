@@ -6,19 +6,20 @@ use super::{ALL, Extract, KEY_SAMPLE_LEN, TILE_BYTES, Unsigned, complete_split, 
 use alloc::vec::Vec;
 use core::{mem::MaybeUninit, ops::Range, ptr};
 
-pub(super) struct SourceOrder(Vec<(usize, Range<usize>)>);
+struct Span(usize, usize);
 
-fn push_span(spans: &mut Vec<(usize, Range<usize>)>, dest: &mut usize, r: Range<usize>) {
+pub(super) struct SourceOrder(Vec<Span>);
+
+#[inline(always)]
+fn push_span(spans: &mut Vec<Span>, r: Range<usize>) {
     if r.start < r.end {
-        spans.push((*dest, r.clone()));
-        *dest += r.len();
+        spans.push(Span(r.start, r.end - r.start));
     }
 }
 
 impl SourceOrder {
     fn limit<V>(len: usize, rec: usize) -> usize {
-        let t = (TILE_BYTES / (size_of::<(V, usize)>() + 4 * size_of::<Range<usize>>() + 3 * rec))
-            .max(1);
+        let t = (TILE_BYTES / (size_of::<(V, usize)>() + 4 * size_of::<Span>() + 3 * rec)).max(1);
         t * len.div_ceil(t).isqrt().min(32)
     }
 
@@ -27,8 +28,8 @@ impl SourceOrder {
         rank: usize,
         ext: &mut E,
     ) -> bool {
-        let (pivot, len) = (ext.key(&records[rank]), records.len());
         let mask = E::Value::from_u128(E::KEY_MASK);
+        let (pivot, len) = (ext.key(&records[rank]), records.len());
         let pv = pivot & mask;
         let hi = (pv != mask)
             .then(|| records[..rank].iter().position(|r| ext.key(r) > pivot))
@@ -50,26 +51,26 @@ impl SourceOrder {
             (Some(s), None) if rank == len - 1 => {
                 return place_extreme(&mut records[s..], true, pivot, ext);
             }
-            (Some(start), None) => prefix_holes(
-                (start..len).map(|i| (i, ext.key(&records[i]) <= pivot)),
-                rank + 1 - start,
+            (Some(s), None) => prefix_holes(
+                (s..len).map(|i| (i, ext.key(&records[i]) <= pivot)),
+                rank + 1 - s,
                 limit.min(len - rank - 1),
             ),
-            (None, Some(end)) => prefix_holes(
-                (0..=end).rev().map(|i| (i, ext.key(&records[i]) >= pivot)),
-                end + 1 - rank,
+            (None, Some(e)) => prefix_holes(
+                (0..=e).rev().map(|i| (i, ext.key(&records[i]) >= pivot)),
+                e + 1 - rank,
                 limit.min(rank),
             )
             .map(|h| h.into_iter().rev().collect()),
             _ => None,
         };
         let order = if let Some(src) = skipped {
-            let (band, before) = if hi.is_some() {
+            let (b, n) = if hi.is_some() {
                 (0..rank + 1, 0)
             } else {
                 (rank..len, src.len())
             };
-            Self::around_band(len, &src, src.iter().copied(), before, band)
+            Self::around_band(len, &src, src.iter().copied(), n, b)
         } else {
             let end = if rank < len / 2 {
                 0..rank + 1
@@ -98,8 +99,7 @@ impl SourceOrder {
         }
         let limit = Self::limit::<E::Value>(len, record_bytes);
         let allow = limit.saturating_mul(KEY_SAMPLE_LEN).div_ceil(len);
-        let pivot = ext.key(&records[len / 2]);
-        let (mut inv, mut exc) = (0, 0);
+        let (pivot, mut inv, mut exc) = (ext.key(&records[len / 2]), 0, 0);
         for j in 0..KEY_SAMPLE_LEN {
             let i = sample_index(len, j).min(len - 2);
             let k = ext.key(&records[i]);
@@ -145,7 +145,7 @@ impl SourceOrder {
             }
         }
         removed.sort_unstable();
-        let (mut spans, mut dest, mut ri) = (Vec::with_capacity(runs.len() + removed.len()), 0, 0);
+        let (mut spans, mut ri) = (Vec::with_capacity(runs.len() + removed.len()), 0);
         for entry in removed {
             while let Some(run) = runs.get_mut(ri) {
                 let (s, r0) = (&records[run.clone()], run.start);
@@ -157,18 +157,18 @@ impl SourceOrder {
                 } else {
                     s.partition_point(lt)
                 };
-                push_span(&mut spans, &mut dest, run.start..run.start + n);
+                push_span(&mut spans, run.start..run.start + n);
                 run.start += n;
                 if run.start < run.end {
                     break;
                 }
                 ri += 1;
             }
-            push_span(&mut spans, &mut dest, entry.1..entry.1 + 1);
+            push_span(&mut spans, entry.1..entry.1 + 1);
         }
-        for r in runs.into_iter().skip(ri) {
-            push_span(&mut spans, &mut dest, r);
-        }
+        runs.into_iter()
+            .skip(ri)
+            .for_each(|r| push_span(&mut spans, r));
         Some(Self(spans))
     }
 
@@ -179,16 +179,22 @@ impl SourceOrder {
         req: usize,
         limit: usize,
     ) -> Option<Self> {
-        let (mut pos, mut entries, mut lo) = (Vec::new(), Vec::new(), 0);
-        for (src, r) in records.iter().enumerate() {
-            let k = ext.key(r);
-            if k != pivot {
-                if entries.len() == limit {
-                    return None;
+        let c = 64.min(limit);
+        let (mut pos, mut entries, mut lo) = (Vec::with_capacity(c), Vec::with_capacity(c), 0);
+        for (b, chunk) in records.chunks(64).enumerate() {
+            if E::PURE_KEY && crate::engine::order::confirm_equal(chunk, ext, pivot) {
+                continue;
+            }
+            for (i, r) in chunk.iter().enumerate() {
+                let (k, src) = (ext.key(r), b * 64 + i);
+                if k != pivot {
+                    if entries.len() == limit {
+                        return None;
+                    }
+                    lo += usize::from(k < pivot);
+                    pos.push(src);
+                    entries.push((k, src));
                 }
-                lo += usize::from(k < pivot);
-                pos.push(src);
-                entries.push((k, src));
             }
         }
         let eq = lo..records.len() - (entries.len() - lo);
@@ -234,12 +240,12 @@ impl SourceOrder {
         let sel: Vec<_> = kept.into_iter().map(|(k, s)| orient(k, s).1).collect();
         let mut src = sel.clone();
         src.sort_unstable();
-        let (before, band) = if upper {
+        let (n, b) = if upper {
             (0, 0..end.start)
         } else {
             (count, count..len)
         };
-        Self::around_band(len, &src, sel.into_iter(), before, band)
+        Self::around_band(len, &src, sel.into_iter(), n, b)
     }
 
     fn around_band(
@@ -249,8 +255,8 @@ impl SourceOrder {
         before: usize,
         band: Range<usize>,
     ) -> Self {
-        let mut spans = Vec::with_capacity(2 * src.len() + 1);
-        let (mut dest, mut gi, mut bg) = (0, 0, 0);
+        let (mut spans, mut dest, mut gi, mut bg) =
+            (Vec::with_capacity(2 * src.len() + 1), 0, 0, 0);
         for (i, exc) in ord.enumerate() {
             let slot = if i < before {
                 src[i].min(band.start - (before - i))
@@ -261,52 +267,61 @@ impl SourceOrder {
                 let end = src.get(gi).copied().unwrap_or(len);
                 if bg < end {
                     let n = (slot - dest).min(end - bg);
-                    push_span(&mut spans, &mut dest, bg..bg + n);
-                    bg += n;
+                    push_span(&mut spans, bg..bg + n);
+                    (bg, dest) = (bg + n, dest + n);
                 }
                 if bg == end {
                     (bg, gi) = (end + 1, gi + 1);
                 }
             }
-            push_span(&mut spans, &mut dest, exc..exc + 1);
+            push_span(&mut spans, exc..exc + 1);
+            dest += 1;
         }
         while bg <= len {
             let end = src.get(gi).copied().unwrap_or(len);
-            push_span(&mut spans, &mut dest, bg..end);
+            push_span(&mut spans, bg..end);
             (bg, gi) = (end + 1, gi + 1);
         }
         Self(spans)
     }
 
+    fn fwd(&self) -> impl Iterator<Item = (usize, &Span)> + '_ {
+        self.0
+            .iter()
+            .scan(0, |d, s| Some((core::mem::replace(d, *d + s.1), s)))
+    }
+
     pub(super) fn write_indices(&self, output: &mut Vec<usize>) {
         output.clear();
-        output.reserve(self.0.last().map_or(0, |(d, r)| d + r.len()));
-        self.0.iter().for_each(|(_, r)| output.extend(r.clone()));
+        output.reserve(self.0.iter().map(|s| s.1).sum());
+        self.0.iter().for_each(|s| output.extend(s.0..s.0 + s.1));
     }
 
     pub(super) fn apply<T>(&self, records: &mut [T]) {
-        assert_eq!(records.len(), self.0.last().map_or(0, |(d, r)| d + r.len()));
-        let singles = || self.0.iter().filter(|(d, r)| r.len() == 1 && *d != r.start);
+        let total: usize = self.0.iter().map(|s| s.1).sum();
+        assert_eq!(records.len(), total);
+        let singles = || self.fwd().filter(|(d, s)| s.1 == 1 && *d != s.0);
         let mut saved = Vec::<MaybeUninit<T>>::with_capacity(singles().count());
         let (scratch, data) = (saved.as_mut_ptr().cast::<T>(), records.as_mut_ptr());
-        // SAFETY: spans partition `0..records.len()` in both source and destination;
-        // singletons are stashed before monotone multi-record runs shift once.
+        // SAFETY: spans partition `0..total` in source and destination; singletons are stashed before runs shift once.
         unsafe {
             for (slot, (_, s)) in singles().enumerate() {
-                ptr::copy_nonoverlapping(data.add(s.start), scratch.add(slot), 1);
+                ptr::copy_nonoverlapping(data.add(s.0), scratch.add(slot), 1);
             }
-            for (d, s) in &self.0 {
-                if s.len() > 1 && *d < s.start {
-                    ptr::copy(data.add(s.start), data.add(*d), s.len());
+            for (d, s) in self.fwd() {
+                if s.1 > 1 && d < s.0 {
+                    ptr::copy(data.add(s.0), data.add(d), s.1);
                 }
             }
-            for (d, s) in self.0.iter().rev() {
-                if s.len() > 1 && *d > s.start {
-                    ptr::copy(data.add(s.start), data.add(*d), s.len());
+            let mut d = total;
+            for s in self.0.iter().rev() {
+                d -= s.1;
+                if s.1 > 1 && d > s.0 {
+                    ptr::copy(data.add(s.0), data.add(d), s.1);
                 }
             }
             for (slot, (d, _)) in singles().enumerate() {
-                ptr::copy_nonoverlapping(scratch.add(slot), data.add(*d), 1);
+                ptr::copy_nonoverlapping(scratch.add(slot), data.add(d), 1);
             }
         }
     }

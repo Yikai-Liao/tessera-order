@@ -26,11 +26,9 @@ pub(crate) fn by_key<T, E: Extract<T>>(records: &[T], extractor: &mut E) -> Opti
 
 #[inline]
 pub(crate) fn first_inversion<T, E: Extract<T>>(r: &[T], e: &mut E) -> Option<usize> {
-    if let Some(f) = direct::<T, E>(r).and_then(|d| d.inv) {
-        f(r)
-    } else {
-        by_key(r, e)
-    }
+    direct::<T, E>(r)
+        .and_then(|d| d.inv)
+        .map_or_else(|| by_key(r, e), |f| f(r))
 }
 
 pub(crate) fn scan_varying_bits<T, E: Extract<T>>(r: &[T], candidate: u128, e: &mut E) -> u128 {
@@ -70,17 +68,19 @@ impl<T> Drop for Hole<T> {
     }
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn finish_insertion<T, E: Extract<T>>(r: &mut [T], e: &mut E) {
-    let _ = insertion_sort(r, usize::MAX, e);
+    let _ = match direct::<T, E>(r).and_then(|d| d.ins) {
+        Some(f) => f(r, usize::MAX),
+        None => insertion_loop(r, usize::MAX, e, by_key),
+    };
 }
 
 #[inline]
 pub(crate) fn insertion_sort<T, E: Extract<T>>(r: &mut [T], b: usize, e: &mut E) -> Option<usize> {
-    if let Some(f) = direct::<T, E>(r).and_then(|d| d.ins) {
-        f(r, b)
-    } else {
-        insertion_loop(r, b, e, by_key)
+    match direct::<T, E>(r).and_then(|d| d.ins) {
+        Some(f) => f(r, b),
+        None => insertion_loop(r, b, e, by_key),
     }
 }
 
@@ -135,12 +135,17 @@ pub(crate) fn confirm_ascending<T, E: Extract<T>>(r: &[T], e: &mut E, mut prev: 
         return prev <= e.key(&r[0]) && f(r).is_none();
     }
     let (chunks, tail) = r.as_chunks::<4>();
-    chunks.iter().all(|c| {
-        let [k0, k1, k2, k3] = [e.key(&c[0]), e.key(&c[1]), e.key(&c[2]), e.key(&c[3])];
-        let ok = prev <= k0 && k0 <= k1 && k1 <= k2 && k2 <= k3;
-        prev = k3;
-        ok
-    }) && tail.iter().all(|rec| {
+    for c in chunks {
+        let mut ok = true;
+        for rec in c {
+            let cur = e.key(rec);
+            (ok, prev) = (ok & (prev <= cur), cur);
+        }
+        if !ok {
+            return false;
+        }
+    }
+    tail.iter().all(|rec| {
         let cur = e.key(rec);
         let ok = prev <= cur;
         prev = cur;
@@ -161,18 +166,21 @@ pub(crate) fn confirm_descending<T, E: Extract<T>>(
     }
     let (chunks, tail) = r.as_chunks::<4>();
     for c in chunks {
-        let [k0, k1, k2, k3] = [e.key(&c[0]), e.key(&c[1]), e.key(&c[2]), e.key(&c[3])];
-        if !(prev >= k0 && k0 >= k1 && k1 >= k2 && k2 >= k3) {
+        let mut ok = true;
+        for rec in c {
+            let cur = e.key(rec);
+            (ok, strict, prev) = (ok & (prev >= cur), strict & (prev != cur), cur);
+        }
+        if !ok {
             return None;
         }
-        (strict, prev) = (strict && prev != k0 && k0 != k1 && k1 != k2 && k2 != k3, k3);
     }
     for rec in tail {
         let cur = e.key(rec);
         if prev < cur {
             return None;
         }
-        (strict, prev) = (strict && prev != cur, cur);
+        (strict, prev) = (strict & (prev != cur), cur);
     }
     Some(strict)
 }

@@ -158,7 +158,11 @@ fn finish_msd_with<S: Simd, K: RadixKey>(simd: S, keys: &mut [K], largest: usize
 
 #[inline(never)]
 pub(crate) fn insertion_sort_simd<K: RadixKey>(keys: &mut [K], budget: usize) -> Option<usize> {
-    dispatch!(Level::new(), simd => order::insertion_loop(keys, budget, &mut Direct, |v, _| scan_pairs::<false, _, _>(simd, v)))
+    dispatch!(Level::new(), simd => if budget == usize::MAX {
+        order::insertion_loop(keys, usize::MAX, &mut Direct, |v, _| scan_pairs::<false, _, _>(simd, v))
+    } else {
+        order::insertion_loop(keys, budget, &mut Direct, |v, _| scan_pairs::<false, _, _>(simd, v))
+    })
 }
 
 pub(crate) fn prefix_sum(counts: &mut [u16]) -> u16 {
@@ -270,14 +274,12 @@ pub(crate) fn first_inversion<K: RadixKey>(values: &[K]) -> Option<usize> {
 #[inline(always)]
 fn first_bad_scalar<const OR_EQUAL: bool, K: RadixKey>(values: &[K]) -> Option<usize> {
     let mut prev = values.first()?.encode();
-    for (i, v) in values[1..].iter().enumerate() {
+    values[1..].iter().position(|v| {
         let cur = v.encode();
-        if if OR_EQUAL { prev >= cur } else { prev > cur } {
-            return Some(i);
-        }
+        let bad = if OR_EQUAL { prev >= cur } else { prev > cur };
         prev = cur;
-    }
-    None
+        bad
+    })
 }
 
 #[inline(always)]

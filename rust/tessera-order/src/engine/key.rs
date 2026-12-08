@@ -295,13 +295,9 @@ impl PackedRuns {
         }
         let lt = bit_len(rem);
         let avail = (rem << (128 - lt)).leading_ones() as usize;
-        let lw = if max_bits - hw <= avail {
-            max_bits - hw
-        } else if rem.count_ones() as usize == avail {
-            avail
-        } else {
-            return None;
-        };
+        let lw = (max_bits - hw <= avail)
+            .then_some(max_bits - hw)
+            .or_else(|| (rem.count_ones() as usize == avail).then_some(avail))?;
         Some(Self([hs as u8, hw as u8, (lt - lw) as u8, lw as u8]))
     }
     #[cfg(test)]
@@ -443,23 +439,33 @@ unsafe impl<K: RadixKey> Extract<K> for Direct {
 const SMALL_WINDOW_BITS: usize = 8;
 const MAX_COUNT_BITS: usize = 16;
 
+#[inline]
 pub(crate) fn try_count_window<T, E: Extract<T>>(
     records: &mut [T],
-    low: usize,
-    width: usize,
+    varying: u128,
     parallel: bool,
 ) -> bool {
-    let (n, min_occ) = (records.len(), if parallel { 4 } else { 2 });
-    let ok = width >= 1
-        && (width <= SMALL_WINDOW_BITS
-            || (width <= MAX_COUNT_BITS
-                && (4096..=u32::MAX as usize).contains(&n)
-                && (1usize << width).saturating_mul(min_occ) <= n));
-    let Some(d) = E::DIRECT.filter(|d| d.count.is_some() && ok) else {
+    let Some(d) = E::DIRECT else { return false };
+    let Some(count) = d.count else { return false };
+    if varying == 0 {
+        return true;
+    }
+    let low = varying.trailing_zeros() as usize;
+    let (width, n, occ) = (
+        bit_len(varying) - low,
+        records.len(),
+        if parallel { 4 } else { 2 },
+    );
+    if width > SMALL_WINDOW_BITS
+        && (width > MAX_COUNT_BITS
+            || (varying.count_ones() as usize) + 2 < width
+            || !(4096..=u32::MAX as usize).contains(&n)
+            || (1usize << width).saturating_mul(occ) > n)
+    {
         return false;
-    };
+    }
     if n > 0 {
-        (d.count.unwrap())(records, low + d.shift, width, parallel);
+        count(records, low + d.shift, width, parallel);
     }
     true
 }
@@ -483,22 +489,18 @@ fn count_keys<K: RadixKey>(records: &mut [K], low: usize, width: usize, parallel
         k |= K::Encoded::from_usize(b) << shift;
         K::decode(k)
     };
-    let m = buckets - 1;
-    let tally = |s: &[K], dst: &mut [usize]| {
-        assert!(dst.len() > m);
-        s.iter()
-            .for_each(|r| dst[(r.encode() >> shift).to_usize() & m] += 1);
-    };
     #[cfg(feature = "rayon")]
     if parallel && records.len() >= 4096 {
         use rayon::prelude::*;
         let threads = rayon::current_num_threads().max(1);
-        let target = records.len().div_ceil(threads).max(1);
+        let shard = records.len().div_ceil(threads).max(1);
         let counts = records
-            .par_chunks(target)
+            .par_chunks(shard)
             .map(|chunk| {
-                let mut c = alloc::vec![0usize; buckets];
-                tally(chunk, &mut c);
+                let (mut c, m) = (alloc::vec![0usize; buckets], buckets - 1);
+                for &r in chunk {
+                    c[(r.encode() >> shift).to_usize() & m] += 1;
+                }
                 c
             })
             .reduce_with(|mut a, b| {
@@ -506,11 +508,11 @@ fn count_keys<K: RadixKey>(records: &mut [K], low: usize, width: usize, parallel
                 a
             })
             .unwrap();
-        let (mut bands, mut rest) = (alloc::vec::Vec::with_capacity(threads), records);
-        let (mut b0, mut acc) = (0, 0);
+        let cap = (records.len() / (8 * threads)).max(1024);
+        let (mut bands, mut rest, mut b0, mut acc) = (alloc::vec::Vec::new(), records, 0, 0);
         for (b, &c) in counts.iter().enumerate() {
             acc += c;
-            if acc >= target || b + 1 == buckets {
+            if acc >= cap || b + 1 == buckets {
                 if acc > 0 {
                     let (band, tail) = rest.split_at_mut(acc);
                     rest = tail;
@@ -526,15 +528,19 @@ fn count_keys<K: RadixKey>(records: &mut [K], low: usize, width: usize, parallel
     }
     #[cfg(not(feature = "rayon"))]
     let _ = parallel;
-    let (mut stack, mut heap) = ([0usize; 1 << SMALL_WINDOW_BITS], alloc::vec::Vec::new());
-    let counts = if width <= SMALL_WINDOW_BITS {
-        &mut stack[..buckets]
+    if width <= SMALL_WINDOW_BITS {
+        let mut c = [0usize; 1 << SMALL_WINDOW_BITS];
+        for &r in &*records {
+            c[((r.encode() >> shift) & mask).to_usize() & 255] += 1;
+        }
+        fill_runs(records, &c[..buckets], 0, decode);
     } else {
-        heap.resize(buckets, 0);
-        &mut heap[..]
-    };
-    tally(records, counts);
-    fill_runs(records, counts, 0, decode);
+        let (mut c, m) = (alloc::vec![0usize; buckets], buckets - 1);
+        for &r in &*records {
+            c[(r.encode() >> shift).to_usize() & m] += 1;
+        }
+        fill_runs(records, &c, 0, decode);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -748,8 +754,7 @@ mod tests {
             expected.sort();
             assert!(try_count_window::<_, Direct>(
                 &mut actual,
-                low,
-                width,
+                ((1u128 << width) - 1) << low,
                 false
             ));
             assert_eq!(actual, expected);
@@ -757,7 +762,11 @@ mod tests {
             let mut rev: Vec<_> = input.iter().copied().map(Reverse).collect();
             let mut expected_rev = rev.clone();
             expected_rev.sort();
-            assert!(try_count_window::<_, Direct>(&mut rev, low, width, false));
+            assert!(try_count_window::<_, Direct>(
+                &mut rev,
+                ((1u128 << width) - 1) << low,
+                false
+            ));
             assert_eq!(rev, expected_rev);
         }
         check(&[true, false, true, false], 0, 1);
@@ -774,7 +783,7 @@ mod tests {
             .collect();
         let mut expected: Vec<_> = negative.iter().map(|key| key.to_bits()).collect();
         expected.sort_by_key(|&bits| f32::from_bits(bits).encode());
-        assert!(try_count_window::<_, Direct>(&mut negative, 0, 8, false));
+        assert!(try_count_window::<_, Direct>(&mut negative, 0xff, false));
         assert_eq!(
             negative.iter().map(|key| key.to_bits()).collect::<Vec<_>>(),
             expected

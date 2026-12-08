@@ -189,11 +189,15 @@ fn merge_order<V: Ord>(l: Option<(u8, V, V)>, r: Option<(u8, V, V)>) -> Option<(
 }
 
 fn finish_chunk_order<V>(r: Option<Option<(u8, V, V)>>) -> Order {
-    match r.flatten().map_or(0, |(m, _, _)| m) {
-        m if m & 1 != 0 => Order::Ascending,
-        m if m & 4 != 0 => Order::DescendingStrict,
-        m if m & 2 != 0 => Order::DescendingTies,
-        _ => Order::Unsorted,
+    let Some(Some((m, _, _))) = r else {
+        return Order::Unsorted;
+    };
+    if m & 1 != 0 {
+        Order::Ascending
+    } else if m & 4 != 0 {
+        Order::DescendingStrict
+    } else {
+        Order::DescendingTies
     }
 }
 
@@ -286,9 +290,8 @@ impl<T: Send, E: Extract<T> + Clone + Send + Sync> Sorter<'_, T, E> {
         if records.len() < 4 * self.2 {
             return self.sort_node(records, varying, req);
         }
-        let (low, span) = (varying.trailing_zeros() as usize, bit_len(varying));
-        if (req == ALL || span - low <= SPLIT_BITS)
-            && key::try_count_window::<T, E>(records, low, span - low, true)
+        if (req == ALL || bit_len(varying) - varying.trailing_zeros() as usize <= SPLIT_BITS)
+            && key::try_count_window::<T, E>(records, varying, true)
         {
             return;
         }
@@ -308,42 +311,37 @@ impl<T: Send, E: Extract<T> + Clone + Send + Sync> Sorter<'_, T, E> {
         shards: usize,
         req: usize,
     ) {
-        let defer = if shards > 1 && split.candidate != 0 {
-            (records.len() / shards)
-                .max(MIN_PARALLEL_BYTES / size_of::<T>().max(1))
-                .max(4 * self.2)
+        let min_b = MIN_PARALLEL_BYTES / size_of::<T>().max(1);
+        let defer = if shards > 1 && split.1 != 0 {
+            (records.len() / shards).max(min_b).max(4 * self.2)
         } else {
             usize::MAX
         };
         let (pool, ext, tile_len) = (std::sync::Mutex::new(Vec::new()), &*self.1, self.2);
+        let lock = || pool.lock().unwrap_or_else(|e| e.into_inner());
         let visit = |bucket: usize, range: Range<usize>, child: &mut [T]| {
-            if split.candidate == 0 || split.finished == Some(bucket) || child.len() > defer {
+            if split.1 == 0 || split.2 == Some(bucket) || child.len() > defer {
                 return;
             }
-            let Some(sub_req) = project(req, range) else {
+            let Some(sub) = project(req, range) else {
                 return;
             };
             let mut key = ext.clone();
-            let Some(v) = prepare_slice::<false, _, _>(child, split.candidate, &mut key, tile_len)
-            else {
+            let Some(v) = prepare_slice::<false, _, _>(child, split.1, &mut key, tile_len) else {
                 return;
             };
-            let mut ws = pool
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pop()
-                .unwrap_or_else(Workspace::new);
+            let mut ws = lock().pop().unwrap_or_else(Workspace::new);
             let cap = tile::finishing_capacity::<T>(child.len(), v, tile_len);
-            Sorter(&mut ws, &mut key, cap).sort_node(child, v, sub_req);
-            pool.lock().unwrap_or_else(|e| e.into_inner()).push(ws);
+            Sorter(&mut ws, &mut key, cap).sort_node(child, v, sub);
+            lock().push(ws);
         };
         let (e, blk) = (self.1.clone(), &mut self.0.block);
         macro_rules! run {
             ($c:expr) => {
-                block::partition_parallel(records, split.radix, $c, blk, shards, &visit)
+                block::partition_parallel(records, split.0, $c, blk, shards, &visit)
             };
         }
-        let ends = match split.kind {
+        let ends = match split.3 {
             SplitKind::Equal(r) => run!(KeyRank(e, r)),
             SplitKind::Digit(sh) => run!(KeyDigit(e, sh)),
             SplitKind::Packed(p) => run!(KeyRuns(e, p)),
@@ -351,19 +349,15 @@ impl<T: Send, E: Extract<T> + Clone + Send + Sync> Sorter<'_, T, E> {
         drop(pool);
         let mut start = 0;
         for (b, &end) in ends.iter().enumerate() {
-            let (s, e) = (start, end);
-            start = end;
-            if e - s > defer
-                && split.finished != Some(b)
-                && let Some(sub_req) = project(req, s..e)
-                && let Some(v) = prepare_parallel::<false, _, _>(
-                    &mut records[s..e],
-                    split.candidate,
-                    self.1,
-                    self.2,
-                )
+            let band = core::mem::replace(&mut start, end)..end;
+            if band.len() > defer
+                && split.2 != Some(b)
+                && let Some(sub) = project(req, band.clone())
             {
-                self.sort_root(&mut records[s..e], v, sub_req);
+                let sl = &mut records[band];
+                if let Some(v) = prepare_parallel::<false, _, _>(sl, split.1, self.1, self.2) {
+                    self.sort_root(sl, v, sub);
+                }
             }
         }
     }

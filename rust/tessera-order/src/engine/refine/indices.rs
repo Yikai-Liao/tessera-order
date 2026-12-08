@@ -42,22 +42,20 @@ pub(super) struct Prefix {
 impl Prefix {
     pub(super) fn new(len: usize, varying: u128, use_spare: bool) -> Self {
         let bits = bit_len((len - 1) as u128);
-        let spare = usize::BITS as usize - bits;
-        if !use_spare || varying == 0 {
-            return Self {
-                bits,
-                shift: 0,
-                top: 0,
-                rem: varying,
-            };
-        }
-        let top = bit_len(varying);
-        let shift = top - (top - varying.trailing_zeros() as usize).min(spare);
+        let hi = if use_spare { bit_len(varying) } else { 0 };
+        let shift = hi
+            - (hi.saturating_sub(varying.trailing_zeros() as usize))
+                .min(usize::BITS as usize - bits);
+        let (top, rem) = if hi == 0 {
+            (0, varying)
+        } else {
+            (varying >> shift, varying & ((1u128 << shift) - 1))
+        };
         Self {
             bits,
             shift,
-            top: varying >> shift,
-            rem: varying & ((1u128 << shift) - 1),
+            top,
+            rem,
         }
     }
     #[inline(always)]
@@ -108,13 +106,8 @@ fn order_indices<T, E: Extract<T>>(
         .max(varying.trailing_zeros() as usize);
     let lower = varying & ((1u128 << shift) - 1);
     let p = Prefix::new(len, lower, len.div_ceil(BANDS) > BANDS);
-    let ends = scatter_indices(
-        values,
-        indices,
-        |r| ext.key(r).to_u128(),
-        shift,
-        |k, s| p.pack(k, s),
-    );
+    let mut kf = |r: &T| ext.key(r).to_u128();
+    let ends = scatter_indices(values, indices, &mut kf, shift, |k, s| p.pack(k, s));
     if lower == 0 {
         return None;
     }

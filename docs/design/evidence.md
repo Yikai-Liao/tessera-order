@@ -155,7 +155,7 @@ The same five-block study also tested 1M random 128B records with repeated maxim
 
 Local Ryzen 7 8845H ratios (reference / Tessera; full-sort reference `ddb2f6d`). Run sparse discovery *after* insertion and *after* parallel scheduling: trying it first on 65,536 1%-adjacent-swap records slowed throughput (0.31× `u64`, 0.68× 16B rows, 0.58× 128B records), and running it before parallel scheduling on 1M distant-swap records slowed 4-worker sorts (0.73×/0.80×/0.96×). On 65,536 random 128B records against `select_nth_unstable_by_key`, bounded ends reached 1.15–1.26× at ranks 1–4 and 0.67× at rank 0, while the median reached 0.48× (`random`) and 0.38× (`d16`); whole-slice tie checks (0.53×) and membership bitmaps (0.43×) still moved payloads stably. Keep the disjointness proof bounded to the end.
 
-In `refine.rs::order_indices` (stable source permutations), routing packed index words through a fresh root partition was +29.7% slower than `ddb2f6d` on 65,536 random `u64`, while bare indices without packing dropped 1M random 128B argsort from 6.80× to 3.68× vs `slice::sort` index sorting; direct sparse span application raised 65,536-record 99%-skew wide-record cached-key sorting from 0.87× to 2.70× vs `slice::sort_by_cached_key`.
+In `refine/indices.rs` (stable source permutations), routing packed index words through a fresh root partition was +29.7% slower than `ddb2f6d` on 65,536 random `u64`, while bare indices without packing dropped 1M random 128B argsort from 6.80× to 3.68× vs `slice::sort` index sorting; direct sparse span application raised 65,536-record 99%-skew wide-record cached-key sorting from 0.87× to 2.70× vs `slice::sort_by_cached_key`.
 
 #### Stable endpoints
 
@@ -175,7 +175,7 @@ Reverse and `d16` endpoints improved across all three widths. In initial cross-b
 
 ### Pre-0.2 serial operation and category baselines
 
-These screens cover the pre-0.2 development surface (including operations [removed before 0.2](operation-extensions-proposal.md#release-surface-alignment)) and predate packed index routing (`order_indices`); current comparisons live on the [implementations page](../benchmarks/implementations.md).
+These screens cover the pre-0.2 development surface (including operations [removed before 0.2](operation-extensions-proposal.md#release-surface-alignment)) and predate `refine/indices.rs`; current comparisons live on the [implementations page](../benchmarks/implementations.md).
 
 - **Pre-0.2 serial slice operations (65,536 and 262,144 records; `u64`, 16B rows, 128B records × `random`/`d16`/`zipf2`; 9 paired blocks):** random partial workloads saved substantial work against stable full-sort references (`slice::sort`, Glidesort, Radsort), while native unstable `select_nth_unstable` beat stable selection on every measured Top-k/prefix case and most single ranks (weaker tie contract). Stable-opponent losses were concentrated in `zipf2` (argsort 0.83–0.99× vs `slice::sort`, segments/multiple-selection 0.79–0.86× vs `slice::sort`) and 128B segments vs Radsort (0.90–0.98×).
 - **Removed category partition entries (i7-10875H, 3 blocks, 4,096 and 65,536 records, 2/7/257 categories):** dedicated category movement beat sorting compositions on 117/126 pairs; all 9 losses were constant-category 128B records (+5.7% to +37.5% vs `slice::sort`/Glidesort, +1.5% vs Radsort), where distribution still moved records even when all keys fell in one bucket. At 257 categories and 65,536 `u64`, peak extra heap reached 1.18 MB (> 524 KB input) from block floors.
@@ -193,8 +193,8 @@ Ownership is concentrated rather than proven minimal (paths under `rust/tessera-
 |---|---|---|
 | Sampling | `refine.rs::KeySample` advises equality/occupancy (never certifies ownership/progress); `refine.rs::probe_order` samples adjacent order. | `explain/routing.md` |
 | Tile capacity | `tile.rs::capacity` and `finishing_capacity` derive counts from byte and `Cursor` budgets. | `explain/tiles.md` (planned via `trace.rs`) |
-| Partition selection | `plan_node` feeds serial `execute_node` and parallel `sort_root`; both classify directly from `NodePlan` (`run_split!`) and `NodePlan::split_meta`, consuming the top varying bit. | `explain/routing.md`, recovery/inconsistent-key tests |
-| Block layout | `block.rs` owns chains, [block sizing and scratch/free-reserve split](../explain/block-partition.md#choosing-the-block-size), scatter recovery, `DESCRIPTOR_BYTES` metadata costs and one `AtomicU32`-locked source ledger for serial and parallel completion. | `explain/block-partition.md` (replayed via `trace.rs`) |
+| Partition selection | `plan_node` feeds serial `execute_node` and parallel `sort_root`; both classify with `KeyDigit`/`KeyRank`/`KeyRuns` and `Split::finished`, consuming the top varying bit. | `explain/routing.md`, recovery/inconsistent-key tests |
+| Block layout | `block.rs` owns chains, [block sizing and scratch/free-reserve split](../explain/block-partition.md#choosing-the-block-size), scatter recovery, `SyncMode`-parameterized descriptor costs and one source ledger for serial and parallel completion. | `explain/block-partition.md` (replayed via `trace.rs`) |
 | Task size | `refine/parallel.rs` owns cutoff, shard quota and scratch pool; `block::partition_parallel` clamps shards and runs bucket finishing. Reentrant callbacks forbid assuming one live buffer per worker. | `design/engine.md`, parallel/memory tests |
 
 <a id="post-ledger-simplification-proposal"></a>

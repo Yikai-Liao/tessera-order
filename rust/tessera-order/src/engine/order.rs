@@ -185,18 +185,17 @@ pub(crate) fn confirm_descending<T, E: Extract<T>>(
 
 #[inline]
 pub(crate) fn confirm_equal<T, E: Extract<T>>(r: &[T], e: &mut E, anchor: E::Value) -> bool {
-    if let Some(f) = direct::<T, E>(r, SIMD_PAIR_MIN).and_then(|d| d.bits) {
+    if let Some(f) = direct::<T, E>(r, SIMD_MIN).and_then(|d| d.bits) {
         return e.key(&r[0]) == anchor && f(r, E::KEY_MASK, true) == 0;
     }
-    r.chunks(64).all(|block| {
-        let (mut u, mut inter) = (anchor, anchor);
-        for rec in block {
-            let k = e.key(rec);
-            u |= k;
-            inter = inter & k;
+    let (chunks, tail) = r.as_chunks::<4>();
+    chunks.iter().all(|c| {
+        let mut ok = true;
+        for rec in c {
+            ok &= e.key(rec) == anchor;
         }
-        u == inter
-    })
+        ok
+    }) && tail.iter().all(|rec| e.key(rec) == anchor)
 }
 
 #[cfg(test)]

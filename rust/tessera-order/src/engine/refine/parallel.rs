@@ -2,7 +2,8 @@
 
 //! Parallel root partition, parallel argsort and completion of materialized buckets.
 
-use super::*;
+use super::{indices::Prefix, *};
+use crate::engine::key::{Indexed, PrefixWords};
 use rayon::prelude::*;
 
 const MIN_PARALLEL_BYTES: usize = 1 << 20;
@@ -272,23 +273,21 @@ impl<T: Send, E: Extract<T> + Clone + Send + Sync> Sorter<'_, T, E> {
         let shards = rayon::current_num_threads()
             .min((records.len().saturating_mul(size_of::<T>()) / MIN_TASK_BYTES).max(1));
         let plan = plan_node(records, varying, self.2, shards, self.1);
-        if matches!(plan, NodePlan::Runs { .. }) {
+        let Ok(split) = plan.into_split(varying) else {
             return self.execute_node(records, varying, plan, req);
-        }
-        self.partition_root(records, varying, plan, shards, req);
+        };
+        self.partition_root(records, split, shards, req);
     }
 
     fn partition_root(
         &mut self,
         records: &mut [T],
-        varying: u128,
-        plan: NodePlan<E::Value>,
+        split: Split<E::Value>,
         shards: usize,
         req: usize,
     ) {
-        let (radix, rem, done) = plan.split_meta(varying).unwrap();
         let min_b = MIN_PARALLEL_BYTES / size_of::<T>().max(1);
-        let defer = if shards > 1 && rem != 0 {
+        let defer = if shards > 1 && split.1 != 0 {
             (records.len() / shards).max(min_b).max(4 * self.2)
         } else {
             usize::MAX
@@ -296,14 +295,14 @@ impl<T: Send, E: Extract<T> + Clone + Send + Sync> Sorter<'_, T, E> {
         let (pool, ext, tile_len) = (std::sync::Mutex::new(Vec::new()), &*self.1, self.2);
         let lock = || pool.lock().unwrap_or_else(|e| e.into_inner());
         let visit = |bucket: usize, range: Range<usize>, child: &mut [T]| {
-            if rem == 0 || done == Some(bucket) || child.len() > defer {
+            if split.1 == 0 || split.2 == Some(bucket) || child.len() > defer {
                 return;
             }
             let Some(sub) = project(req, range) else {
                 return;
             };
             let mut key = ext.clone();
-            let Some(v) = prepare_slice::<false, _, _>(child, rem, &mut key, tile_len) else {
+            let Some(v) = prepare_slice::<false, _, _>(child, split.1, &mut key, tile_len) else {
                 return;
             };
             let mut ws = lock().pop().unwrap_or_else(Workspace::new);
@@ -311,21 +310,27 @@ impl<T: Send, E: Extract<T> + Clone + Send + Sync> Sorter<'_, T, E> {
             Sorter(&mut ws, &mut key, cap).sort_node(child, v, sub);
             lock().push(ws);
         };
-        let blk = &mut self.0.block;
-        let ends = run_split!(plan, varying, |cls| {
-            let mut e = self.1.clone();
-            block::partition_parallel(records, radix, move |x| cls(&mut e, x), blk, shards, &visit)
-        });
+        let (e, blk) = (self.1.clone(), &mut self.0.block);
+        macro_rules! run {
+            ($c:expr) => {
+                block::partition_parallel(records, split.0, $c, blk, shards, &visit)
+            };
+        }
+        let ends = match split.3 {
+            SplitKind::Equal(r) => run!(KeyRank(e, r)),
+            SplitKind::Digit(sh) => run!(KeyDigit(e, sh)),
+            SplitKind::Packed(p) => run!(KeyRuns(e, p)),
+        };
         drop(pool);
         let mut start = 0;
         for (b, &end) in ends.iter().enumerate() {
             let band = core::mem::replace(&mut start, end)..end;
             if band.len() > defer
-                && done != Some(b)
+                && split.2 != Some(b)
                 && let Some(sub) = project(req, band.clone())
             {
                 let sl = &mut records[band];
-                if let Some(v) = prepare_parallel::<false, _, _>(sl, rem, self.1, self.2) {
+                if let Some(v) = prepare_parallel::<false, _, _>(sl, split.1, self.1, self.2) {
                     self.sort_root(sl, v, sub);
                 }
             }

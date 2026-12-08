@@ -1,17 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 use super::*;
-use crate::engine::key::{ByKey, Extract, Unsigned};
-fn lock_any<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-fn key_digit<T, E: Extract<T> + Clone + Send>(
-    mut e: E,
-    sh: usize,
-) -> impl FnMut(&T) -> usize + Clone + Send {
-    let s = E::Value::from_usize(sh);
-    move |r| (e.key(r) >> s).to_usize()
-}
+use crate::engine::key::{ByKey, Extract, KeyDigit};
 use crate::engine::unwind::{Drops, Tracked};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -22,9 +12,9 @@ fn transfers_recycle_only_sources_outside_the_final_range() {
         let mut scratch = [0u32; 4];
         let input_ptr = input.as_mut_ptr();
         let expected = input[(physical - 1) * 4..(physical - 1) * 4 + len].to_vec();
-        let mut owners = Vec::from([FREE, FREE, FREE].map(AtomicU32::new));
-        *owners[physical].get_mut() = 0;
-        let storage = Storage::<_, true> {
+        let mut owners = vec![Mutex::new(FREE), Mutex::new(FREE), Mutex::new(FREE)];
+        *owners[physical].get_mut().unwrap() = 0;
+        let storage = Storage::<_, Parallel> {
             scratch_bases: vec![scratch.as_mut_ptr()],
             local_scratch_shift: 0,
             input: input_ptr,
@@ -41,7 +31,7 @@ fn transfers_recycle_only_sources_outside_the_final_range() {
         assert_eq!(storage.transfer(0, start, &mut free, 0), len);
         assert_eq!(&input[start..start + len], expected);
         assert_eq!(
-            storage.owners[physical].load(Ordering::Relaxed),
+            *Parallel::acquire(&storage.owners[physical]),
             expected_owner
         );
         assert_eq!(free.contains(&(physical as u32)), expected_owner == FREE);
@@ -55,10 +45,10 @@ fn finish_records<T: Send, E: Extract<T> + Clone + Send>(
     shards: usize,
     finish: &(dyn Fn(&mut [T]) + Sync),
 ) {
-    partition_sharded::<{ !cfg!(miri) }, _>(
+    partition_sharded::<{ !cfg!(miri) }, _, _>(
         records,
         3,
-        key_digit(key, 5),
+        KeyDigit::new(key, 5),
         &mut Buffers::new(),
         shards,
         block_size,
@@ -84,10 +74,10 @@ fn sparse_buckets_keep_directory_ends() {
             ends.push(end);
         }
         let seen = Mutex::new([false; 8]);
-        let actual_ends = partition_sharded::<{ !cfg!(miri) }, _>(
+        let actual_ends = partition_sharded::<{ !cfg!(miri) }, _, _>(
             &mut records,
             3,
-            key_digit(ByKey(|record: &(u32, String)| record.0), 5),
+            KeyDigit::new(ByKey(|record: &(u32, String)| record.0), 5),
             &mut Buffers::new(),
             shards,
             5,
@@ -96,14 +86,17 @@ fn sparse_buckets_keep_directory_ends() {
                 assert_eq!(range, start..ends[bucket]);
                 assert_eq!(range.len(), band.len());
                 assert!(!band.is_empty());
-                assert!(!core::mem::replace(&mut lock_any(&seen)[bucket], true));
+                assert!(!core::mem::replace(
+                    &mut Parallel::acquire(&seen)[bucket],
+                    true
+                ));
                 band.sort_by_key(|record| record.0);
                 assert_eq!(band, &expected[range]);
             }),
         );
         assert_eq!(actual_ends, ends);
         assert_eq!(
-            *lock_any(&seen),
+            *Parallel::acquire(&seen),
             [false, true, false, false, false, true, false, false]
         );
         assert_eq!(records, expected);
@@ -186,13 +179,13 @@ fn concurrent_borrows_keep_records() {
     let mut scratch: Vec<MaybeUninit<BorrowedRecord<'_>>> = Vec::with_capacity(2);
     scratch.resize_with(2, MaybeUninit::uninit);
     let scratch_pointer = scratch.as_mut_ptr().cast::<BorrowedRecord<'_>>();
-    let storage = Storage::<_, true> {
+    let storage = Storage::<_, Parallel> {
         scratch_bases: vec![scratch_pointer.cast()],
         local_scratch_shift: 1,
         input,
         scratch_blocks: 2,
         block_size: 1,
-        owners: [FREE, FREE, 0, 1].into_iter().map(AtomicU32::new).collect(),
+        owners: [FREE, FREE, 0, 1].into_iter().map(Mutex::new).collect(),
         sources: [2u32, 3]
             .into_iter()
             .map(|physical| Source {
@@ -276,12 +269,12 @@ fn suspended_caches_keep_progress() {
         let records =
             unsafe { core::slice::from_raw_parts_mut(input.add(shard * SHARD_LEN), SHARD_LEN) };
         let mut sorter = Partition::new(records, BUCKETS, BLOCK, buffers);
-        sorter.step(&mut (), |_, record: &(u32, usize)| record.0 as usize);
+        sorter.step(&mut |record: &(u32, usize)| record.0 as usize);
         shards.push(sorter);
     }
     // SAFETY: these partitions cover the records in order from their ancestor.
     let mut completion =
-        unsafe { build_completion::<true, _>(input, SHARDS * SHARD_LEN, &mut shards) };
+        unsafe { build_completion::<_, Parallel>(input, SHARDS * SHARD_LEN, &mut shards) };
     let storage = &completion.storage;
     let buckets = &mut completion.buckets;
     assert!(
@@ -289,22 +282,22 @@ fn suspended_caches_keep_progress() {
             .iter()
             .all(|bucket| bucket.pending_sources.len() == 68 && bucket.band.len() == BUCKET_LEN)
     );
-    assert_eq!(lock_vec(&storage.free[BUCKETS]).len(), 192);
+    assert_eq!(Parallel::acquire(&storage.free[BUCKETS]).len(), 192);
     for helper in [0, 2, 4, 6] {
         buckets[helper].finish(storage, None::<fn(usize, Range<usize>, &mut [_])>);
     }
     for cache in 1..storage.free.len() {
-        let mut free = lock_any(&storage.free[cache]);
-        lock_any(&storage.free[0]).append(&mut free);
+        let mut free = Parallel::acquire(&storage.free[cache]);
+        Parallel::acquire(&storage.free[0]).append(&mut free);
     }
-    let held = lock_any(&storage.free[0]).len();
+    let held = Parallel::acquire(&storage.free[0]).len();
     let result = unwind::catch(|| {
         for victim in [8, 10, 12, 14] {
             buckets[victim].finish(storage, None::<fn(usize, Range<usize>, &mut [_])>);
         }
     });
     assert!(
-        lock_any(&storage.free[0]).len() < held,
+        Parallel::acquire(&storage.free[0]).len() < held,
         "victims must steal a helper block"
     );
     for bucket in buckets {
@@ -332,10 +325,10 @@ fn streamed_borrows_reenter_and_recover() {
                 .map(|(id, value)| (((id * 7919 + 73) % 256) as u32, id, value))
                 .collect();
             let result = unwind::catch(|| {
-                partition_sharded::<{ !cfg!(miri) }, _>(
+                partition_sharded::<{ !cfg!(miri) }, _, _>(
                     &mut records,
                     3,
-                    key_digit(ByKey(|record: &(u32, usize, &mut Cell<usize>)| record.0), 5),
+                    KeyDigit::new(ByKey(|record: &(u32, usize, &mut Cell<usize>)| record.0), 5),
                     &mut Buffers::new(),
                     shards,
                     block_size,
@@ -387,10 +380,11 @@ fn scheduler_panic_restores_owners() {
             // SAFETY: the shard borrows all records from their ancestor.
             let records = unsafe { core::slice::from_raw_parts_mut(input, len) };
             let mut sorter = Partition::new(records, 4, 3, &mut buffers);
-            sorter.step(&mut (), |_, record: &Tracked| record.id * 37 % 4);
+            sorter.step(&mut |record: &Tracked| record.id * 37 % 4);
             let mut shards = [sorter];
             // SAFETY: one shard covers all records from their ancestor.
-            let mut completion = unsafe { build_completion::<true, _>(input, len, &mut shards) };
+            let mut completion =
+                unsafe { build_completion::<_, Parallel>(input, len, &mut shards) };
             let completed = AtomicUsize::new(0);
             let run = |bucket: &mut Bucket| {
                 bucket.finish(

@@ -113,6 +113,7 @@ macro_rules! all_radix_keys {
         u: [ $($uty:ty),+ ];
         s: [ $(($sty:ty, $su:ty)),+ ];
         f: [ $(($fty:ty, $fu:ty)),+ ];
+        nz: [ $($nz:ty),+ ];
         arr: [ $($an:literal),+ ];
         sk: [ $($sk:ty),+ ];
         tup: [ $($ti:ident),+ ]
@@ -131,31 +132,25 @@ macro_rules! all_radix_keys {
                 #[inline] fn encode(self) -> Self { self }
                 #[inline] fn decode(e: Self) -> Self { e }
             }
-            impl SimdKey for NonZero<$uty> { type Vec<S: Simd> = S::u64s; }
-            impl RadixKey for NonZero<$uty> {
-                type Encoded = $uty; type Width = <$uty as RadixKey>::Width;
-                #[inline] fn encode(self) -> $uty { self.get() }
-                #[inline] fn decode(e: $uty) -> Self { NonZero::new(e).expect("non-zero") }
-            }
         )+
-        $(
-            impl RadixKey for $sty {
-                type Encoded = $su; type Width = Width<{ <$su>::BITS as usize }>;
-                #[inline] fn encode(self) -> $su { (self as $su) ^ (1 << (<$su>::BITS - 1)) }
-                #[inline] fn decode(e: $su) -> $sty { (e ^ (1 << (<$su>::BITS - 1))) as $sty }
-            }
-            impl SimdKey for NonZero<$sty> { type Vec<S: Simd> = S::u64s; }
-            impl RadixKey for NonZero<$sty> {
-                type Encoded = $su; type Width = <$sty as RadixKey>::Width;
-                #[inline] fn encode(self) -> $su { self.get().encode() }
-                #[inline] fn decode(e: $su) -> Self { NonZero::new(<$sty>::decode(e)).expect("non-zero") }
-            }
-        )+
+        $( impl RadixKey for $sty {
+            type Encoded = $su; type Width = Width<{ <$su>::BITS as usize }>;
+            #[inline] fn encode(self) -> $su { (self as $su) ^ (1 << (<$su>::BITS - 1)) }
+            #[inline] fn decode(e: $su) -> $sty { (e ^ (1 << (<$su>::BITS - 1))) as $sty }
+        } )+
         $( impl RadixKey for $fty {
             type Encoded = $fu; type Width = Width<{ <$fu>::BITS as usize }>;
             #[inline] fn encode(self) -> $fu { let b = self.to_bits(); b ^ ((0 as $fu).wrapping_sub(b >> (<$fu>::BITS - 1)) | (1 << (<$fu>::BITS - 1))) }
             #[inline] fn decode(e: $fu) -> $fty { <$fty>::from_bits(e ^ (((e >> (<$fu>::BITS - 1)).wrapping_sub(1)) | (1 << (<$fu>::BITS - 1)))) }
         } )+
+        $(
+            impl SimdKey for NonZero<$nz> { type Vec<S: Simd> = S::u64s; }
+            impl RadixKey for NonZero<$nz> {
+                type Encoded = <$nz as RadixKey>::Encoded; type Width = <$nz as RadixKey>::Width;
+                #[inline] fn encode(self) -> Self::Encoded { self.get().encode() }
+                #[inline] fn decode(e: Self::Encoded) -> Self { NonZero::new(<$nz>::decode(e)).expect("non-zero") }
+            }
+        )+
         $( impl RadixKey for [u8; $an] {
             type Width = Width<{ $an * 8 }>; type Encoded = <Self::Width as BitWidth>::Encoded;
             #[inline] fn encode(self) -> Self::Encoded { let mut b = [0u8; 16]; b[16 - $an..].copy_from_slice(&self); Self::Encoded::from_u128(u128::from_be_bytes(b)) }
@@ -224,6 +219,7 @@ all_radix_keys!(
     u: [ u8, u16, u32, u64, u128, usize ];
     s: [ (i8, u8), (i16, u16), (i32, u32), (i64, u64), (i128, u128), (isize, usize) ];
     f: [ (f32, u32), (f64, u64) ];
+    nz: [ u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize ];
     arr: [ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 ];
     sk: [ bool, char, u128, i128 ];
     tup: [ C, D, E, F, G, H, I, J, K, L, M, N, O, P ]
@@ -368,6 +364,53 @@ unsafe impl<T, E: Extract<T>, const SHIFT: usize> Extract<T> for KeyHalf<E, SHIF
     }
 }
 
+// SAFETY: forwards directly to the borrowed extractor.
+unsafe impl<T, E: Extract<T>> Extract<T> for &mut E {
+    const DIRECT: Option<DirectKeys<T>> = E::DIRECT;
+    const PURE_KEY: bool = E::PURE_KEY;
+    type Value = E::Value;
+    const KEY_MASK: u128 = E::KEY_MASK;
+    #[inline(always)]
+    fn key(&mut self, record: &T) -> Self::Value {
+        (**self).key(record)
+    }
+}
+
+use crate::engine::block::Classify;
+
+#[derive(Clone)]
+pub(crate) struct KeyDigit<E, V>(pub E, pub V);
+#[cfg(all(test, feature = "rayon"))]
+impl<E, V: Unsigned> KeyDigit<E, V> {
+    pub(crate) fn new(e: E, shift: usize) -> Self {
+        Self(e, V::from_usize(shift))
+    }
+}
+impl<T, E: Extract<T>> Classify<T> for KeyDigit<E, E::Value> {
+    #[inline(always)]
+    fn bucket(&mut self, r: &T) -> usize {
+        (self.0.key(r) >> self.1).to_usize()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct KeyRank<E, V>(pub E, pub Rank<V>);
+impl<T, E: Extract<T>> Classify<T> for KeyRank<E, E::Value> {
+    #[inline(always)]
+    fn bucket(&mut self, r: &T) -> usize {
+        self.1.bucket(self.0.key(r))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct KeyRuns<E>(pub E, pub PackedRuns);
+impl<T, E: Extract<T>> Classify<T> for KeyRuns<E> {
+    #[inline(always)]
+    fn bucket(&mut self, r: &T) -> usize {
+        self.1.bucket(self.0.key(r))
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ByKey<F>(pub F);
 // SAFETY: user callbacks retain cached classifications.
@@ -446,8 +489,9 @@ fn count_keys<K: RadixKey>(records: &mut [K], low: usize, width: usize, parallel
         k |= K::Encoded::from_usize(b) << shift;
         K::decode(k)
     };
-    let count_into = |ch: &[K], out: &mut [usize]| {
+    let count_one = |ch: &[K]| {
         if width <= SMALL_WINDOW_BITS {
+            let mut o = [0usize; 1 << SMALL_WINDOW_BITS];
             for sub in ch.chunks(1 << 30) {
                 let (mut a, mut b) = ([0u32; 256], [0u32; 256]);
                 let (pairs, rem) = sub.as_chunks::<2>();
@@ -458,33 +502,43 @@ fn count_keys<K: RadixKey>(records: &mut [K], low: usize, width: usize, parallel
                 for &x in rem {
                     a[(x.encode() >> shift).to_usize() & m & 255] += 1;
                 }
-                for (slot, (&x, &y)) in out.iter_mut().zip(a.iter().zip(&b)) {
-                    *slot += (x + y) as usize;
+                for i in 0..buckets {
+                    o[i] += (a[i] + b[i]) as usize;
                 }
             }
+            Ok(o)
         } else {
-            assert!(m < out.len());
+            let mut v = alloc::vec![0usize; buckets];
+            assert!(m < v.len());
             for &r in ch {
-                out[(r.encode() >> shift).to_usize() & m] += 1;
+                v[(r.encode() >> shift).to_usize() & m] += 1;
             }
+            Err(v)
         }
     };
+    fn sl(h: &mut Result<[usize; 256], alloc::vec::Vec<usize>>, n: usize) -> &mut [usize] {
+        match h {
+            Ok(a) => &mut a[..n],
+            Err(v) => &mut v[..],
+        }
+    }
     #[cfg(feature = "rayon")]
     if parallel && records.len() >= 4096 {
         use rayon::prelude::*;
         let threads = rayon::current_num_threads().max(1);
-        let counts = records
-            .par_chunks(records.len().div_ceil(threads).max(1))
-            .map(|ch| {
-                let mut h = alloc::vec![0usize; buckets];
-                count_into(ch, &mut h);
-                h
-            })
-            .reduce_with(|mut a, b| {
-                a.iter_mut().zip(b).for_each(|(p, q)| *p += q);
+        let shard = records.len().div_ceil(threads).max(1);
+        let mut total = records
+            .par_chunks(shard)
+            .map(count_one)
+            .reduce_with(|mut a, mut b| {
+                sl(&mut a, buckets)
+                    .iter_mut()
+                    .zip(&*sl(&mut b, buckets))
+                    .for_each(|(p, q)| *p += *q);
                 a
             })
             .unwrap();
+        let counts = &*sl(&mut total, buckets);
         let cap = (records.len() / (8 * threads)).max(1024);
         let (mut bands, mut rest, mut b0, mut acc) = (alloc::vec::Vec::new(), records, 0, 0);
         for (b, &c) in counts.iter().enumerate() {
@@ -505,15 +559,7 @@ fn count_keys<K: RadixKey>(records: &mut [K], low: usize, width: usize, parallel
     }
     #[cfg(not(feature = "rayon"))]
     let _ = parallel;
-    let (mut stack, mut heap) = ([0usize; 1 << SMALL_WINDOW_BITS], alloc::vec::Vec::new());
-    let h = if width <= SMALL_WINDOW_BITS {
-        &mut stack[..buckets]
-    } else {
-        heap.resize(buckets, 0);
-        &mut heap[..]
-    };
-    count_into(records, h);
-    fill_runs(records, h, 0, decode);
+    fill_runs(records, sl(&mut count_one(records), buckets), 0, decode);
 }
 
 #[derive(Clone, Copy)]
@@ -610,17 +656,17 @@ mod tests {
         for runs in cases {
             let mask = runs.mask();
             let bucket_mask = (1usize << runs.width()) - 1;
-            let c128 = move |r: &u128| runs.bucket(*r);
+            let mut c128 = move |r: &u128| runs.bucket(*r);
             let mut c64 = (mask >> 64 == 0).then_some(move |r: &u64| runs.bucket(*r));
             for _ in 0..64 {
                 seed = seed
                     .wrapping_mul(0x2545_f491_4f6c_dd1d_9e37_79b9_7f4a_7c15)
                     .wrapping_add(1);
-                assert_eq!(c128(&seed) & bucket_mask, reference_pext(seed, mask));
+                assert_eq!(c128.bucket(&seed) & bucket_mask, reference_pext(seed, mask));
                 if let Some(c64) = c64.as_mut() {
                     let k64 = seed as u64;
                     assert_eq!(
-                        c64(&k64) & bucket_mask,
+                        c64.bucket(&k64) & bucket_mask,
                         reference_pext(u128::from(k64), mask)
                     );
                 }

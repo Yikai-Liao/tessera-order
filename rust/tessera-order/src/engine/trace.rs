@@ -111,18 +111,17 @@ pub fn partition(
     keys: &mut [u32],
     radix: usize,
     block_size: usize,
-    mut bucket: impl FnMut(&u32) -> usize,
+    bucket: impl FnMut(&u32) -> usize,
 ) -> alloc::vec::Vec<Event> {
     assert!(keys.len() >= 2, "a partition needs two keys");
     assert!(block_size > 0, "blocks hold at least one key");
     EVENTS.with(|events| *events.borrow_mut() = Some(alloc::vec::Vec::new()));
     let mut buffers = crate::engine::block::Buffers::new();
-    crate::engine::block::partition_in_blocks_with(
+    crate::engine::block::partition_in_blocks(
         keys,
         radix,
         block_size,
-        &mut (),
-        |_, r| bucket(r),
+        bucket,
         &mut buffers,
         &mut |_, _, _, _| {},
     );

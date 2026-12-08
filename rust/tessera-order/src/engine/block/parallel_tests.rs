@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 use super::*;
-use crate::engine::key::{ByKey, Extract, Unsigned};
-fn key_digit<T, E: Extract<T> + Clone + Send>(
-    mut e: E,
-    sh: usize,
-) -> impl FnMut(&T) -> usize + Clone + Send {
-    let s = E::Value::from_usize(sh);
-    move |r| (e.key(r) >> s).to_usize()
-}
+use crate::engine::key::{ByKey, KeyDigit};
 use crate::engine::unwind::{Drops, Tracked};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,10 +15,10 @@ fn deferred_owned_and_callback_panic_preserve_records() {
         let mut expected = rows.clone();
         let result = unwind::catch(|| {
             let pending = std::sync::Mutex::new(None::<&mut [(u64, String)]>);
-            partition_sharded::<{ !cfg!(miri) }, _>(
+            partition_sharded::<{ !cfg!(miri) }, _, _>(
                 &mut rows,
                 2,
-                key_digit(ByKey(|row: &(u64, alloc::string::String)| row.0), 4),
+                KeyDigit::new(ByKey(|row: &(u64, alloc::string::String)| row.0), 4),
                 &mut Buffers::new(),
                 3,
                 7,
@@ -59,10 +52,10 @@ fn owned_shard_panic_restores() {
     for fail in (0..len).chain([usize::MAX]) {
         let (drops, mut rows) = Drops::records(len, |id| ((id * 37 + 11) % 16) as u64);
         let result = unwind::catch(|| {
-            partition_sharded::<{ !cfg!(miri) }, _>(
+            partition_sharded::<{ !cfg!(miri) }, _, _>(
                 &mut rows,
                 3,
-                key_digit(
+                KeyDigit::new(
                     ByKey(|row: &Tracked<u64>| {
                         assert_ne!(row.id, fail, "injected key panic");
                         row.value
@@ -88,10 +81,10 @@ fn exclusive_shards_preserve_records() {
         let mut backing: Vec<_> = (0..len).collect();
         let mut records: Vec<_> = backing.iter_mut().enumerate().collect();
         let calls = AtomicUsize::new(0);
-        partition_sharded::<{ !cfg!(miri) }, _>(
+        partition_sharded::<{ !cfg!(miri) }, _, _>(
             &mut records,
             3,
-            key_digit(
+            KeyDigit::new(
                 ByKey(|row: &(usize, &mut usize)| {
                     let call = calls.fetch_add(1, Ordering::Relaxed);
                     (if inconsistent {
@@ -132,10 +125,10 @@ fn deferred_exclusive_is_stable() {
     expected.sort_by_key(|r| r.0);
     let pending = std::sync::Mutex::new(None::<&mut [(u64, usize, &mut usize)]>);
     let callbacks = AtomicUsize::new(0);
-    partition_sharded::<{ !cfg!(miri) }, _>(
+    partition_sharded::<{ !cfg!(miri) }, _, _>(
         &mut rows,
         2,
-        key_digit(ByKey(|r: &(u64, usize, &mut usize)| r.0), 4),
+        KeyDigit::new(ByKey(|r: &(u64, usize, &mut usize)| r.0), 4),
         &mut Buffers::new(),
         3,
         7,
@@ -177,10 +170,10 @@ fn callback_panic_restores_exclusive() {
         let consumed = AtomicUsize::new(0);
         let result = catch_unwind(AssertUnwindSafe(|| {
             let pending = std::sync::Mutex::new(None::<&mut [(u64, usize, &mut usize)]>);
-            partition_sharded::<{ !cfg!(miri) }, _>(
+            partition_sharded::<{ !cfg!(miri) }, _, _>(
                 &mut rows,
                 2,
-                key_digit(ByKey(|r: &(u64, usize, &mut usize)| r.0), 4),
+                KeyDigit::new(ByKey(|r: &(u64, usize, &mut usize)| r.0), 4),
                 &mut Buffers::new(),
                 3,
                 7,

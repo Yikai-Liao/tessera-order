@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Routing: order probe, variation scan, node partitions, index permutations and tile leaves.
+//! Routing: order probe, variation scan, node partitions and tile leaves.
 
 #[cfg(feature = "rayon")]
 pub(crate) mod parallel;
 
 #[cfg(test)]
 mod distribution_tests;
+mod indices;
+pub(crate) use indices::{argsort, order_by_cached_indices};
 #[cfg(test)]
 mod plan_tests;
 #[cfg(test)]
@@ -16,8 +18,8 @@ mod spans;
 use crate::engine::{
     block,
     key::{
-        self, ByKey, Digit, Direct, Extract, Indexed, PackedRuns, PrefixWords, RadixKey, Rank,
-        Unsigned, bit_len,
+        self, ByKey, Digit, Direct, Extract, KeyDigit, KeyRank, KeyRuns, PackedRuns, RadixKey,
+        Rank, Unsigned, bit_len,
     },
     order,
     thresholds::{TILE_BYTES, insertion_limit},
@@ -29,7 +31,6 @@ use core::ops::Range;
 const SPLIT_BITS: usize = 8;
 const MAX_SPLIT_BITS: usize = block::MAX_RADIX_BITS;
 const KEY_SAMPLE_LEN: usize = 128;
-const BANDS: usize = 1 << u8::BITS;
 pub(super) const ALL: usize = usize::MAX;
 
 #[inline]
@@ -69,14 +70,8 @@ pub(crate) fn distribute<T, K: RadixKey, F: FnMut(&T) -> K>(
         ws.tile.lsd_passes(v, &[Digit::new(s, w)], &mut ByKey(f));
     } else {
         let k = K::Encoded::from_usize(s);
-        block::partition_with(
-            v,
-            w,
-            &mut (),
-            |_, r| (f(r).encode() >> k).to_usize(),
-            &mut ws.block,
-            &mut |_, _, _, _| {},
-        );
+        let mut cls = move |r: &T| (f(r).encode() >> k).to_usize();
+        block::partition(v, w, &mut cls, &mut ws.block, &mut |_, _, _, _| {});
     }
 }
 
@@ -187,25 +182,11 @@ fn choose_split<V: Unsigned>(
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum NodePlan<V> {
+enum NodePlan<V> {
     Equal(V),
     Runs { boundary: usize, set: bool },
     Digit(Digit),
     Packed(PackedRuns),
-}
-
-impl<V: Unsigned> NodePlan<V> {
-    pub(super) fn split_meta(self, v: u128) -> Option<(usize, u128, Option<usize>)> {
-        match self {
-            Self::Runs { .. } => None,
-            Self::Equal(eq) => {
-                let r = Rank::new(eq, v);
-                Some((2, v & !(1 << (bit_len(v) - 1)), Some(r.equal_bucket())))
-            }
-            Self::Digit(d) => Some((d.width, v & !d.mask::<V>().to_u128(), None)),
-            Self::Packed(p) => Some((p.width(), v & !p.mask(), None)),
-        }
-    }
 }
 
 fn complete_split<V>(varying: u128) -> Option<NodePlan<V>> {
@@ -246,16 +227,45 @@ fn plan_node<T, E: Extract<T>>(
             set: first,
         };
     }
-    let s = sample.unwrap_or_else(|| KeySample::collect(records, ext));
-    choose_split(
+    let (s, n) = (
+        sample.unwrap_or_else(|| KeySample::collect(records, ext)),
         records.len(),
-        size_of::<T>(),
-        shards,
-        top,
-        varying,
-        tile_len,
-        &s,
-    )
+    );
+    choose_split(n, size_of::<T>(), shards, top, varying, tile_len, &s)
+}
+
+#[derive(Clone, Copy)]
+enum SplitKind<V> {
+    Equal(Rank<V>),
+    Digit(V),
+    Packed(PackedRuns),
+}
+
+#[derive(Clone, Copy)]
+struct Split<V>(usize, u128, Option<usize>, SplitKind<V>);
+
+impl<V: Unsigned> NodePlan<V> {
+    fn into_split(self, v: u128) -> Result<Split<V>, (usize, bool)> {
+        match self {
+            Self::Runs { boundary, set } => Err((boundary, set)),
+            Self::Equal(eq) => {
+                let r = Rank::new(eq, v);
+                Ok(Split(
+                    2,
+                    v & !(1 << (bit_len(v) - 1)),
+                    Some(r.equal_bucket()),
+                    SplitKind::Equal(r),
+                ))
+            }
+            Self::Digit(d) => Ok(Split(
+                d.width,
+                v & !d.mask::<V>().to_u128(),
+                None,
+                SplitKind::Digit(V::from_usize(d.shift)),
+            )),
+            Self::Packed(p) => Ok(Split(p.width(), v & !p.mask(), None, SplitKind::Packed(p))),
+        }
+    }
 }
 
 macro_rules! run_narrowed {
@@ -270,29 +280,8 @@ macro_rules! run_narrowed {
         }
     }};
 }
-macro_rules! run_split {
-    ($plan:expr, $var:expr, |$cls:ident| $call:expr) => {
-        match $plan {
-            NodePlan::Equal(eq) => {
-                let r = Rank::new(eq, $var);
-                let $cls = move |e: &mut E, x: &T| r.bucket(e.key(x));
-                $call
-            }
-            NodePlan::Digit(d) => {
-                let sh = E::Value::from_usize(d.shift);
-                let $cls = move |e: &mut E, x: &T| (e.key(x) >> sh).to_usize();
-                $call
-            }
-            NodePlan::Packed(p) => {
-                let $cls = move |e: &mut E, x: &T| p.bucket(e.key(x));
-                $call
-            }
-            NodePlan::Runs { .. } => unreachable!(),
-        }
-    };
-}
 #[cfg(feature = "rayon")]
-pub(super) use {run_narrowed, run_split};
+pub(super) use run_narrowed;
 
 struct Sorter<'a, T, E>(&'a mut Workspace<T>, &'a mut E, usize);
 
@@ -458,12 +447,9 @@ fn sample_order_pairs<T, E: Extract<T>>(records: &[T], ext: &mut E) -> Option<Or
     let (stride, mut asc, mut desc) = ((records.len() / 4096).max(128), true, true);
     for idx in (stride..records.len()).step_by(stride) {
         // SAFETY: `1 <= stride <= idx < records.len()`.
-        let (b, a) = unsafe {
-            (
-                ext.key(records.get_unchecked(idx - 1)),
-                ext.key(records.get_unchecked(idx)),
-            )
-        };
+        let b = ext.key(unsafe { records.get_unchecked(idx - 1) });
+        // SAFETY: `idx < records.len()`.
+        let a = ext.key(unsafe { records.get_unchecked(idx) });
         asc &= b <= a;
         desc &= b >= a;
         if !asc && !desc {
@@ -560,39 +546,48 @@ impl<T, E: Extract<T>> Sorter<'_, T, E> {
         plan: NodePlan<E::Value>,
         req: usize,
     ) {
-        let Some((radix, rem, done)) = plan.split_meta(varying) else {
-            let NodePlan::Runs { mut boundary, set } = plan else {
-                unreachable!()
-            };
-            if set {
-                records.rotate_left(boundary);
-                boundary = records.len() - boundary;
-            }
-            let (cand, n) = (varying & !(1 << (bit_len(varying) - 1)), records.len());
-            for r in [0..boundary, boundary..n] {
-                if let Some(c) = project(req, r.clone()) {
-                    self.sort_child(&mut records[r], cand, c);
+        let split = match plan.into_split(varying) {
+            Err((mut b, set)) => {
+                if set {
+                    records.rotate_left(b);
+                    b = records.len() - b;
                 }
+                let (cand, n) = (varying & !(1 << (bit_len(varying) - 1)), records.len());
+                for r in [0..b, b..n] {
+                    if let Some(c) = project(req, r.clone()) {
+                        self.sort_child(&mut records[r], cand, c);
+                    }
+                }
+                return;
             }
-            return;
+            Ok(s) => s,
         };
         let (tile, blk, tile_len) = (&mut self.0.tile, &mut self.0.block, self.2);
-        let mut fin = |b, rg, ch: &mut [T], e: &mut E| {
-            if ch.len() <= tile_len && done != Some(b) && project(req, rg).is_some() {
-                tile.finish_child(ch, rem, e);
+        let mut fin = |b, r, ch: &mut [T], e: &mut E| {
+            if ch.len() <= tile_len && split.2 != Some(b) && project(req, r).is_some() {
+                tile.finish_child(ch, split.1, e);
             }
         };
-        let ends = run_split!(plan, varying, |cls| {
-            block::partition_with(records, radix, &mut *self.1, cls, blk, &mut fin)
-        });
+        macro_rules! run {
+            ($c:expr) => {
+                block::partition(records, split.0, $c, blk, &mut |b, rg, ch, c| {
+                    fin(b, rg, ch, c.0)
+                })
+            };
+        }
+        let ends = match split.3 {
+            SplitKind::Equal(r) => run!(KeyRank(&mut *self.1, r)),
+            SplitKind::Digit(sh) => run!(KeyDigit(&mut *self.1, sh)),
+            SplitKind::Packed(p) => run!(KeyRuns(&mut *self.1, p)),
+        };
         let mut start = 0;
         for (b, &end) in ends.iter().enumerate() {
             let band = core::mem::replace(&mut start, end)..end;
             if band.len() > self.2
-                && done != Some(b)
+                && split.2 != Some(b)
                 && let Some(c) = project(req, band.clone())
             {
-                self.sort_child(&mut records[band], rem, c);
+                self.sort_child(&mut records[band], split.1, c);
             }
         }
     }
@@ -608,180 +603,6 @@ impl<E: Extract<usize>> Sorter<'_, usize, E> {
             ties.iter_mut().for_each(|w| *w &= mask);
             if ties.len() >= 2 {
                 self.sort_child(ties, rem, ALL);
-            }
-        }
-    }
-}
-
-#[cfg(feature = "rayon")]
-use indices::Prefix;
-pub(crate) use indices::{argsort, order_by_cached_indices};
-
-mod indices {
-    use super::*;
-
-    pub(crate) fn argsort<T, E: Extract<T>>(values: &[T], extractor: E) -> Vec<usize> {
-        let mut indices = Vec::new();
-        if let Some(order) = order_indices(values, extractor, size_of::<usize>(), &mut indices) {
-            order.write_indices(&mut indices);
-        }
-        indices
-    }
-
-    pub(crate) fn order_by_cached_indices<T, V: Unsigned>(values: &mut [T], keys: Vec<V>) {
-        let mut indices = Vec::new();
-        let spans = order_indices(&keys, Direct, size_of::<T>(), &mut indices);
-        drop(keys);
-        match spans {
-            Some(o) => o.apply(values),
-            None => apply_cycles(values, indices),
-        }
-    }
-
-    pub(in crate::engine::refine) struct Prefix {
-        pub(in crate::engine::refine) bits: usize,
-        shift: usize,
-        pub(in crate::engine::refine) top: u128,
-        pub(in crate::engine::refine) rem: u128,
-    }
-
-    impl Prefix {
-        pub(in crate::engine::refine) fn new(len: usize, varying: u128, use_spare: bool) -> Self {
-            let bits = bit_len((len - 1) as u128);
-            let hi = if use_spare { bit_len(varying) } else { 0 };
-            let shift = hi
-                - (hi.saturating_sub(varying.trailing_zeros() as usize))
-                    .min(usize::BITS as usize - bits);
-            let top = if hi == 0 { 0 } else { varying >> shift };
-            Self {
-                bits,
-                shift,
-                top,
-                rem: varying ^ (top << shift),
-            }
-        }
-        #[inline(always)]
-        pub(in crate::engine::refine) fn pack(&self, key: u128, idx: usize) -> usize {
-            if self.top == 0 {
-                idx
-            } else {
-                (((key >> self.shift) & self.top) as usize) << self.bits | idx
-            }
-        }
-    }
-
-    fn order_indices<T, E: Extract<T>>(
-        values: &[T],
-        mut ext: E,
-        rec_bytes: usize,
-        indices: &mut Vec<usize>,
-    ) -> Option<spans::SourceOrder> {
-        let len = values.len();
-        indices.clear();
-        if len < 2 {
-            indices.extend(0..len);
-            return None;
-        }
-        let tile_len = tile_capacity::<usize>(TILE_BYTES);
-        let sampled = probe_order(values, &mut ext);
-        let varying = match resolve_varying(values, sampled, E::KEY_MASK, &mut ext) {
-            Ok(v) => v,
-            Err(ord) => {
-                indices.extend(0..len);
-                finish_ordered(indices, ord, &mut Indexed(values, ext));
-                return None;
-            }
-        };
-        if len <= tile_len {
-            indices.extend(0..len);
-            let mut idx = Indexed(values, ext);
-            if sampled != Order::Unsorted || !insertion_probe(indices, &mut idx, tile_len) {
-                Workspace::new().tile.sort(indices, varying, &mut idx);
-            }
-            return None;
-        }
-        if let Some(order) = spans::SourceOrder::for_node(values, varying, ALL, &mut ext, rec_bytes)
-        {
-            return Some(order);
-        }
-        let shift = bit_len(varying)
-            .saturating_sub(8)
-            .max(varying.trailing_zeros() as usize);
-        let lower = varying & ((1u128 << shift) - 1);
-        let p = Prefix::new(len, lower, len.div_ceil(BANDS) > BANDS);
-        let ends = scatter_indices(values, indices, &mut ext, shift, &p);
-        if lower == 0 {
-            return None;
-        }
-        let mut ws = Workspace::new();
-        let (mut idx, mut pext, mut b0) = (Indexed(values, ext), PrefixWords(p.bits), 0);
-        for end in ends {
-            if end > b0 {
-                let band = &mut indices[b0..end];
-                if p.top != 0 {
-                    Sorter(&mut ws, &mut pext, tile_len).sort_child(band, p.top, ALL);
-                    Sorter(&mut ws, &mut idx, tile_len).refine_ties(band, p.bits, p.rem);
-                } else {
-                    Sorter(&mut ws, &mut idx, tile_len).sort_child(band, p.rem, ALL);
-                }
-                b0 = end;
-            }
-        }
-        None
-    }
-
-    fn scatter_indices<T, E: Extract<T>>(
-        values: &[T],
-        indices: &mut Vec<usize>,
-        ext: &mut E,
-        shift: usize,
-        p: &Prefix,
-    ) -> [usize; BANDS] {
-        let (len, band_of) = (values.len(), |k: u128| usize::from((k >> shift) as u8));
-        let mut ends = [0usize; BANDS];
-        values
-            .iter()
-            .for_each(|r| ends[band_of(ext.key(r).to_u128())] += 1);
-        let (mut start, mut next) = (0, ends);
-        for (c, e) in next.iter_mut().zip(&mut ends) {
-            (*c, start) = (start, start + *e);
-            *e = start;
-        }
-        indices.reserve(len);
-        let out = &mut indices.spare_capacity_mut()[..len];
-        for (src, r) in values.iter().enumerate() {
-            let enc = ext.key(r).to_u128();
-            let slot = &mut next[band_of(enc)];
-            out[*slot].write(p.pack(enc, src));
-            *slot += 1;
-        }
-        assert!(next == ends, "inconsistent radix partition");
-        // SAFETY: `next == ends` proves every slot in `0..len` was written once.
-        unsafe { indices.set_len(len) };
-        ends
-    }
-
-    fn apply_cycles<T>(values: &mut [T], mut indices: Vec<usize>) {
-        let (len, base) = (values.len(), values.as_mut_ptr());
-        assert_eq!(indices.len(), len);
-        for start in 0..len {
-            let mut src = core::mem::replace(&mut indices[start], start);
-            if src == start {
-                continue;
-            }
-            assert!(src < len);
-            // SAFETY: `indices` is a verified permutation of `0..len`; rotates one cycle.
-            unsafe {
-                let (held, mut pos) = (base.add(start).read(), start);
-                loop {
-                    core::ptr::copy_nonoverlapping(base.add(src), base.add(pos), 1);
-                    (pos, src) = (src, core::mem::replace(&mut indices[src], src));
-                    if src == start {
-                        base.add(pos).write(held);
-                        break;
-                    }
-                    assert!(src < len && src != pos);
-                }
             }
         }
     }

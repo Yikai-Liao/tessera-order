@@ -1,111 +1,104 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Scalar order scans and stable insertion, independent of recursive execution.
-//!
-//! Key extractors select the scan; direct-key callers keep the insertion loop
-//! inside their once-per-pass SIMD dispatch. These operations own no routing policy.
+//! Order scans and stable insertion.
 
-use crate::engine::key::{Extract, Unsigned};
+use crate::engine::{
+    key::{DirectKeys, Extract, Unsigned},
+    portable_simd::SIMD_MIN,
+};
+use core::mem::ManuallyDrop;
 
-/// Returns the first descending pair, retaining the previous extracted key so
-/// a user callback runs once per scanned record. The callback may panic or
-/// change its answer; no records move during this shared scan.
+#[inline(always)]
+fn direct<T, E: Extract<T>>(r: &[T]) -> Option<DirectKeys<T>> {
+    E::DIRECT.filter(|_| r.len() >= SIMD_MIN)
+}
+
 #[inline]
 pub(crate) fn by_key<T, E: Extract<T>>(records: &[T], extractor: &mut E) -> Option<usize> {
-    let first = records.first()?;
-    let mut previous = extractor.key(first);
-    records.windows(2).position(|pair| {
-        let current = extractor.key(&pair[1]);
-        let inverted = previous > current;
-        previous = current;
-        inverted
+    let mut prev = extractor.key(records.first()?);
+    records.windows(2).position(|p| {
+        let cur = extractor.key(&p[1]);
+        let inv = prev > cur;
+        prev = cur;
+        inv
     })
 }
 
-/// Scans until all candidate bits have appeared in both states, or the input ends.
-/// Only candidate bits are returned, so even changing keys cannot restore a
-/// parent partition digit and prevent the recursion from making progress.
-/// A nonzero candidate requires a nonempty slice.
-pub(crate) fn scan_varying_bits<T, E: Extract<T>>(
-    records: &[T],
-    candidate: u128,
-    extractor: &mut E,
-) -> u128 {
-    if candidate == 0 || records.len() < 2 {
-        return 0;
-    }
-    let first = extractor.key(&records[0]);
-    let (mut union, mut intersection) = (first, first);
-    let mut index = 1;
-    let mut batch = 64;
-    while index < records.len() {
-        let end = index + batch.min(records.len() - index);
-        for record in &records[index..end] {
-            let key = extractor.key(record);
-            union |= key;
-            intersection = intersection & key;
-        }
-        let seen = (union & !intersection).to_u128();
-        if seen & candidate == candidate {
-            break;
-        }
-        index = end;
-        // Early witnesses stay cheap; long scans get vectorizable stretches.
-        batch = batch.saturating_mul(2);
-    }
-    (union & !intersection).to_u128() & candidate
+#[inline]
+pub(crate) fn first_inversion<T, E: Extract<T>>(r: &[T], e: &mut E) -> Option<usize> {
+    direct::<T, E>(r)
+        .and_then(|d| d.inv)
+        .map_or_else(|| by_key(r, e), |f| f(r))
 }
 
-/// Holds a moved-out record while insertion shifts predecessors right,
-/// restoring it to the vacated slot on normal completion, budget exit or unwind.
+pub(crate) fn scan_varying_bits<T, E: Extract<T>>(r: &[T], candidate: u128, e: &mut E) -> u128 {
+    if candidate == 0 || r.len() < 2 {
+        return 0;
+    }
+    if let Some(f) = direct::<T, E>(r).and_then(|d| d.bits) {
+        return f(r, candidate, false);
+    }
+    let first = e.key(&r[0]);
+    let (mut u, mut inter, mut idx, mut batch) = (first, first, 1, 64usize);
+    while idx < r.len() {
+        let end = idx + batch.min(r.len() - idx);
+        for rec in &r[idx..end] {
+            let k = e.key(rec);
+            u |= k;
+            inter = inter & k;
+        }
+        if (u & !inter).to_u128() & candidate == candidate {
+            break;
+        }
+        (idx, batch) = (end, batch.saturating_mul(2));
+    }
+    (u & !inter).to_u128() & candidate
+}
+
 struct Hole<T> {
-    value: core::mem::ManuallyDrop<T>,
+    value: ManuallyDrop<T>,
     dest: *mut T,
 }
 
 impl<T> Drop for Hole<T> {
     #[inline]
     fn drop(&mut self) {
-        // SAFETY: `dest` is the single vacated slot in the active slice and
-        // `value` holds the moved-out record that restores ownership.
-        unsafe {
-            self.dest
-                .write(core::mem::ManuallyDrop::take(&mut self.value))
-        };
+        // SAFETY: `dest` is the single vacated slot and `value` restores ownership.
+        unsafe { self.dest.write(ManuallyDrop::take(&mut self.value)) };
     }
 }
 
-/// Stably inserts inverted records until sorted or the swap budget runs out.
-/// A failed pass still leaves a stable permutation of the input.
-///
-/// The scanner returns the earliest descending adjacent pair in its shared
-/// suffix, using the same extractor where it needs user keys. Direct-key
-/// callers instead capture the backend selected for this entire pass.
-/// The SIMD caller enters this from a target-feature context. Keeping the
-/// loop in that context avoids out-of-line calls for each vector operation.
+#[inline]
+pub(crate) fn finish_insertion<T, E: Extract<T>>(r: &mut [T], e: &mut E) {
+    let _ = match direct::<T, E>(r).and_then(|d| d.ins) {
+        Some(f) => f(r, usize::MAX),
+        None => insertion_loop(r, usize::MAX, e, by_key),
+    };
+}
+
+#[inline]
+pub(crate) fn insertion_sort<T, E: Extract<T>>(r: &mut [T], b: usize, e: &mut E) -> Option<usize> {
+    match direct::<T, E>(r).and_then(|d| d.ins) {
+        Some(f) => f(r, b),
+        None => insertion_loop(r, b, e, by_key),
+    }
+}
+
 #[inline(always)]
 pub(crate) fn insertion_loop<T, E: Extract<T>>(
     records: &mut [T],
     budget: usize,
     extractor: &mut E,
-    mut first_inversion: impl FnMut(&[T], &mut E) -> Option<usize>,
+    mut find_inv: impl FnMut(&[T], &mut E) -> Option<usize>,
 ) -> Option<usize> {
-    let mut swaps = 0;
-    let mut start = 0;
-    while let Some(offset) = first_inversion(&records[start..], extractor) {
-        let index = start + offset + 1;
-        // The scanner is safe code; enforce the pair bound the moves below rely on.
-        assert!(
-            index < records.len(),
-            "inversion scanner returned an unpaired offset"
-        );
-        let base = records.as_mut_ptr();
-        // SAFETY: the assertion gives `0 < index < records.len()`.
-        // Lifting `index` and moving `index - 1` into `index` leaves `index - 1` as
-        // the sole vacated slot, which `Hole::drop` restores on any exit or unwind.
+    let (mut swaps, mut start) = (0usize, 0usize);
+    while let Some(offset) = find_inv(&records[start..], extractor) {
+        let (index, base) = (start + offset + 1, records.as_mut_ptr());
+        assert!(index < records.len());
+        // SAFETY: `0 < index < records.len()`; `Hole` owns the vacated slot `index - 1`.
         let mut hole = unsafe {
             let dest = base.add(index - 1);
-            let value = core::mem::ManuallyDrop::new(base.add(index).read());
+            let value = ManuallyDrop::new(base.add(index).read());
             core::ptr::copy_nonoverlapping(dest, base.add(index), 1);
             Hole { value, dest }
         };
@@ -114,17 +107,13 @@ pub(crate) fn insertion_loop<T, E: Extract<T>>(
             return None;
         }
         while hole.dest > base {
-            // SAFETY: `hole.dest > base` and stays within `records`, so `prev` is an
-            // initialized slot distinct from `hole.dest`; the borrow ends before writes.
-            let (prev, prev_key) = unsafe {
-                let prev = hole.dest.sub(1);
-                (prev, extractor.key(&*prev))
-            };
-            if prev_key <= extractor.key(&hole.value) {
+            // SAFETY: `base <= hole.dest - 1` is initialized and distinct from `hole.dest`.
+            let prev = unsafe { hole.dest.sub(1) };
+            // SAFETY: `prev` is initialized and distinct from `hole.dest`.
+            if unsafe { extractor.key(&*prev) } <= extractor.key(&hole.value) {
                 break;
             }
-            // SAFETY: `prev` is initialized and `hole.dest` (`prev + 1`) is the sole
-            // vacated slot; updating `hole.dest` restores the drop invariant immediately.
+            // SAFETY: shifts `prev` right into `hole.dest`, moving the hole to `prev`.
             unsafe {
                 core::ptr::copy_nonoverlapping(prev, hole.dest, 1);
                 hole.dest = prev;
@@ -140,107 +129,76 @@ pub(crate) fn insertion_loop<T, E: Extract<T>>(
     Some(swaps)
 }
 
-/// Finishes insertion without a swap limit.
-///
-/// The unit return keeps the unused swap total inside the inlined operation,
-/// so it can be discarded before returning across a target-feature boundary.
-#[inline(always)]
-pub(crate) fn finish_insertion<T, E: Extract<T>>(
-    records: &mut [T],
-    extractor: &mut E,
-    first_inversion: impl FnMut(&[T], &mut E) -> Option<usize>,
-) {
-    let _ = insertion_loop(records, usize::MAX, extractor, first_inversion);
-}
-
-/// Confirms ascending keys after an already encoded predecessor.
 #[inline]
-pub(crate) fn confirm_ascending<T, E: Extract<T>>(
-    records: &[T],
-    extractor: &mut E,
-    mut previous: E::Value,
-) -> bool {
-    // Combine each group's ordering results before the rejection decision;
-    // independent comparisons can overlap without promising branchless code.
-    // Keys still run once, in order; an inversion may read the rest of its group.
-    let (chunks, tail) = records.as_chunks::<4>();
-    for chunk in chunks {
-        let mut ordered = true;
-        for record in chunk {
-            let current = extractor.key(record);
-            ordered &= previous <= current;
-            previous = current;
+pub(crate) fn confirm_ascending<T, E: Extract<T>>(r: &[T], e: &mut E, mut prev: E::Value) -> bool {
+    if let Some(f) = direct::<T, E>(r).and_then(|d| d.inv) {
+        return prev <= e.key(&r[0]) && f(r).is_none();
+    }
+    let (chunks, tail) = r.as_chunks::<4>();
+    for c in chunks {
+        let mut ok = true;
+        for rec in c {
+            let cur = e.key(rec);
+            (ok, prev) = (ok & (prev <= cur), cur);
         }
-        if !ordered {
+        if !ok {
             return false;
         }
     }
-    tail.iter()
-        .try_fold(previous, |before, record| {
-            let after = extractor.key(record);
-            (before <= after).then_some(after)
-        })
-        .is_some()
+    tail.iter().all(|rec| {
+        let cur = e.key(rec);
+        let ok = prev <= cur;
+        prev = cur;
+        ok
+    })
 }
 
-/// Confirms non-increasing keys after `prev`, tracking whether no adjacent pair ties.
 #[inline]
 pub(crate) fn confirm_descending<T, E: Extract<T>>(
-    records: &[T],
-    extractor: &mut E,
+    r: &[T],
+    e: &mut E,
     mut prev: E::Value,
     mut strict: bool,
 ) -> Option<bool> {
-    let (chunks, tail) = records.as_chunks::<4>();
-    for chunk in chunks {
-        let mut ordered = true;
-        for record in chunk {
-            let cur = extractor.key(record);
-            ordered &= prev >= cur;
-            strict &= prev != cur;
-            prev = cur;
+    if let Some(f) = direct::<T, E>(r).and_then(|d| d.desc) {
+        let k0 = e.key(&r[0]);
+        return (prev >= k0).then(|| f(r, strict && prev != k0))?;
+    }
+    let (chunks, tail) = r.as_chunks::<4>();
+    for c in chunks {
+        let mut ok = true;
+        for rec in c {
+            let cur = e.key(rec);
+            (ok, strict, prev) = (ok & (prev >= cur), strict & (prev != cur), cur);
         }
-        if !ordered {
+        if !ok {
             return None;
         }
     }
-    for record in tail {
-        let cur = extractor.key(record);
+    for rec in tail {
+        let cur = e.key(rec);
         if prev < cur {
             return None;
         }
-        strict &= prev != cur;
-        prev = cur;
+        (strict, prev) = (strict & (prev != cur), cur);
     }
     Some(strict)
 }
 
-/// Confirms every record in one short block encodes equal to `anchor`.
 #[inline]
-pub(crate) fn confirm_equal_block<T, E: Extract<T>>(
-    records: &[T],
-    extractor: &mut E,
-    anchor: E::Value,
-) -> bool {
-    let (mut union, mut intersection) = (anchor, anchor);
-    for record in records {
-        let key = extractor.key(record);
-        union |= key;
-        intersection = intersection & key;
+pub(crate) fn confirm_equal<T, E: Extract<T>>(r: &[T], e: &mut E, anchor: E::Value) -> bool {
+    if let Some(f) = direct::<T, E>(r).and_then(|d| d.bits) {
+        return e.key(&r[0]) == anchor && f(r, E::KEY_MASK, true) == 0;
     }
-    union == intersection
-}
-
-/// Confirms every record encodes equal to `anchor`.
-#[inline]
-pub(crate) fn confirm_equal<T, E: Extract<T>>(
-    records: &[T],
-    extractor: &mut E,
-    anchor: E::Value,
-) -> bool {
-    records
-        .chunks(64)
-        .all(|block| confirm_equal_block(block, extractor, anchor))
+    r.chunks(64).all(|block| {
+        let (mut u, mut inter) = (anchor, anchor);
+        for rec in block {
+            let k = e.key(rec);
+            u |= k;
+            inter = inter & k;
+        }
+        u == inter
+    })
 }
 
 #[cfg(test)]

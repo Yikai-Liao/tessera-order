@@ -11,7 +11,7 @@ Many real inputs are already sorted, nearly sorted, reversed, constant or domina
 | a few records out of place, or one dominant key | sparse source order | sorts only the exceptions; each run moves once |
 | one frequent key | equality partition | one partition; the equal band is done |
 | already grouped by the top bit | split at that bit | one scan, no record moves |
-| at most 8 varying bits, the record is its own key | counted window | one counting pass and one fill |
+| at most 8 varying bits (or up to 16 dense varying bits at `n >= 4,096`), the record is its own key | counted window | one counting pass and one fill |
 | everything else | top-digit block partition, then tiles | one streaming pass per level, then cache-resident tiles |
 
 ## Order probe
@@ -82,11 +82,9 @@ A node takes the first partition that applies, in the order below. Every node pa
 
 ### Counted window
 
-If the node's varying bits span at most 8 bits, one window finishes it.
+When the records are the keys themselves (`sort`, not `sort_by_key`), two records with equal keys are identical bit patterns. The engine counts each value in a covering window and writes each run from its count: the key is rebuilt from the window value and the bits all keys share. Nothing is moved. Windows up to 8 bits use a stack histogram at any size; during a full sort (or tile finish) on at least 4,096 records, dense windows of 9 to 16 bits also count directly whenever the slice averages at least 2 records per bucket serially or 4 in parallel (up to `u32::MAX` records).
 
-When the records are the keys themselves (`sort`, not `sort_by_key`), two records with equal keys are identical bit patterns. The engine counts each value in the window and writes each run from its count: the key is rebuilt from the window value and the bits all keys share. Nothing is moved.
-
-Records sorted by a key function carry payloads, so equal keys are not interchangeable; they take one [block partition](block-partition.md) of the window instead.
+Records sorted by a key function carry payloads, so equal keys are not interchangeable; when their varying bits span at most 8 bits (or at most 8 active bits in two packed runs), they take one [block partition](block-partition.md) of the covering window instead.
 
 ### Repeated key
 

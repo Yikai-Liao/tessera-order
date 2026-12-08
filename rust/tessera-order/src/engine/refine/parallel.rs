@@ -1,105 +1,102 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Parallel root partition and completion of materialized buckets.
+//! Parallel root partition, parallel argsort and completion of materialized buckets.
 
-use super::*;
+use super::{indices::Prefix, *};
 use crate::engine::key::{Indexed, PrefixWords};
-use crate::engine::workspace::WorkspacePool;
 use rayon::prelude::*;
 
-/// The archived experiment did not reliably win at 512 KiB; keep 1 MiB as a
-/// starting cutoff until controlled measurements retune it.
 const MIN_PARALLEL_BYTES: usize = 1 << 20;
-/// Nearby sizes showed no reliable win in controlled 10M random A/B screens.
 const MIN_TASK_BYTES: usize = 256 * 1024;
 
-/// Sorts large inputs by handing complete root buckets to Rayon's current pool.
-pub(crate) fn sort<T: Send, E: Extract<T> + Clone + Send + Sync>(
-    records: &mut [T],
-    mut extractor: E,
-) {
-    let record_bytes = core::mem::size_of::<T>();
-    let bytes = records.len().saturating_mul(record_bytes);
-    if records.len() < 2 || record_bytes == 0 {
+pub(crate) fn sort<T: Send, E: Extract<T> + Clone + Send + Sync>(records: &mut [T], mut ext: E) {
+    if records.len() < 2 || size_of::<T>() == 0 {
         return;
     }
-    if bytes < MIN_PARALLEL_BYTES || rayon::current_num_threads() == 1 {
-        super::sort::<T, E>(records, extractor);
-        return;
+    if records.len().saturating_mul(size_of::<T>()) < MIN_PARALLEL_BYTES
+        || rayon::current_num_threads() == 1
+    {
+        return super::sort::<T, E>(records, ext);
     }
     let tile_len = tile_capacity::<T>(TILE_BYTES);
-    if let Some(varying) =
-        prepare_parallel::<true, _, _>(records, E::KEY_MASK, &mut extractor, tile_len)
-    {
-        dispatch_root(records, extractor, varying, tile_len, ParallelRoot);
+    if let Some(v) = prepare_parallel::<true, _, _>(records, E::KEY_MASK, &mut ext, tile_len) {
+        run_narrowed!(ext, v, tile_len, sort_root(records, ALL));
     }
 }
 
-struct ParallelRoot;
-
-/// Packs key prefixes into spare index bits, sorts through the parallel root,
-/// then unmasks indices and refines remaining prefix ties in parallel.
 pub(crate) fn argsort<T: Sync, E: Extract<T> + Clone + Send + Sync>(
     values: &[T],
-    mut extractor: E,
+    mut ext: E,
 ) -> Vec<usize> {
-    let tile_len = tile_capacity::<usize>(TILE_BYTES);
-    let len = values.len();
+    let (tile_len, len) = (tile_capacity::<usize>(TILE_BYTES), values.len());
     assert!(len <= isize::MAX as usize / size_of::<usize>());
-    let bytes = len.saturating_mul(size_of::<T>().max(size_of::<usize>()));
-    if len < 4 * tile_len || bytes < MIN_PARALLEL_BYTES || rayon::current_num_threads() == 1 {
-        return super::argsort(values, extractor);
+    if len < 4 * tile_len
+        || len.saturating_mul(size_of::<T>().max(size_of::<usize>())) < MIN_PARALLEL_BYTES
+        || rayon::current_num_threads() == 1
+    {
+        return super::argsort(values, ext);
     }
-    let sampled = probe_order(values, &mut extractor);
-    let varying = match resolve_varying(values, sampled, E::KEY_MASK, &mut extractor) {
-        Ok(varying) => varying,
-        Err(order) => {
-            let mut out: Vec<usize> = (0..len).into_par_iter().collect();
-            let mut indexed = Indexed { values, extractor };
-            finish_ordered(&mut out, order, &mut indexed);
-            return out;
+    let leaf = (MIN_TASK_BYTES / size_of::<T>().max(1)).max(2);
+    let confirm_ro = |e: &mut E| {
+        if len > leaf && confirm_order(&values[..leaf.min(64)], e) == Order::Unsorted {
+            return Order::Unsorted;
         }
+        finish_chunk_order(
+            values
+                .par_chunks(leaf)
+                .map(|s| fold_order(s, e.clone()))
+                .reduce_with(merge_order),
+        )
     };
-    let indexed = Indexed {
-        values,
-        extractor: extractor.clone(),
-    };
-    let index_bits = bit_len((len - 1) as u128);
-    // `len <= isize::MAX / size_of::<usize>()` leaves at least two spare bits.
-    let spare_bits = usize::BITS as usize - index_bits;
-    let index_mask = usize::MAX >> spare_bits;
-    let high = bit_len(varying);
-    let prefix_bits = (high - varying.trailing_zeros() as usize).min(spare_bits);
-    let prefix_shift = high - prefix_bits;
-    let prefix_mask = (1usize << prefix_bits) - 1;
-    let remaining = varying & ((1u128 << prefix_shift) - 1);
+    let mut ord = sample_order_pairs(values, &mut ext).unwrap_or_else(|| confirm_ro(&mut ext));
+    let mut varying = 0u128;
+    if ord >= Order::Flat {
+        let (head, mut rest) = values.split_at(64.min(len));
+        varying = run_waves(
+            head.len(),
+            rest.len(),
+            size_of::<T>(),
+            E::KEY_MASK,
+            fold_bits(head, E::KEY_MASK, ext.clone()),
+            |w, step| {
+                let (wave, next) = rest.split_at(w);
+                rest = next;
+                wave.par_chunks(step)
+                    .map(|c| fold_bits(c, E::KEY_MASK, ext.clone()))
+                    .reduce(|| (0, u128::MAX), |(u1, i1), (u2, i2)| (u1 | u2, i1 & i2))
+            },
+        )
+        .0;
+        if varying == 0 {
+            ord = Order::Ascending;
+        } else if ord == Order::Flat {
+            ord = confirm_ro(&mut ext);
+        }
+    }
+    if ord <= Order::DescendingTies {
+        let mut out: Vec<usize> = (0..len).into_par_iter().collect();
+        finish_ordered(&mut out, ord, &mut Indexed(values, ext));
+        return out;
+    }
+    let p = Prefix::new(len, varying, true);
+    let mask = (1usize << p.bits) - 1;
     let mut words: Vec<usize> = values
         .par_iter()
         .enumerate()
-        .map_init(
-            || extractor.clone(),
-            |ext, (i, r)| {
-                (((ext.key(r).to_u128() >> prefix_shift) as usize & prefix_mask) << index_bits) | i
-            },
-        )
+        .map_init(|| ext.clone(), |e, (i, r)| p.pack(e.key(r).to_u128(), i))
         .collect();
-    Sorter {
-        scratch: &mut Workspace::new(),
-        extractor: &mut PrefixWords(index_bits),
-        tile_len,
-    }
-    .sort_root(&mut words, varying >> prefix_shift, Requirement::All);
-    if remaining == 0 {
-        words.par_iter_mut().for_each(|word| *word &= index_mask);
+    Sorter(&mut Workspace::new(), &mut PrefixWords(p.bits), tile_len)
+        .sort_root(&mut words, p.top, ALL);
+    if p.rem == 0 {
+        words.par_iter_mut().for_each(|w| *w &= mask);
         return words;
     }
     let chunk = len.div_ceil(rayon::current_num_threads()).max(1);
-    let (mut bands, mut huge) = (Vec::new(), Vec::new());
-    let mut rest = words.as_mut_slice();
+    let (mut bands, mut huge, mut rest) = (Vec::new(), Vec::new(), words.as_mut_slice());
     while rest.len() > chunk {
-        let prefix = rest[chunk - 1] >> index_bits;
-        let end = chunk + rest[chunk..].partition_point(|w| *w >> index_bits == prefix);
-        let start = rest[..chunk].partition_point(|w| *w >> index_bits < prefix);
+        let pref = rest[chunk - 1] >> p.bits;
+        let end = chunk + rest[chunk..].partition_point(|w| *w >> p.bits == pref);
+        let start = rest[..chunk].partition_point(|w| *w >> p.bits < pref);
         let (head, tail) = rest.split_at_mut(end);
         let (before, tie) = head.split_at_mut(if end - start >= chunk { start } else { end });
         bands.push(before);
@@ -109,86 +106,143 @@ pub(crate) fn argsort<T: Sync, E: Extract<T> + Clone + Send + Sync>(
         rest = tail;
     }
     bands.push(rest);
-    let pool = WorkspacePool::new();
-    bands.into_par_iter().for_each(|band| {
-        let mut scratch = pool.take();
-        Sorter {
-            scratch: &mut scratch,
-            extractor: &mut indexed.clone(),
-            tile_len,
-        }
-        .refine_ties(band, index_bits, remaining);
-        pool.put(scratch);
-    });
-    let (mut scratch, mut extract) = (pool.take(), indexed);
-    drop(pool);
+    let idx = Indexed(values, ext);
+    bands.into_par_iter().for_each_init(
+        || (Workspace::new(), idx.clone()),
+        |(ws, e), band| Sorter(ws, e, tile_len).refine_ties(band, p.bits, p.rem),
+    );
+    let (mut ws, mut e) = (Workspace::new(), idx);
     for ties in huge {
-        let (sub, done) = scan_varying_waves(ties, remaining, extractor.clone(), |ext, slot| {
-            *slot &= index_mask;
-            ext.key(&values[*slot])
-        });
+        let (head, mut tail) = ties.split_at_mut(64.min(ties.len()));
+        head.iter_mut().for_each(|w| *w &= mask);
+        let (sub, done) = run_waves(
+            head.len(),
+            tail.len(),
+            size_of::<usize>(),
+            p.rem,
+            fold_bits(head, p.rem, e.clone()),
+            |w, step| {
+                let (wave, next) = core::mem::take(&mut tail).split_at_mut(w);
+                tail = next;
+                wave.par_chunks_mut(step)
+                    .map(|c| {
+                        c.iter_mut().for_each(|x| *x &= mask);
+                        fold_bits(c, p.rem, e.clone())
+                    })
+                    .reduce(|| (0, u128::MAX), |(u1, i1), (u2, i2)| (u1 | u2, i1 & i2))
+            },
+        );
         if done < ties.len() {
-            ties[done..].par_iter_mut().for_each(|s| *s &= index_mask);
+            ties[done..].par_iter_mut().for_each(|w| *w &= mask);
         }
         if sub != 0 {
-            Sorter {
-                scratch: &mut scratch,
-                extractor: &mut extract,
-                tile_len,
-            }
-            .sort_root(ties, sub, Requirement::All);
+            Sorter(&mut ws, &mut e, tile_len).sort_root(ties, sub, ALL);
         }
     }
     words
 }
 
-/// Scans varying bits within `candidate` after a 64-record serial probe, using
-/// 4x exponentially growing parallel waves over disjoint `&mut [R]` chunks
-/// (requiring only `R: Send`). Returns `(varying, scanned_len)`. Extra reads
-/// past a serial early exit at `k` stay within one wave (`<= max(P * initial_chunk, 4 * k)`).
-fn scan_varying_waves<R: Send, V: Unsigned, S: Clone + Sync>(
-    records: &mut [R],
-    candidate: u128,
-    mut state: S,
-    step: impl Fn(&mut S, &mut R) -> V + Sync,
-) -> (u128, usize) {
-    if records.is_empty() {
-        return (0, 0);
-    }
-    let scan = |slice: &mut [R], s: &mut S| {
-        let (head, body) = slice.split_first_mut().unwrap();
-        let k0 = step(s, head);
-        let (mut cu, mut ci) = (k0, k0);
-        for r in body {
-            let k = step(s, r);
-            cu |= k;
-            ci = ci & k;
-        }
-        (cu.to_u128(), ci.to_u128())
-    };
-    let len = records.len();
-    let (head, mut tail) = records.split_at_mut(64.min(len));
-    let (mut u, mut i) = scan(head, &mut state);
-    let threads = rayon::current_num_threads().max(1);
-    let mut chunk = (MIN_TASK_BYTES / core::mem::size_of::<R>().max(1)).clamp(1, 8192);
-    while (u ^ i) & candidate != candidate && !tail.is_empty() {
-        let (wave, next) = tail.split_at_mut(chunk.saturating_mul(threads).min(tail.len()));
-        let (wu, wi) = wave
-            .par_chunks_mut(wave.len().div_ceil(threads).max(1))
-            .map(|c| scan(c, &mut state.clone()))
-            .reduce(|| (0, u128::MAX), |(u1, i1), (u2, i2)| (u1 | u2, i1 & i2));
-        (u, i, tail) = (u | wu, i & wi, next);
-        chunk = chunk.saturating_mul(4);
-    }
-    ((u ^ i) & candidate, len - tail.len())
+fn fold_bits<T, E: Extract<T>>(s: &[T], cand: u128, mut e: E) -> (u128, u128) {
+    let (f, v) = (
+        e.key(&s[0]).to_u128(),
+        order::scan_varying_bits(s, cand, &mut e),
+    );
+    (f | v, f & !v)
 }
 
-/// Zero-allocation parallel reversal of mirrored halves in tile-sized leaves.
+fn run_waves(
+    head: usize,
+    mut rem: usize,
+    rec_bytes: usize,
+    cand: u128,
+    (mut u, mut i): (u128, u128),
+    mut step: impl FnMut(usize, usize) -> (u128, u128),
+) -> (u128, usize) {
+    let threads = rayon::current_num_threads().max(1);
+    let (mut chunk, mut scanned) = ((MIN_TASK_BYTES / rec_bytes.max(1)).clamp(1, 8192), head);
+    while (u ^ i) & cand != cand && rem > 0 {
+        let w = chunk.saturating_mul(threads).min(rem);
+        let (wu, wi) = step(w, w.div_ceil(threads).max(1));
+        (u, i, rem) = (u | wu, i & wi, rem - w);
+        (scanned, chunk) = (scanned + w, chunk.saturating_mul(4));
+    }
+    ((u ^ i) & cand, scanned)
+}
+
+fn fold_order<T, E: Extract<T>>(s: &[T], mut e: E) -> Option<(u8, E::Value, E::Value)> {
+    let m = match confirm_order(s, &mut e) {
+        Order::Ascending => 1 | (u8::from(s.len() == 1) << 2),
+        Order::DescendingStrict => 6,
+        Order::DescendingTies => 2,
+        _ => return None,
+    };
+    let (f, l) = (e.key(&s[0]), e.key(&s[s.len() - 1]));
+    Some((m | if f == l { 3 } else { 0 }, f, l))
+}
+
+fn merge_order<V: Ord>(l: Option<(u8, V, V)>, r: Option<(u8, V, V)>) -> Option<(u8, V, V)> {
+    let ((m1, f1, l1), (m2, f2, l2)) = (l?, r?);
+    let m = ((m1 & m2 & 1) * u8::from(l1 <= f2))
+        | ((m1 & m2 & 2) * u8::from(l1 >= f2))
+        | ((m1 & m2 & 4) * u8::from(l1 > f2));
+    (m & 3 != 0).then_some((m, f1, l2))
+}
+
+fn finish_chunk_order<V>(r: Option<Option<(u8, V, V)>>) -> Order {
+    let Some(Some((m, _, _))) = r else {
+        return Order::Unsorted;
+    };
+    if m & 1 != 0 {
+        Order::Ascending
+    } else if m & 4 != 0 {
+        Order::DescendingStrict
+    } else {
+        Order::DescendingTies
+    }
+}
+
+fn scan_varying_waves<T: Send, E: Extract<T> + Clone + Sync>(
+    records: &mut [T],
+    cand: u128,
+    ext: E,
+) -> (u128, usize) {
+    let (head, mut tail) = records.split_at_mut(64.min(records.len()));
+    run_waves(
+        head.len(),
+        tail.len(),
+        size_of::<T>(),
+        cand,
+        fold_bits(head, cand, ext.clone()),
+        |w, step| {
+            let (wave, next) = core::mem::take(&mut tail).split_at_mut(w);
+            tail = next;
+            wave.par_chunks_mut(step)
+                .map(|c| fold_bits(c, cand, ext.clone()))
+                .reduce(|| (0, u128::MAX), |(u1, i1), (u2, i2)| (u1 | u2, i1 & i2))
+        },
+    )
+}
+
+fn confirm_order_parallel<T: Send, E: Extract<T> + Clone + Send + Sync>(
+    records: &mut [T],
+    ext: &mut E,
+) -> Order {
+    let leaf = (MIN_TASK_BYTES / size_of::<T>().max(1)).max(2);
+    if records.len() > leaf && confirm_order(&records[..leaf.min(64)], ext) == Order::Unsorted {
+        return Order::Unsorted;
+    }
+    finish_chunk_order(
+        records
+            .par_chunks_mut(leaf)
+            .map(|s| fold_order(s, ext.clone()))
+            .reduce_with(merge_order),
+    )
+}
+
 fn reverse_pair<T: Send>(a: &mut [T], b: &mut [T], leaf: usize) {
     if a.len() > leaf {
         let mid = a.len() / 2;
-        let (al, ah) = a.split_at_mut(mid);
-        let (bl, bh) = b.split_at_mut(b.len() - mid);
+        let ((al, ah), (bl, bh)) = (a.split_at_mut(mid), b.split_at_mut(b.len() - mid));
         rayon::join(|| reverse_pair(al, bh, leaf), || reverse_pair(ah, bl, leaf));
     } else {
         a.reverse();
@@ -197,231 +251,113 @@ fn reverse_pair<T: Send>(a: &mut [T], b: &mut [T], leaf: usize) {
     }
 }
 
-type Confirm<V> = Option<(bool, bool, bool, V, V)>;
-
-/// Confirms monotonic order via recursive bisection over disjoint `&mut [T]`
-/// leaves (requiring only `T: Send`), reusing serial `confirm_order`. Only runs
-/// after strided pair sampling passes, on flat-sampled nonconstant slices, or
-/// below `ORDER_SAMPLE_MIN_LEN`. A `<= 64`-record serial prefix check catches
-/// early inversions before spawning tasks; otherwise work past a serial early
-/// exit is bounded by one `confirm_order` call on the prefix (`<= 65` scalar
-/// reads) plus one per leaf (`<= s.len() + 1` scalar reads) and two boundary
-/// reads per confirmed leaf (`<= records.len() + 65 + 3 * leaves` total scalar
-/// extractor calls).
-fn confirm_order_parallel<T: Send, E: Extract<T> + Clone + Send + Sync>(
-    records: &mut [T],
-    extractor: &mut E,
-) -> Order {
-    fn run<T: Send, E: Extract<T> + Clone + Send + Sync>(
-        s: &mut [T],
-        ext: &E,
-        leaf: usize,
-    ) -> Confirm<E::Value> {
-        if s.len() > leaf {
-            let (l, r) = s.split_at_mut(s.len() / 2);
-            let (Some((a1, d1, s1, f1, l1)), Some((a2, d2, s2, f2, l2))) =
-                rayon::join(|| run(l, ext, leaf), || run(r, ext, leaf))
-            else {
-                return None;
-            };
-            let (asc, desc) = (a1 && a2 && l1 <= f2, d1 && d2 && l1 >= f2);
-            return (asc || desc).then_some((asc, desc, s1 && s2 && l1 > f2, f1, l2));
-        }
-        let mut e = ext.clone();
-        let (asc, desc, strict) = match confirm_order(s, &mut e) {
-            Order::Ascending => (true, false, s.len() == 1),
-            Order::Descending { strict } => (false, true, strict),
-            _ => return None,
-        };
-        let (f, l) = (e.key(&s[0]), e.key(&s[s.len() - 1]));
-        Some((asc || f == l, desc || f == l, strict, f, l))
-    }
-    let leaf = (MIN_TASK_BYTES / core::mem::size_of::<T>().max(1)).max(2);
-    if records.len() > leaf && confirm_order(&records[..leaf.min(64)], extractor) == Order::Unsorted
-    {
-        return Order::Unsorted;
-    }
-    match run(records, extractor, leaf) {
-        Some((true, _, _, _, _)) => Order::Ascending,
-        Some((_, true, strict, _, _)) => Order::Descending { strict },
-        _ => Order::Unsorted,
-    }
-}
-
-/// Parallel preparation mirroring serial `prepare_slice` while leaving serial
-/// `prepare`/`probe_order` monomorphization untouched so short serial sorts
-/// (`u64/sorted/48`, `u64/equal/48`) keep their codegen (an earlier generic
-/// wrapper regressed them on hosted CI; see `ROADMAP.md` for merge criteria).
 fn prepare_parallel<const ROOT: bool, T: Send, E: Extract<T> + Clone + Send + Sync>(
     records: &mut [T],
-    candidate: u128,
-    extractor: &mut E,
+    cand: u128,
+    ext: &mut E,
     tile_len: usize,
 ) -> Option<u128> {
-    let mut order = sample_order_pairs(records, extractor)
-        .unwrap_or_else(|| confirm_order_parallel(records, extractor));
-    if ROOT && order == Order::Unsorted && insertion_probe(records, extractor, tile_len) {
+    let mut ord =
+        sample_order_pairs(records, ext).unwrap_or_else(|| confirm_order_parallel(records, ext));
+    if ROOT && ord == Order::Unsorted && insertion_probe(records, ext, tile_len) {
         return None;
     }
-    if matches!(order, Order::Unsorted | Order::Flat) {
-        let varying = scan_varying_waves(records, candidate, extractor.clone(), |e, r| e.key(r)).0;
+    if ord >= Order::Flat {
+        let (varying, _) = scan_varying_waves(records, cand, ext.clone());
         if varying == 0 {
             return None;
         }
-        if order == Order::Flat {
-            order = confirm_order_parallel(records, extractor);
+        if ord == Order::Flat {
+            ord = confirm_order_parallel(records, ext);
         }
-        if matches!(order, Order::Unsorted | Order::Flat) {
+        if ord >= Order::Flat {
             return Some(varying);
         }
     }
-    if order == (Order::Descending { strict: true }) {
+    if ord == Order::DescendingStrict {
         let half = records.len() / 2;
         let (left, right) = records.split_at_mut(half);
         let skip = right.len() - half;
         reverse_pair(left, &mut right[skip..], tile_len);
     } else {
-        finish_ordered(records, order, extractor);
+        finish_ordered(records, ord, ext);
     }
     None
 }
 
-impl<T: Send, E: Extract<T> + Clone + Send + Sync> RefineRoot<T, E> for ParallelRoot {
-    fn refine(self, sorter: &mut Sorter<'_, T, E>, records: &mut [T], varying: u128) {
-        sorter.sort_root(records, varying, Requirement::All);
-    }
-}
-
 impl<T: Send, E: Extract<T> + Clone + Send + Sync> Sorter<'_, T, E> {
-    /// Partitions the root and finishes each bucket in its movement task,
-    /// deferring oversized unbalanced children until parent scratch drops.
-    fn sort_root(&mut self, records: &mut [T], varying: u128, required: Requirement) {
-        let node_bytes = records.len().saturating_mul(core::mem::size_of::<T>());
-        if records.len() < 4 * self.tile_len {
-            self.sort_node(records, varying, required);
+    pub(super) fn sort_root(&mut self, records: &mut [T], varying: u128, req: usize) {
+        if records.len() < 4 * self.2 {
+            return self.sort_node(records, varying, req);
+        }
+        if (req == ALL || bit_len(varying) - varying.trailing_zeros() as usize <= SPLIT_BITS)
+            && key::try_count_window::<T, E>(records, varying, true)
+        {
             return;
         }
-        let shards = rayon::current_num_threads().min((node_bytes / MIN_TASK_BYTES).max(1));
-        match plan_node(records, varying, self.tile_len, shards, self.extractor) {
-            NodePlan::Equal(equal) => {
-                let rank = Rank::new(self.extractor.clone(), equal, varying);
-                let split = Split::equality(&rank, varying);
-                self.partition_root(records, rank, split, shards, required);
-            }
-            NodePlan::Digit(digit) => {
-                let split = Split::digit::<E::Value>(digit, varying);
-                // Finished buckets need no child sorting; direct keys count them in parallel.
-                if split.candidate == 0
-                    && key::try_count_window::<T, E>(records, digit.shift, digit.width, true)
-                {
-                    return;
-                }
-                self.partition_root(
-                    records,
-                    KeyDigit::new(self.extractor.clone(), digit.shift),
-                    split,
-                    shards,
-                    required,
-                );
-            }
-            NodePlan::Packed(runs) => {
-                self.partition_root_packed(records, varying, runs, shards, required);
-            }
-            plan => self.execute_node(records, varying, plan, required),
-        }
+        let shards = rayon::current_num_threads()
+            .min((records.len().saturating_mul(size_of::<T>()) / MIN_TASK_BYTES).max(1));
+        let plan = plan_node(records, varying, self.2, shards, self.1);
+        let Ok(split) = plan.into_split(varying) else {
+            return self.execute_node(records, varying, plan, req);
+        };
+        self.partition_root(records, split, shards, req);
     }
 
-    #[cold]
-    #[inline(never)]
-    fn partition_root_packed(
+    fn partition_root(
         &mut self,
         records: &mut [T],
-        varying: u128,
-        runs: PackedRuns,
+        split: Split<E::Value>,
         shards: usize,
-        required: Requirement,
+        req: usize,
     ) {
-        let split = Split::packed(runs, varying);
-        self.partition_root(
-            records,
-            KeyRuns::new(self.extractor.clone(), runs),
-            split,
-            shards,
-            required,
-        );
-    }
-
-    /// Partitions the root by `classifier` across `shards`, finishing balanced
-    /// buckets cache-hot and tail-continuing oversized children in parallel
-    /// after releasing all parent capacities (`O(P√n)` space).
-    fn partition_root<C: Classify<T> + Clone + Send>(
-        &mut self,
-        records: &mut [T],
-        classifier: C,
-        split: Split,
-        shards: usize,
-        required: Requirement,
-    ) {
-        let defer_len = if shards > 1 && split.candidate != 0 {
-            (records.len() / shards)
-                .max(MIN_PARALLEL_BYTES / core::mem::size_of::<T>().max(1))
-                .max(4 * self.tile_len)
+        let min_b = MIN_PARALLEL_BYTES / size_of::<T>().max(1);
+        let defer = if shards > 1 && split.1 != 0 {
+            (records.len() / shards).max(min_b).max(4 * self.2)
         } else {
             usize::MAX
         };
-        // Recycle scratch between finishers without holding the lock across user code.
-        let pool = WorkspacePool::new();
-        let extractor = &*self.extractor;
-        let tile_len = self.tile_len;
-        let visit = |bucket: usize, range: core::ops::Range<usize>, child: &mut [T]| {
-            if split.candidate == 0 || split.finished == Some(bucket) || child.len() > defer_len {
+        let (pool, ext, tile_len) = (std::sync::Mutex::new(Vec::new()), &*self.1, self.2);
+        let lock = || pool.lock().unwrap_or_else(|e| e.into_inner());
+        let visit = |bucket: usize, range: Range<usize>, child: &mut [T]| {
+            if split.1 == 0 || split.2 == Some(bucket) || child.len() > defer {
                 return;
             }
-            let Some(required) = required.project(range) else {
+            let Some(sub) = project(req, range) else {
                 return;
             };
-            // Movement retired every source and released its locks before lending
-            // this final band. Finish in that task instead of handing it to a second
-            // queue. Resolve the child's actual variation before checking tile allowance.
-            let mut key = extractor.clone();
-            let Some(varying) =
-                prepare_slice::<false, _, _>(child, split.candidate, &mut key, tile_len)
-            else {
+            let mut key = ext.clone();
+            let Some(v) = prepare_slice::<false, _, _>(child, split.1, &mut key, tile_len) else {
                 return;
             };
-            let mut scratch = pool.take();
-            Sorter::<T, E> {
-                scratch: &mut scratch,
-                extractor: &mut key,
-                tile_len: tile::finishing_capacity::<T>(child.len(), varying, tile_len),
-            }
-            .sort_node(child, varying, required);
-            pool.put(scratch);
+            let mut ws = lock().pop().unwrap_or_else(Workspace::new);
+            let cap = tile::finishing_capacity::<T>(child.len(), v, tile_len);
+            Sorter(&mut ws, &mut key, cap).sort_node(child, v, sub);
+            lock().push(ws);
         };
-        let ends = block::partition_parallel(
-            records,
-            split.radix,
-            classifier,
-            &mut self.scratch.block,
-            shards,
-            &visit,
-        );
+        let (e, blk) = (self.1.clone(), &mut self.0.block);
+        macro_rules! run {
+            ($c:expr) => {
+                block::partition_parallel(records, split.0, $c, blk, shards, &visit)
+            };
+        }
+        let ends = match split.3 {
+            SplitKind::Equal(r) => run!(KeyRank(e, r)),
+            SplitKind::Digit(sh) => run!(KeyDigit(e, sh)),
+            SplitKind::Packed(p) => run!(KeyRuns(e, p)),
+        };
         drop(pool);
         let mut start = 0;
-        for (bucket, &end) in ends.iter().enumerate() {
-            let (s, e) = (start, end);
-            start = end;
-            if e - s > defer_len
-                && split.finished != Some(bucket)
-                && let Some(req) = required.project(s..e)
-                && let Some(varying) = prepare_parallel::<false, _, _>(
-                    &mut records[s..e],
-                    split.candidate,
-                    self.extractor,
-                    self.tile_len,
-                )
+        for (b, &end) in ends.iter().enumerate() {
+            let band = core::mem::replace(&mut start, end)..end;
+            if band.len() > defer
+                && split.2 != Some(b)
+                && let Some(sub) = project(req, band.clone())
             {
-                self.sort_root(&mut records[s..e], varying, req);
+                let sl = &mut records[band];
+                if let Some(v) = prepare_parallel::<false, _, _>(sl, split.1, self.1, self.2) {
+                    self.sort_root(sl, v, sub);
+                }
             }
         }
     }

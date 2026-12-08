@@ -3,13 +3,12 @@
 //! Stable permutations for index output and cached-key record movement.
 
 use super::{
-    Order, Requirement, Sorter, bit_len, finish_ordered, insertion_probe, probe_order,
+    ALL, Order, Sorter, Workspace, bit_len, finish_ordered, insertion_probe, probe_order,
     resolve_varying, spans::SourceOrder, tile_capacity,
 };
 use crate::engine::{
     key::{Direct, Extract, Indexed, PrefixWords, Unsigned},
     thresholds::TILE_BYTES,
-    workspace::Workspace,
 };
 use alloc::vec::Vec;
 
@@ -27,20 +26,49 @@ pub(crate) fn order_by_cached_indices<T, V: Unsigned>(values: &mut [T], keys: Ve
     let mut indices = Vec::new();
     let spans = order_indices(&keys, Direct, size_of::<T>(), &mut indices);
     drop(keys);
-    if let Some(order) = spans {
-        drop(indices);
-        order.apply(values);
-    } else {
-        apply_cycles(values, indices);
+    match spans {
+        Some(o) => o.apply(values),
+        None => apply_cycles(values, indices),
     }
 }
 
-/// Fill `indices` with the stable permutation, or return source spans that
-/// the caller can expand in the same buffer or apply directly to its records.
+pub(super) struct Prefix {
+    pub(super) bits: usize,
+    shift: usize,
+    pub(super) top: u128,
+    pub(super) rem: u128,
+}
+
+impl Prefix {
+    pub(super) fn new(len: usize, varying: u128, use_spare: bool) -> Self {
+        let bits = bit_len((len - 1) as u128);
+        let hi = if use_spare { bit_len(varying) } else { 0 };
+        let shift = hi
+            - (hi.saturating_sub(varying.trailing_zeros() as usize))
+                .min(usize::BITS as usize - bits);
+        let top = if hi == 0 { 0 } else { varying >> shift };
+        let rem = varying ^ (top << shift);
+        Self {
+            bits,
+            shift,
+            top,
+            rem,
+        }
+    }
+    #[inline(always)]
+    pub(super) fn pack(&self, key: u128, idx: usize) -> usize {
+        if self.top == 0 {
+            idx
+        } else {
+            (((key >> self.shift) & self.top) as usize) << self.bits | idx
+        }
+    }
+}
+
 fn order_indices<T, E: Extract<T>>(
     values: &[T],
-    mut extractor: E,
-    record_bytes: usize,
+    mut ext: E,
+    rec_bytes: usize,
     indices: &mut Vec<usize>,
 ) -> Option<SourceOrder> {
     let len = values.len();
@@ -50,109 +78,53 @@ fn order_indices<T, E: Extract<T>>(
         return None;
     }
     let tile_len = tile_capacity::<usize>(TILE_BYTES);
-    let sampled = probe_order(values, &mut extractor);
-    let varying = match resolve_varying(values, sampled, E::KEY_MASK, &mut extractor) {
-        Ok(varying) => varying,
-        Err(order) => {
+    let sampled = probe_order(values, &mut ext);
+    let varying = match resolve_varying(values, sampled, E::KEY_MASK, &mut ext) {
+        Ok(v) => v,
+        Err(ord) => {
             indices.extend(0..len);
-            let mut indexed = Indexed { values, extractor };
-            finish_ordered(indices, order, &mut indexed);
+            finish_ordered(indices, ord, &mut Indexed(values, ext));
             return None;
         }
     };
     if len <= tile_len {
         indices.extend(0..len);
-        let mut indexed = Indexed { values, extractor };
-        if sampled == Order::Unsorted && insertion_probe(indices, &mut indexed, tile_len) {
-            return None;
+        let mut idx = Indexed(values, ext);
+        if sampled != Order::Unsorted || !insertion_probe(indices, &mut idx, tile_len) {
+            Workspace::new().tile.sort(indices, varying, &mut idx);
         }
-        Workspace::new().tile.sort(indices, varying, &mut indexed);
         return None;
     }
-    if let Some(order) = SourceOrder::for_node(
-        values,
-        varying,
-        Requirement::All,
-        &mut extractor,
-        record_bytes,
-    ) {
+    if let Some(order) = SourceOrder::for_node(values, varying, ALL, &mut ext, rec_bytes) {
         return Some(order);
     }
-    let mut scratch = Workspace::new();
-    let low = varying.trailing_zeros() as usize;
-    let digit_shift = bit_len(varying).saturating_sub(u8::BITS as usize).max(low);
-    let lower = varying & ((1u128 << digit_shift) - 1);
-    let index_bits = bit_len((len - 1) as u128);
-    let prefix_bits = if len.div_ceil(BANDS) <= BANDS {
-        0
-    } else {
-        index_bits.min(usize::BITS as usize - index_bits)
-    };
-    let prefix_shift = bit_len(lower).saturating_sub(prefix_bits).max(low);
-    let prefix_mask = lower >> prefix_shift;
-    let ends = scatter_indices(
-        values,
-        indices,
-        |r| extractor.key(r).to_u128(),
-        digit_shift,
-        |key, source| {
-            if prefix_mask == 0 {
-                source
-            } else {
-                ((key >> prefix_shift) as usize) << index_bits | source
-            }
-        },
-    );
+    let shift = bit_len(varying)
+        .saturating_sub(8)
+        .max(varying.trailing_zeros() as usize);
+    let lower = varying & ((1u128 << shift) - 1);
+    let p = Prefix::new(len, lower, len.div_ceil(BANDS) > BANDS);
+    let mut kf = |r: &T| ext.key(r).to_u128();
+    let ends = scatter_indices(values, indices, &mut kf, shift, |k, s| p.pack(k, s));
     if lower == 0 {
         return None;
     }
-    let remaining = lower & ((1u128 << prefix_shift) - 1);
-    let mut indexed = Indexed { values, extractor };
-    let mut prefix_ext = PrefixWords(index_bits);
-    let mut start = 0;
+    let mut ws = Workspace::new();
+    let (mut idx, mut pext, mut start) = (Indexed(values, ext), PrefixWords(p.bits), 0);
     for end in ends {
-        if end == start {
-            continue;
-        }
-        let band = &mut indices[start..end];
-        start = end;
-        if prefix_mask != 0 {
-            Sorter {
-                scratch: &mut scratch,
-                extractor: &mut prefix_ext,
-                tile_len,
+        if end > start {
+            let band = &mut indices[start..end];
+            if p.top != 0 {
+                Sorter(&mut ws, &mut pext, tile_len).sort_child(band, p.top, ALL);
+                Sorter(&mut ws, &mut idx, tile_len).refine_ties(band, p.bits, p.rem);
+            } else {
+                Sorter(&mut ws, &mut idx, tile_len).sort_child(band, p.rem, ALL);
             }
-            .sort_child(band, prefix_mask, Requirement::All);
-        }
-        let mut sorter = Sorter {
-            scratch: &mut scratch,
-            extractor: &mut indexed,
-            tile_len,
-        };
-        if prefix_mask == 0 {
-            sorter.sort_child(band, remaining, Requirement::All);
-        } else {
-            sorter.refine_ties(band, index_bits, remaining);
+            start = end;
         }
     }
     None
 }
 
-impl<E: Extract<usize>> Sorter<'_, usize, E> {
-    /// Unmasks packed `[prefix | source_index]` tie runs in place and refines
-    /// each tie group on the `remaining` lower key bits.
-    #[inline]
-    pub(super) fn refine_ties(&mut self, band: &mut [usize], bits: usize, remaining: u128) {
-        let mask = usize::MAX >> (usize::BITS as usize - bits);
-        for ties in band.chunk_by_mut(|a, b| *a >> bits == *b >> bits) {
-            ties.iter_mut().for_each(|w| *w &= mask);
-            self.sort_child(ties, remaining, Requirement::All);
-        }
-    }
-}
-
-/// Emit words into stable high-byte bands directly into uninitialized capacity,
-/// verifying every cursor before exposing the initialized permutation.
 fn scatter_indices<T>(
     records: &[T],
     words: &mut Vec<usize>,
@@ -160,55 +132,43 @@ fn scatter_indices<T>(
     shift: usize,
     pack: impl Fn(u128, usize) -> usize,
 ) -> [usize; BANDS] {
-    let len = records.len();
-    let band = |key: u128| usize::from((key >> shift) as u8);
+    let (len, band) = (records.len(), |k: u128| usize::from((k >> shift) as u8));
     let mut ends = [0; BANDS];
-    for record in records {
-        ends[band(key(record))] += 1;
-    }
-    let mut start = 0;
-    let mut next = ends;
-    for (cursor, end) in next.iter_mut().zip(&mut ends) {
-        *cursor = start;
-        start += *end;
-        *end = start;
+    records.iter().for_each(|r| ends[band(key(r))] += 1);
+    let (mut start, mut next) = (0, ends);
+    for (c, e) in next.iter_mut().zip(&mut ends) {
+        (*c, start) = (start, start + *e);
+        *e = start;
     }
     words.reserve(len);
     let out = &mut words.spare_capacity_mut()[..len];
-    for (source, record) in records.iter().enumerate() {
-        let encoded = key(record);
-        let slot = &mut next[band(encoded)];
-        out[*slot].write(pack(encoded, source));
+    for (src, r) in records.iter().enumerate() {
+        let enc = key(r);
+        let slot = &mut next[band(enc)];
+        out[*slot].write(pack(enc, src));
         *slot += 1;
     }
     assert!(next == ends, "inconsistent radix partition");
-    // SAFETY: `ends` partitions `0..len` and `next` only incremented by 1 per
-    // record, so `next == ends` proves every slot in `0..len` was initialized once.
+    // SAFETY: `next == ends` proves every slot in `0..len` was written once.
     unsafe { words.set_len(len) };
     ends
 }
 
-/// Rotates each permutation cycle with one read and one write per moved record.
 fn apply_cycles<T>(values: &mut [T], mut indices: Vec<usize>) {
-    let len = values.len();
+    let (len, base) = (values.len(), values.as_mut_ptr());
     assert_eq!(indices.len(), len);
-    let base = values.as_mut_ptr();
     for start in 0..len {
         let mut src = core::mem::replace(&mut indices[start], start);
         if src == start {
             continue;
         }
         assert!(src < len);
-        // SAFETY: `indices` is a verified permutation of `0..len`, no user code
-        // runs during cycle rotation, and `pos != src` holds until `src == start`
-        // closes the cycle and writes `held` into the final vacated slot.
+        // SAFETY: `indices` is a verified permutation of `0..len`; rotates one cycle.
         unsafe {
-            let held = base.add(start).read();
-            let mut pos = start;
+            let (held, mut pos) = (base.add(start).read(), start);
             loop {
                 core::ptr::copy_nonoverlapping(base.add(src), base.add(pos), 1);
-                pos = src;
-                src = core::mem::replace(&mut indices[pos], pos);
+                (pos, src) = (src, core::mem::replace(&mut indices[src], src));
                 if src == start {
                     base.add(pos).write(held);
                     break;

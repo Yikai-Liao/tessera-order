@@ -245,23 +245,29 @@ impl SourceOrder {
         let sel: Vec<_> = kept.into_iter().map(|(k, s)| orient(k, s).1).collect();
         let mut src = sel.clone();
         src.sort_unstable();
-        Self::around_band(len, &src, sel, if upper { 0 } else { count }, rest)
+        Self::around_band(
+            len,
+            &src,
+            sel.into_iter(),
+            if upper { 0 } else { count },
+            rest,
+        )
     }
 
     fn around_band(
         len: usize,
         src: &[usize],
-        ord: impl IntoIterator<Item = usize>,
+        ord: impl Iterator<Item = usize>,
         before: usize,
         band: Range<usize>,
     ) -> Self {
         let (mut spans, mut dest, mut gi, mut bg) =
             (Vec::with_capacity(2 * src.len() + 1), 0, 0, 0);
-        for (i, next) in ord.into_iter().map(Some).chain([None]).enumerate() {
-            let slot = match next {
-                None => len,
-                _ if i < before => src[i].min(band.start - (before - i)),
-                _ => src[i].max(band.end + (i - before)),
+        for (i, exc) in ord.enumerate() {
+            let slot = if i < before {
+                src[i].min(band.start - (before - i))
+            } else {
+                src[i].max(band.end + (i - before))
             };
             while dest < slot {
                 let end = src.get(gi).copied().unwrap_or(len);
@@ -274,10 +280,13 @@ impl SourceOrder {
                     (end + 1, gi + 1)
                 };
             }
-            if let Some(exc) = next {
-                push_span(&mut spans, exc..exc + 1);
-                dest += 1;
-            }
+            push_span(&mut spans, exc..exc + 1);
+            dest += 1;
+        }
+        while bg <= len {
+            let end = src.get(gi).copied().unwrap_or(len);
+            push_span(&mut spans, bg..end);
+            (bg, gi) = (end + 1, gi + 1);
         }
         Self(spans)
     }

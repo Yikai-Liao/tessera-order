@@ -156,17 +156,9 @@ impl<T> Scratch<T> {
         }
     }
 
-    pub(super) fn lsd_passes<E: Extract<T>>(&mut self, r: &mut [T], d: &[Digit], ext: &mut E) {
-        if d.iter().all(|x| x.width <= 9) {
-            self.lsd_with::<512, E>(r, d, ext);
-        } else {
-            self.lsd_with::<MAX_DIGIT_BUCKETS, E>(r, d, ext);
-        }
-    }
-
     #[inline(never)]
-    fn lsd_with<const N: usize, E: Extract<T>>(&mut self, r: &mut [T], d: &[Digit], ext: &mut E) {
-        let mut c = MaybeUninit::<[Cursor; N]>::uninit();
+    pub(super) fn lsd_passes<E: Extract<T>>(&mut self, r: &mut [T], d: &[Digit], ext: &mut E) {
+        let mut c = MaybeUninit::<[Cursor; MAX_DIGIT_BUCKETS]>::uninit();
         self.counting_passes(r, d, c.as_mut_ptr().cast(), ext);
     }
 

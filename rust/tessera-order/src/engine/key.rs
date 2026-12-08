@@ -277,26 +277,17 @@ impl Digit {
 pub(crate) struct PackedRuns([u8; 4]);
 
 impl PackedRuns {
+    #[inline]
     pub(crate) fn from_top_bits(varying: u128, max_bits: usize) -> Option<Self> {
-        if varying == 0 || max_bits < 2 {
-            return None;
-        }
-        let top = bit_len(varying);
+        let top = (varying != 0 && max_bits >= 2).then(|| bit_len(varying))?;
         let hw = (varying << (128 - top)).leading_ones() as usize;
-        if hw >= max_bits {
-            return None;
-        }
-        let hs = top - hw;
+        let hs = (hw < max_bits).then_some(top - hw)?;
         let rem = varying & ((1u128 << hs) - 1);
-        if rem == 0 {
-            return None;
-        }
-        let lt = bit_len(rem);
+        let lt = (rem != 0).then(|| bit_len(rem))?;
         let avail = (rem << (128 - lt)).leading_ones() as usize;
-        let lw = (max_bits - hw <= avail)
-            .then_some(max_bits - hw)
-            .or_else(|| (rem.count_ones() as usize == avail).then_some(avail))?;
-        Some(Self([hs as u8, hw as u8, (lt - lw) as u8, lw as u8]))
+        let lw = avail.min(max_bits - hw);
+        let ok = max_bits - hw <= avail || rem.count_ones() as usize == avail;
+        ok.then_some(Self([hs as u8, hw as u8, (lt - lw) as u8, lw as u8]))
     }
     #[cfg(test)]
     pub(crate) const fn high(self) -> Digit {

@@ -8,18 +8,18 @@ fn sampled_keys_cover_short_inputs_and_top_buckets() {
     for len in [1, 7, 8, 9, 63, 127, 128, 129, 1024] {
         let records: Vec<u64> = (0..len).map(|index| (index * 7919) as u64).collect();
         let sample = KeySample::collect(&records, &mut Direct);
-        assert_eq!(sample.len, len.min(KEY_SAMPLE_LEN));
+        assert_eq!(sample.1, len.min(KEY_SAMPLE_LEN));
         if len <= KEY_SAMPLE_LEN {
             let mut expected = records.clone();
             expected.sort_unstable();
-            assert_eq!(&sample.keys[..sample.len], expected);
+            assert_eq!(&sample.0[..sample.1], expected);
         }
         for width in 1..=MAX_SPLIT_BITS {
             let digit = Digit {
                 shift: 24 - width,
                 width,
             };
-            let mut buckets: Vec<_> = sample.keys[..sample.len]
+            let mut buckets: Vec<_> = sample.0[..sample.1]
                 .iter()
                 .map(|key| key & digit.mask::<u64>())
                 .collect();

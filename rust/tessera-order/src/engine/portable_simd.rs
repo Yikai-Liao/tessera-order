@@ -158,12 +158,24 @@ fn finish_msd_with<S: Simd, K: RadixKey>(simd: S, keys: &mut [K], largest: usize
 
 #[inline(never)]
 pub(crate) fn insertion_sort_simd<K: RadixKey>(keys: &mut [K], budget: usize) -> Option<usize> {
-    dispatch!(Level::new(), simd => if budget == usize::MAX {
-        order::insertion_loop(keys, usize::MAX, &mut Direct, |v, _| scan_pairs::<false, _, _>(simd, v))
-    } else {
-        order::insertion_loop(keys, budget, &mut Direct, |v, _| scan_pairs::<false, _, _>(simd, v))
-    })
+    dispatch!(Level::new(), simd => order::insertion_loop(keys, budget, &mut Direct, |v, _| scan_pairs::<false, _, _>(simd, v)))
 }
+
+const SCAN_MASKS: [[u8; 16]; 4] = {
+    let (mut m, mut i) = ([[255; 16]; 4], 0);
+    while i < 16 {
+        m[3][i] = 14 + (i as u8 & 1);
+        let mut s = 0;
+        while s < 3 {
+            if i >= 2 << s {
+                m[s][i] = (i - (2 << s)) as u8;
+            }
+            s += 1;
+        }
+        i += 1;
+    }
+    m
+};
 
 pub(crate) fn prefix_sum(counts: &mut [u16]) -> u16 {
     dispatch!(Level::new(), simd => prefix_sum_with(simd, counts))
@@ -171,14 +183,7 @@ pub(crate) fn prefix_sum(counts: &mut [u16]) -> u16 {
 
 #[inline(always)]
 fn prefix_sum_with<S: Simd>(simd: S, counts: &mut [u16]) -> u16 {
-    let sh = |k: usize| core::array::from_fn(|i| if i < k { 255 } else { (i - k) as u8 });
-    let [s1, s2, s4, last] = [
-        sh(2),
-        sh(4),
-        sh(8),
-        core::array::from_fn(|i| 14 + (i as u8 & 1)),
-    ]
-    .map(|a: [u8; 16]| u8x16::<S>::from_slice(simd, &a));
+    let [s1, s2, s4, last] = SCAN_MASKS.map(|a| u8x16::<S>::from_slice(simd, &a));
     let (mut carry, mut max_vec) = (u16x8::<S>::splat(simd, 0), u16x8::<S>::splat(simd, 0));
     let (chunks, rem) = counts.as_chunks_mut::<8>();
     for chunk in chunks {

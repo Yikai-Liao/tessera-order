@@ -482,32 +482,63 @@ fn fill_runs<K: Copy>(mut band: &mut [K], counts: &[usize], base: usize, dec: im
 
 fn count_keys<K: RadixKey>(records: &mut [K], low: usize, width: usize, parallel: bool) {
     let (buckets, shift) = (1usize << width, K::Encoded::from_usize(low));
-    let mask = K::Encoded::from_usize(buckets - 1);
-    let outside = records[0].encode() & !(mask << shift);
+    let m = buckets - 1;
+    let outside = records[0].encode() & !(K::Encoded::from_usize(m) << shift);
     let decode = |b: usize| {
         let mut k = outside;
         k |= K::Encoded::from_usize(b) << shift;
         K::decode(k)
     };
+    let count_one = |ch: &[K]| {
+        if width <= SMALL_WINDOW_BITS {
+            let mut o = [0usize; 1 << SMALL_WINDOW_BITS];
+            for sub in ch.chunks(1 << 30) {
+                let (mut a, mut b) = ([0u32; 256], [0u32; 256]);
+                let (pairs, rem) = sub.as_chunks::<2>();
+                for &[x, y] in pairs {
+                    a[(x.encode() >> shift).to_usize() & m & 255] += 1;
+                    b[(y.encode() >> shift).to_usize() & m & 255] += 1;
+                }
+                for &x in rem {
+                    a[(x.encode() >> shift).to_usize() & m & 255] += 1;
+                }
+                for i in 0..buckets {
+                    o[i] += (a[i] + b[i]) as usize;
+                }
+            }
+            Ok(o)
+        } else {
+            let mut v = alloc::vec![0usize; buckets];
+            assert!(m < v.len());
+            for &r in ch {
+                v[(r.encode() >> shift).to_usize() & m] += 1;
+            }
+            Err(v)
+        }
+    };
+    fn sl(h: &mut Result<[usize; 256], alloc::vec::Vec<usize>>, n: usize) -> &mut [usize] {
+        match h {
+            Ok(a) => &mut a[..n],
+            Err(v) => &mut v[..],
+        }
+    }
     #[cfg(feature = "rayon")]
     if parallel && records.len() >= 4096 {
         use rayon::prelude::*;
         let threads = rayon::current_num_threads().max(1);
         let shard = records.len().div_ceil(threads).max(1);
-        let counts = records
+        let mut total = records
             .par_chunks(shard)
-            .map(|chunk| {
-                let (mut c, m) = (alloc::vec![0usize; buckets], buckets - 1);
-                for &r in chunk {
-                    c[(r.encode() >> shift).to_usize() & m] += 1;
-                }
-                c
-            })
-            .reduce_with(|mut a, b| {
-                a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
+            .map(count_one)
+            .reduce_with(|mut a, mut b| {
+                sl(&mut a, buckets)
+                    .iter_mut()
+                    .zip(&*sl(&mut b, buckets))
+                    .for_each(|(p, q)| *p += *q);
                 a
             })
             .unwrap();
+        let counts = &*sl(&mut total, buckets);
         let cap = (records.len() / (8 * threads)).max(1024);
         let (mut bands, mut rest, mut b0, mut acc) = (alloc::vec::Vec::new(), records, 0, 0);
         for (b, &c) in counts.iter().enumerate() {
@@ -528,19 +559,7 @@ fn count_keys<K: RadixKey>(records: &mut [K], low: usize, width: usize, parallel
     }
     #[cfg(not(feature = "rayon"))]
     let _ = parallel;
-    if width <= SMALL_WINDOW_BITS {
-        let mut c = [0usize; 1 << SMALL_WINDOW_BITS];
-        for &r in &*records {
-            c[((r.encode() >> shift) & mask).to_usize() & 255] += 1;
-        }
-        fill_runs(records, &c[..buckets], 0, decode);
-    } else {
-        let (mut c, m) = (alloc::vec![0usize; buckets], buckets - 1);
-        for &r in &*records {
-            c[(r.encode() >> shift).to_usize() & m] += 1;
-        }
-        fill_runs(records, &c, 0, decode);
-    }
+    fill_runs(records, sl(&mut count_one(records), buckets), 0, decode);
 }
 
 #[derive(Clone, Copy)]

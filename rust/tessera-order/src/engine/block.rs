@@ -289,11 +289,7 @@ fn rotate_buckets<T>(slice: &mut [T], a: &[usize], b: &[usize], lo: usize, hi: u
         return;
     }
     let mid = lo + (hi - lo) / 2;
-    let (a0, b0) = if lo == 0 {
-        (0, 0)
-    } else {
-        (a[lo - 1], b[lo - 1])
-    };
+    let (a0, b0) = lo.checked_sub(1).map_or((0, 0), |i| (a[i], b[i]));
     let (a_lo, a_hi, b_lo) = (a[mid - 1] - a0, a[hi - 1] - a[mid - 1], b[mid - 1] - b0);
     if a_hi > 0 && b_lo > 0 {
         slice[a_lo..a_lo + a_hi + b_lo].rotate_left(a_hi);
@@ -325,11 +321,7 @@ fn run_oversize<T, C: Classify<T>>(
     let mut mid = if depth > 0 { records.len() / 2 } else { cap };
     let mut ends = run_oversize(&mut records[..mid], cap, buckets, nd, cls, buffers);
     while mid < records.len() {
-        let step = if depth > 0 {
-            records.len() - mid
-        } else {
-            (records.len() - mid).min(cap)
-        };
+        let step = (records.len() - mid).min(if depth > 0 { usize::MAX } else { cap });
         let sub = &mut records[mid..mid + step];
         let next = run_oversize(sub, cap, buckets, nd, cls, buffers);
         rotate_buckets(&mut records[..mid + step], &ends, &next, 0, buckets);

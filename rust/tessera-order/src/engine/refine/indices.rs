@@ -27,7 +27,7 @@ pub(crate) fn order_by_cached_indices<T, V: Unsigned>(values: &mut [T], keys: Ve
     let spans = order_indices(&keys, Direct, size_of::<T>(), &mut indices);
     drop(keys);
     match spans {
-        Some(order) => order.apply(values),
+        Some(o) => o.apply(values),
         None => apply_cycles(values, indices),
     }
 }
@@ -46,11 +46,8 @@ impl Prefix {
         let shift = hi
             - (hi.saturating_sub(varying.trailing_zeros() as usize))
                 .min(usize::BITS as usize - bits);
-        let (top, rem) = if hi == 0 {
-            (0, varying)
-        } else {
-            (varying >> shift, varying & ((1u128 << shift) - 1))
-        };
+        let top = if hi == 0 { 0 } else { varying >> shift };
+        let rem = varying ^ (top << shift);
         Self {
             bits,
             shift,

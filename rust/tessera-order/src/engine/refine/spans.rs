@@ -13,7 +13,8 @@ pub(super) struct SourceOrder(Vec<Span>);
 #[inline(always)]
 fn push_span(spans: &mut Vec<Span>, r: Range<usize>) {
     if r.start < r.end {
-        spans.push(Span(r.start, r.end - r.start));
+        let d = spans.last().map_or(0, |s| s.1);
+        spans.push(Span(r.start, d + (r.end - r.start)));
     }
 }
 
@@ -181,12 +182,20 @@ impl SourceOrder {
     ) -> Option<Self> {
         let c = 64.min(limit);
         let (mut pos, mut entries, mut lo) = (Vec::with_capacity(c), Vec::with_capacity(c), 0);
-        for (b, chunk) in records.chunks(64).enumerate() {
-            if E::PURE_KEY && crate::engine::order::confirm_equal(chunk, ext, pivot) {
+        for (b, chunk) in records.chunks(32).enumerate() {
+            let (mut u, mut a) = (pivot, pivot);
+            if E::PURE_KEY && {
+                for r in chunk {
+                    let k = ext.key(r);
+                    u |= k;
+                    a = a & k;
+                }
+                u == a
+            } {
                 continue;
             }
             for (i, r) in chunk.iter().enumerate() {
-                let (k, src) = (ext.key(r), b * 64 + i);
+                let (k, src) = (ext.key(r), b * 32 + i);
                 if k != pivot {
                     if entries.len() == limit {
                         return None;
@@ -285,42 +294,40 @@ impl SourceOrder {
         Self(spans)
     }
 
-    fn fwd(&self) -> impl Iterator<Item = (usize, &Span)> + '_ {
-        self.0
-            .iter()
-            .scan(0, |d, s| Some((core::mem::replace(d, *d + s.1), s)))
+    fn spans(&self) -> impl DoubleEndedIterator<Item = (usize, usize, usize)> + '_ {
+        self.0.iter().enumerate().map(|(i, s)| {
+            let d = if i == 0 { 0 } else { self.0[i - 1].1 };
+            (d, s.0, s.1 - d)
+        })
     }
 
     pub(super) fn write_indices(&self, output: &mut Vec<usize>) {
         output.clear();
-        output.reserve(self.0.iter().map(|s| s.1).sum());
-        self.0.iter().for_each(|s| output.extend(s.0..s.0 + s.1));
+        output.reserve(self.0.last().map_or(0, |s| s.1));
+        self.spans().for_each(|(_, s, n)| output.extend(s..s + n));
     }
 
     pub(super) fn apply<T>(&self, records: &mut [T]) {
-        let total: usize = self.0.iter().map(|s| s.1).sum();
-        assert_eq!(records.len(), total);
-        let singles = || self.fwd().filter(|(d, s)| s.1 == 1 && *d != s.0);
+        assert_eq!(records.len(), self.0.last().map_or(0, |s| s.1));
+        let singles = || self.spans().filter(|&(d, s, n)| n == 1 && d != s);
         let mut saved = Vec::<MaybeUninit<T>>::with_capacity(singles().count());
         let (scratch, data) = (saved.as_mut_ptr().cast::<T>(), records.as_mut_ptr());
-        // SAFETY: spans partition `0..total` in source and destination; singletons are stashed before runs shift once.
+        // SAFETY: spans partition `0..records.len()` in source and destination; singletons are stashed before runs shift once.
         unsafe {
-            for (slot, (_, s)) in singles().enumerate() {
-                ptr::copy_nonoverlapping(data.add(s.0), scratch.add(slot), 1);
+            for (slot, (_, s, _)) in singles().enumerate() {
+                ptr::copy_nonoverlapping(data.add(s), scratch.add(slot), 1);
             }
-            for (d, s) in self.fwd() {
-                if s.1 > 1 && d < s.0 {
-                    ptr::copy(data.add(s.0), data.add(d), s.1);
+            for (d, s, n) in self.spans() {
+                if n > 1 && d < s {
+                    ptr::copy(data.add(s), data.add(d), n);
                 }
             }
-            let mut d = total;
-            for s in self.0.iter().rev() {
-                d -= s.1;
-                if s.1 > 1 && d > s.0 {
-                    ptr::copy(data.add(s.0), data.add(d), s.1);
+            for (d, s, n) in self.spans().rev() {
+                if n > 1 && d > s {
+                    ptr::copy(data.add(s), data.add(d), n);
                 }
             }
-            for (slot, (d, _)) in singles().enumerate() {
+            for (slot, (d, _, _)) in singles().enumerate() {
                 ptr::copy_nonoverlapping(scratch.add(slot), data.add(d), 1);
             }
         }

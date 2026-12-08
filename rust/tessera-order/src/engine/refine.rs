@@ -83,10 +83,7 @@ fn sample_index(len: usize, stratum: usize) -> usize {
     stratum * stride + ((u128::from(frac) * stride as u128) >> 64) as usize
 }
 
-struct KeySample<V> {
-    keys: [V; KEY_SAMPLE_LEN],
-    len: usize,
-}
+struct KeySample<V>([V; KEY_SAMPLE_LEN], usize);
 
 impl<V: Unsigned> KeySample<V> {
     fn collect<T, E: Extract<T, Value = V>>(records: &[T], extractor: &mut E) -> Self {
@@ -96,17 +93,17 @@ impl<V: Unsigned> KeySample<V> {
             *slot = extractor.key(&records[sample_index(records.len(), s)]);
         }
         keys[..len].sort_unstable();
-        Self { keys, len }
+        Self(keys, len)
     }
     fn mode(&self) -> Option<V> {
-        self.keys[..self.len]
+        self.0[..self.1]
             .chunk_by(|a, b| a == b)
             .max_by_key(|r| r.len())
-            .filter(|r| r.len() * 4 >= self.len)
+            .filter(|r| r.len() * 4 >= self.1)
             .map(|r| r[0])
     }
     fn occupancy(&self, mask: V) -> usize {
-        self.keys[..self.len]
+        self.0[..self.1]
             .chunk_by(|a, b| (*a & mask) == (*b & mask))
             .count()
     }
@@ -135,8 +132,7 @@ fn choose_packed_split<V: Unsigned>(
         };
         let buckets = 1usize << packed.width();
         let occ = sample.occupancy(V::from_u128(packed.mask()));
-        if occ >= kids || occ * 4 >= buckets || (buckets > 4 * sample.len && occ * 2 >= sample.len)
-        {
+        if occ >= kids || occ * 4 >= buckets || (buckets > 4 * sample.1 && occ * 2 >= sample.1) {
             break;
         }
         packed = next;
@@ -175,7 +171,7 @@ fn choose_split<V: Unsigned>(
     let mut w = init.min(top).max(1);
     while w < top && w + 2 <= max_r {
         let mask = Digit::new(top - w, w).mask::<V>();
-        if (1usize << w) <= 4 * sample.len && sample.occupancy(mask) * 4 >= 1usize << w {
+        if (1usize << w) <= 4 * sample.1 && sample.occupancy(mask) * 4 >= 1usize << w {
             break;
         }
         let wider = (w + 2).min(top);
@@ -277,9 +273,9 @@ impl<V: Unsigned> NodePlan<V> {
 macro_rules! run_narrowed {
     ($ext:ident, $v:expr, $tile:expr, $m:ident($rec:expr, $req:expr)) => {{
         let ws = &mut Workspace::new();
-        if E::Value::BITS > 64 && $v >> 64 == 0 {
+        if const { E::Value::BITS > 64 } && $v >> 64 == 0 {
             Sorter(ws, &mut key::KeyHalf::<_, 0>($ext), $tile).$m($rec, $v, $req);
-        } else if E::Value::BITS > 64 && $v as u64 == 0 {
+        } else if const { E::Value::BITS > 64 } && $v as u64 == 0 {
             Sorter(ws, &mut key::KeyHalf::<_, 64>($ext), $tile).$m($rec, $v >> 64, $req);
         } else {
             Sorter(ws, &mut $ext, $tile).$m($rec, $v, $req);

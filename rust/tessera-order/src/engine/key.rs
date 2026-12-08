@@ -110,8 +110,7 @@ pub trait Unsigned:
 macro_rules! all_radix_keys {
     (
         widths: [ $($enc:ty: $($wb:literal),+);+ ];
-        u: [ $($uty:ty),+ ];
-        s: [ $(($sty:ty, $su:ty)),+ ];
+        int: [ $(($uty:ty, $sty:ty)),+ ];
         f: [ $(($fty:ty, $fu:ty)),+ ];
         nz: [ $($nz:ty),+ ];
         arr: [ $($an:literal),+ ];
@@ -132,12 +131,12 @@ macro_rules! all_radix_keys {
                 #[inline] fn encode(self) -> Self { self }
                 #[inline] fn decode(e: Self) -> Self { e }
             }
+            impl RadixKey for $sty {
+                type Encoded = $uty; type Width = Width<{ <$uty>::BITS as usize }>;
+                #[inline] fn encode(self) -> $uty { (self as $uty) ^ (1 << (<$uty>::BITS - 1)) }
+                #[inline] fn decode(e: $uty) -> $sty { (e ^ (1 << (<$uty>::BITS - 1))) as $sty }
+            }
         )+
-        $( impl RadixKey for $sty {
-            type Encoded = $su; type Width = Width<{ <$su>::BITS as usize }>;
-            #[inline] fn encode(self) -> $su { (self as $su) ^ (1 << (<$su>::BITS - 1)) }
-            #[inline] fn decode(e: $su) -> $sty { (e ^ (1 << (<$su>::BITS - 1))) as $sty }
-        } )+
         $( impl RadixKey for $fty {
             type Encoded = $fu; type Width = Width<{ <$fu>::BITS as usize }>;
             #[inline] fn encode(self) -> $fu { let b = self.to_bits(); b ^ ((0 as $fu).wrapping_sub(b >> (<$fu>::BITS - 1)) | (1 << (<$fu>::BITS - 1))) }
@@ -216,8 +215,7 @@ macro_rules! tuple_keys {
 
 all_radix_keys!(
     widths: [ u8: 8; u16: 16; u32: 24, 32; u64: 40, 48, 56, 64; u128: 72, 80, 88, 96, 104, 112, 120, 128 ];
-    u: [ u8, u16, u32, u64, u128, usize ];
-    s: [ (i8, u8), (i16, u16), (i32, u32), (i64, u64), (i128, u128), (isize, usize) ];
+    int: [ (u8, i8), (u16, i16), (u32, i32), (u64, i64), (u128, i128), (usize, isize) ];
     f: [ (f32, u32), (f64, u64) ];
     nz: [ u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize ];
     arr: [ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 ];
@@ -280,25 +278,15 @@ pub(crate) struct PackedRuns([u8; 4]);
 
 impl PackedRuns {
     pub(crate) fn from_top_bits(varying: u128, max_bits: usize) -> Option<Self> {
-        if varying == 0 || max_bits < 2 {
-            return None;
-        }
-        let top = bit_len(varying);
+        let top = (varying != 0 && max_bits >= 2).then(|| bit_len(varying))?;
         let hw = (varying << (128 - top)).leading_ones() as usize;
-        if hw >= max_bits {
-            return None;
-        }
-        let hs = top - hw;
+        let hs = (hw < max_bits).then_some(top - hw)?;
         let rem = varying & ((1u128 << hs) - 1);
-        if rem == 0 {
-            return None;
-        }
-        let lt = bit_len(rem);
+        let lt = (rem != 0).then(|| bit_len(rem))?;
         let avail = (rem << (128 - lt)).leading_ones() as usize;
-        let lw = (max_bits - hw <= avail)
-            .then_some(max_bits - hw)
-            .or_else(|| (rem.count_ones() as usize == avail).then_some(avail))?;
-        Some(Self([hs as u8, hw as u8, (lt - lw) as u8, lw as u8]))
+        let lw = avail.min(max_bits - hw);
+        let ok = max_bits - hw <= avail || rem.count_ones() as usize == avail;
+        ok.then_some(Self([hs as u8, hw as u8, (lt - lw) as u8, lw as u8]))
     }
     #[cfg(test)]
     pub(crate) const fn high(self) -> Digit {
@@ -450,48 +438,36 @@ pub(crate) fn try_count_window<T, E: Extract<T>>(
     if varying == 0 {
         return true;
     }
-    let low = varying.trailing_zeros() as usize;
-    let (width, n, occ) = (
-        bit_len(varying) - low,
-        records.len(),
-        if parallel { 4 } else { 2 },
-    );
-    if width > SMALL_WINDOW_BITS
-        && (width > MAX_COUNT_BITS
-            || (varying.count_ones() as usize) + 2 < width
-            || !(4096..=u32::MAX as usize).contains(&n)
-            || (1usize << width).saturating_mul(occ) > n)
-    {
-        return false;
-    }
-    if n > 0 {
+    let (low, n) = (varying.trailing_zeros() as usize, records.len());
+    let width = bit_len(varying) - low;
+    let ok = width <= SMALL_WINDOW_BITS
+        || (width <= MAX_COUNT_BITS
+            && (varying.count_ones() as usize) + 2 >= width
+            && (4096..=u32::MAX as usize).contains(&n)
+            && (1usize << (width + 1 + usize::from(parallel))) <= n);
+    if ok && n > 0 {
         count(records, low + d.shift, width, parallel);
     }
-    true
-}
-
-fn fill_runs<K: Copy>(mut band: &mut [K], counts: &[usize], base: usize, dec: impl Fn(usize) -> K) {
-    for (off, &c) in counts.iter().enumerate() {
-        if c != 0 {
-            let (run, tail) = band.split_at_mut(c);
-            band = tail;
-            run.fill(dec(base + off));
-        }
-    }
+    ok
 }
 
 fn count_keys<K: RadixKey>(records: &mut [K], low: usize, width: usize, parallel: bool) {
     let (buckets, shift) = (1usize << width, K::Encoded::from_usize(low));
     let m = buckets - 1;
     let outside = records[0].encode() & !(K::Encoded::from_usize(m) << shift);
-    let decode = |b: usize| {
-        let mut k = outside;
-        k |= K::Encoded::from_usize(b) << shift;
-        K::decode(k)
+    let fill = |mut band: &mut [K], cs: &[usize], base: usize| {
+        for (off, &c) in cs.iter().enumerate() {
+            if c != 0 {
+                let (mut k, (run, tail)) = (outside, band.split_at_mut(c));
+                k |= K::Encoded::from_usize(base + off) << shift;
+                run.fill(K::decode(k));
+                band = tail;
+            }
+        }
     };
-    let count_one = |ch: &[K]| {
+    let count_into = |ch: &[K], out: &mut [usize]| {
+        assert!(m < out.len());
         if width <= SMALL_WINDOW_BITS {
-            let mut o = [0usize; 1 << SMALL_WINDOW_BITS];
             for sub in ch.chunks(1 << 30) {
                 let (mut a, mut b) = ([0u32; 256], [0u32; 256]);
                 let (pairs, rem) = sub.as_chunks::<2>();
@@ -502,64 +478,56 @@ fn count_keys<K: RadixKey>(records: &mut [K], low: usize, width: usize, parallel
                 for &x in rem {
                     a[(x.encode() >> shift).to_usize() & m & 255] += 1;
                 }
-                for i in 0..buckets {
-                    o[i] += (a[i] + b[i]) as usize;
+                for ((d, &x), &y) in out.iter_mut().zip(&a).zip(&b) {
+                    *d += (x + y) as usize;
                 }
             }
-            Ok(o)
         } else {
-            let mut v = alloc::vec![0usize; buckets];
-            assert!(m < v.len());
             for &r in ch {
-                v[(r.encode() >> shift).to_usize() & m] += 1;
+                out[(r.encode() >> shift).to_usize() & m] += 1;
             }
-            Err(v)
         }
     };
-    fn sl(h: &mut Result<[usize; 256], alloc::vec::Vec<usize>>, n: usize) -> &mut [usize] {
-        match h {
-            Ok(a) => &mut a[..n],
-            Err(v) => &mut v[..],
-        }
-    }
+    let _ = parallel;
     #[cfg(feature = "rayon")]
     if parallel && records.len() >= 4096 {
         use rayon::prelude::*;
         let threads = rayon::current_num_threads().max(1);
-        let shard = records.len().div_ceil(threads).max(1);
-        let mut total = records
-            .par_chunks(shard)
-            .map(count_one)
-            .reduce_with(|mut a, mut b| {
-                sl(&mut a, buckets)
-                    .iter_mut()
-                    .zip(&*sl(&mut b, buckets))
-                    .for_each(|(p, q)| *p += *q);
+        let counts = records
+            .par_chunks(records.len().div_ceil(threads))
+            .map(|ch| {
+                let mut v = alloc::vec![0usize; buckets];
+                count_into(ch, &mut v);
+                v
+            })
+            .reduce_with(|mut a, b| {
+                a.iter_mut().zip(&b).for_each(|(p, &q)| *p += q);
                 a
             })
             .unwrap();
-        let counts = &*sl(&mut total, buckets);
         let cap = (records.len() / (8 * threads)).max(1024);
         let (mut bands, mut rest, mut b0, mut acc) = (alloc::vec::Vec::new(), records, 0, 0);
         for (b, &c) in counts.iter().enumerate() {
             acc += c;
-            if acc >= cap || b + 1 == buckets {
-                if acc > 0 {
-                    let (band, tail) = rest.split_at_mut(acc);
-                    rest = tail;
-                    bands.push((b0..b + 1, band));
-                }
+            if acc >= cap || (b + 1 == buckets && acc > 0) {
+                let (band, tail) = rest.split_at_mut(acc);
+                rest = tail;
+                bands.push((b0, &counts[b0..=b], band));
                 (b0, acc) = (b + 1, 0);
             }
         }
         bands
             .into_par_iter()
-            .for_each(|(r, band)| fill_runs(band, &counts[r.clone()], r.start, decode));
+            .for_each(|(b0, cs, band)| fill(band, cs, b0));
         return;
     }
-    #[cfg(not(feature = "rayon"))]
-    let _ = parallel;
-    fill_runs(records, sl(&mut count_one(records), buckets), 0, decode);
+    let mut stack = [0usize; 1 << SMALL_WINDOW_BITS];
+    let mut heap = alloc::vec![0usize; if width > SMALL_WINDOW_BITS { buckets } else { 0 }];
+    let counts = heap
+        .get_mut(..buckets)
+        .unwrap_or_else(|| &mut stack[..buckets]);
+    count_into(records, counts);
+    fill(records, counts, 0);
 }
 
 #[derive(Clone, Copy)]

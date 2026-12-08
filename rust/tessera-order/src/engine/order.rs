@@ -70,7 +70,10 @@ impl<T> Drop for Hole<T> {
 
 #[inline]
 pub(crate) fn finish_insertion<T, E: Extract<T>>(r: &mut [T], e: &mut E) {
-    let _ = insertion_sort(r, usize::MAX, e);
+    let _ = match direct::<T, E>(r).and_then(|d| d.ins) {
+        Some(f) => f(r, usize::MAX),
+        None => insertion_loop(r, usize::MAX, e, by_key),
+    };
 }
 
 #[inline]

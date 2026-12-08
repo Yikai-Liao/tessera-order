@@ -217,6 +217,7 @@ fn concurrent_borrows_keep_records() {
             scope.spawn(move || {
                 bucket.finish(
                     storage,
+                    None,
                     Some(
                         |bucket, range: Range<usize>, band: &mut [BorrowedRecord<'_>]| {
                             assert_eq!(range, 1 - bucket..2 - bucket);
@@ -276,7 +277,7 @@ fn suspended_caches_keep_progress() {
         let records =
             unsafe { core::slice::from_raw_parts_mut(input.add(shard * SHARD_LEN), SHARD_LEN) };
         let mut sorter = Partition::new(records, BUCKETS, BLOCK, buffers);
-        sorter.step(&mut (), |_, record: &(u32, usize)| record.0 as usize);
+        sorter.step(|record: &(u32, usize)| record.0 as usize);
         shards.push(sorter);
     }
     // SAFETY: these partitions cover the records in order from their ancestor.
@@ -291,7 +292,7 @@ fn suspended_caches_keep_progress() {
     );
     assert_eq!(lock_vec(&storage.free[BUCKETS]).len(), 192);
     for helper in [0, 2, 4, 6] {
-        buckets[helper].finish(storage, None::<fn(usize, Range<usize>, &mut [_])>);
+        buckets[helper].finish(storage, None, None::<fn(usize, Range<usize>, &mut [_])>);
     }
     for cache in 1..storage.free.len() {
         let mut free = lock_any(&storage.free[cache]);
@@ -300,7 +301,7 @@ fn suspended_caches_keep_progress() {
     let held = lock_any(&storage.free[0]).len();
     let result = unwind::catch(|| {
         for victim in [8, 10, 12, 14] {
-            buckets[victim].finish(storage, None::<fn(usize, Range<usize>, &mut [_])>);
+            buckets[victim].finish(storage, None, None::<fn(usize, Range<usize>, &mut [_])>);
         }
     });
     assert!(
@@ -308,7 +309,7 @@ fn suspended_caches_keep_progress() {
         "victims must steal a helper block"
     );
     for bucket in buckets {
-        bucket.finish(storage, None::<fn(usize, Range<usize>, &mut [_])>);
+        bucket.finish(storage, None, None::<fn(usize, Range<usize>, &mut [_])>);
     }
     drop(completion);
     drop(shards);
@@ -387,7 +388,7 @@ fn scheduler_panic_restores_owners() {
             // SAFETY: the shard borrows all records from their ancestor.
             let records = unsafe { core::slice::from_raw_parts_mut(input, len) };
             let mut sorter = Partition::new(records, 4, 3, &mut buffers);
-            sorter.step(&mut (), |_, record: &Tracked| record.id * 37 % 4);
+            sorter.step(|record: &Tracked| record.id * 37 % 4);
             let mut shards = [sorter];
             // SAFETY: one shard covers all records from their ancestor.
             let mut completion = unsafe { build_completion::<true, _>(input, len, &mut shards) };
@@ -395,6 +396,7 @@ fn scheduler_panic_restores_owners() {
             let run = |bucket: &mut Bucket| {
                 bucket.finish(
                     &completion.storage,
+                    None,
                     None::<fn(usize, Range<usize>, &mut [Tracked])>,
                 );
                 assert_ne!(

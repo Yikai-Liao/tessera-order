@@ -52,7 +52,7 @@ Each bucket completes movement as an independent task, protecting and copying it
 
 ## Choosing the block size
 
-The block size b trades scratch against metadata. In Rust, each full input block costs d = 20 bytes of serial ledger metadata (`finish::serial_descriptor_bytes`): a `u32` chain link (4 B), an `UnsafeCell<u32>` owner cell (4 B), a `Source { AtomicU32, u32 }` entry (8 B), and a `u32` free-reserve slot (4 B); physical block addresses are computed directly from the shard scratch base pointers rather than stored in an address table. For n records (within a single pass) of s bytes and R buckets:
+The block size b trades scratch against metadata. In Rust, each full input block costs d = 20 bytes of ledger metadata (`block::DESCRIPTOR_BYTES`): a `u32` chain link (4 B), an `AtomicU32` owner cell (4 B), a `Source { AtomicU32, u32 }` entry (8 B), and a `u32` free-reserve slot (4 B); physical block addresses are computed directly from the shard scratch base pointers rather than stored in an address table. For n records (within a single pass) of s bytes and R buckets:
 
 $$
 \text{memory}(b) = \underbrace{2 R\, b\, s}_{\text{scratch blocks}} + \underbrace{\frac{d\, n}{b}}_{\text{ledger}}
@@ -70,7 +70,7 @@ Two floors bound b from below, and two caps bound auxiliary memory to **O(1)** i
 
 - **Floors:** at least **1,024 bytes** of records (`BLOCK_BYTES_FLOOR`) and at least **32 records** (`BLOCK_RECORDS_FLOOR`) per block (`block_floors(s) = max(⌊1024 / s⌋, 32)`), so block copies and bookkeeping stay amortised for both narrow and wide records.
 - **Per-shard scratch cap (`MAX_SCRATCH_FLOOR_BLOCKS = 1,024`):** `max_block_size(s, R) = block_floors(s) · max(1, ⌊1024 / (2R)⌋)`, bounding per-shard scratch at 1,024 floor-blocks (1 MiB for `s ≤ 32` at `R ≤ 256`) and at the floor (`2R · block_floors(s) · s`, up to 8 MiB at 12 bits) for wider digits.
-- **Single-pass ledger cap (`MAX_PASS_BLOCKS = 32,768`):** one ledger pass spans at most `max_pass_records(s, R, q) = q · 32,768 · max_block_size(s, R)` records (at most 640 KiB of serial per-block descriptors). When a requested radix cannot be narrowed further and `n` exceeds `max_pass_records`, `partition_oversize` divides the input into bounded chunks reusing the same scratch buffers and stably merges adjacent chunks in place via recursive slice rotations (`rotate_buckets`), capping recursion at 15 binary levels (at most 17 live `R`-entry bucket-end tables, zero key evaluations).
+- **Single-pass ledger cap (`MAX_PASS_BLOCKS = 32,768`):** one ledger pass spans at most `max_pass_records(s, R, q) = q · 32,768 · max_block_size(s, R)` records (at most 640 KiB of serial per-block descriptors). When a requested radix cannot be narrowed further and `n` exceeds `max_pass_records`, `run_oversize` divides the input into bounded chunks reusing the same scratch buffers and stably merges adjacent chunks in place via recursive slice rotations (`rotate_buckets`), capping recursion at 15 binary levels (at most 17 live `R`-entry bucket-end tables, zero key evaluations).
 
 [Routing](routing.md) widens a digit only over bits some key varies in and within `max_pass_records`, so multi-bit keys avoid chunk coalescing whenever bits remain. A parallel root balances the same metadata against the scratch of all shards, b\* = √(dn / (2qRs)) for q shards, with the same scale, floors and per-shard caps.
 
@@ -91,7 +91,7 @@ The paper's future work (Section 7) reports that an MSD use of the scheme runs i
 
 ## Invariants
 
-Debug builds check the first two in `Partition::validate` after scatter; the model checks every frame.
+The unit tests and simulation model check every frame against these five rules:
 
 1. Each physical block appears in at most one chain.
 2. The chains, read with their prefix lengths, hold every record exactly once.

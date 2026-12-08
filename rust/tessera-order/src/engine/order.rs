@@ -31,6 +31,31 @@ pub(crate) fn first_inversion<T, E: Extract<T>>(r: &[T], e: &mut E) -> Option<us
         .map_or_else(|| by_key(r, e), |f| f(r))
 }
 
+#[inline(always)]
+fn scan_bits_scalar<const ANY: bool, T, E: Extract<T>>(
+    r: &[T],
+    candidate: u128,
+    anchor: E::Value,
+    mut idx: usize,
+    e: &mut E,
+) -> u128 {
+    let (mut u, mut inter, mut batch) = (anchor, anchor, 64usize);
+    while idx < r.len() {
+        let end = (idx + batch).min(r.len());
+        for rec in &r[idx..end] {
+            let k = e.key(rec);
+            u |= k;
+            inter = inter & k;
+        }
+        let seen = (u & !inter).to_u128() & candidate;
+        if end == r.len() || (ANY && seen != 0) || seen == candidate {
+            return seen;
+        }
+        (idx, batch) = (end, batch.saturating_mul(2));
+    }
+    0
+}
+
 pub(crate) fn scan_varying_bits<T, E: Extract<T>>(r: &[T], candidate: u128, e: &mut E) -> u128 {
     if candidate == 0 || r.len() < 2 {
         return 0;
@@ -39,20 +64,15 @@ pub(crate) fn scan_varying_bits<T, E: Extract<T>>(r: &[T], candidate: u128, e: &
         return f(r, candidate, false);
     }
     let first = e.key(&r[0]);
-    let (mut u, mut inter, mut idx, mut batch) = (first, first, 1, 64usize);
-    while idx < r.len() {
-        let end = idx + batch.min(r.len() - idx);
-        for rec in &r[idx..end] {
-            let k = e.key(rec);
-            u |= k;
-            inter = inter & k;
-        }
-        if (u & !inter).to_u128() & candidate == candidate {
-            break;
-        }
-        (idx, batch) = (end, batch.saturating_mul(2));
+    scan_bits_scalar::<false, _, _>(r, candidate, first, 1, e)
+}
+
+#[inline]
+pub(crate) fn confirm_equal<T, E: Extract<T>>(r: &[T], e: &mut E, anchor: E::Value) -> bool {
+    if let Some(f) = direct::<T, E>(r).and_then(|d| d.bits) {
+        return e.key(&r[0]) == anchor && f(r, E::KEY_MASK, true) == 0;
     }
-    (u & !inter).to_u128() & candidate
+    scan_bits_scalar::<true, _, _>(r, E::KEY_MASK, anchor, 0, e) == 0
 }
 
 struct Hole<T> {
@@ -70,10 +90,7 @@ impl<T> Drop for Hole<T> {
 
 #[inline]
 pub(crate) fn finish_insertion<T, E: Extract<T>>(r: &mut [T], e: &mut E) {
-    let _ = match direct::<T, E>(r).and_then(|d| d.ins) {
-        Some(f) => f(r, usize::MAX),
-        None => insertion_loop(r, usize::MAX, e, by_key),
-    };
+    let _ = insertion_sort(r, usize::MAX, e);
 }
 
 #[inline]
@@ -135,17 +152,12 @@ pub(crate) fn confirm_ascending<T, E: Extract<T>>(r: &[T], e: &mut E, mut prev: 
         return prev <= e.key(&r[0]) && f(r).is_none();
     }
     let (chunks, tail) = r.as_chunks::<4>();
-    for c in chunks {
-        let mut ok = true;
-        for rec in c {
-            let cur = e.key(rec);
-            (ok, prev) = (ok & (prev <= cur), cur);
-        }
-        if !ok {
-            return false;
-        }
-    }
-    tail.iter().all(|rec| {
+    chunks.iter().all(|c| {
+        let [k0, k1, k2, k3] = [e.key(&c[0]), e.key(&c[1]), e.key(&c[2]), e.key(&c[3])];
+        let ok = (prev <= k0) & (k0 <= k1) & (k1 <= k2) & (k2 <= k3);
+        prev = k3;
+        ok
+    }) && tail.iter().all(|rec| {
         let cur = e.key(rec);
         let ok = prev <= cur;
         prev = cur;
@@ -166,14 +178,14 @@ pub(crate) fn confirm_descending<T, E: Extract<T>>(
     }
     let (chunks, tail) = r.as_chunks::<4>();
     for c in chunks {
-        let mut ok = true;
-        for rec in c {
-            let cur = e.key(rec);
-            (ok, strict, prev) = (ok & (prev >= cur), strict & (prev != cur), cur);
-        }
-        if !ok {
+        let [k0, k1, k2, k3] = [e.key(&c[0]), e.key(&c[1]), e.key(&c[2]), e.key(&c[3])];
+        if !((prev >= k0) & (k0 >= k1) & (k1 >= k2) & (k2 >= k3)) {
             return None;
         }
+        (strict, prev) = (
+            strict & (prev != k0) & (k0 != k1) & (k1 != k2) & (k2 != k3),
+            k3,
+        );
     }
     for rec in tail {
         let cur = e.key(rec);
@@ -183,22 +195,6 @@ pub(crate) fn confirm_descending<T, E: Extract<T>>(
         (strict, prev) = (strict & (prev != cur), cur);
     }
     Some(strict)
-}
-
-#[inline]
-pub(crate) fn confirm_equal<T, E: Extract<T>>(r: &[T], e: &mut E, anchor: E::Value) -> bool {
-    if let Some(f) = direct::<T, E>(r).and_then(|d| d.bits) {
-        return e.key(&r[0]) == anchor && f(r, E::KEY_MASK, true) == 0;
-    }
-    r.chunks(64).all(|block| {
-        let (mut u, mut inter) = (anchor, anchor);
-        for rec in block {
-            let k = e.key(rec);
-            u |= k;
-            inter = inter & k;
-        }
-        u == inter
-    })
 }
 
 #[cfg(test)]

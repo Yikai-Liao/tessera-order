@@ -2,8 +2,7 @@
 
 //! Parallel root partition, parallel argsort and completion of materialized buckets.
 
-use super::{indices::Prefix, *};
-use crate::engine::key::{Indexed, PrefixWords};
+use super::*;
 use rayon::prelude::*;
 
 const MIN_PARALLEL_BYTES: usize = 1 << 20;
@@ -24,6 +23,18 @@ pub(crate) fn sort<T: Send, E: Extract<T> + Clone + Send + Sync>(records: &mut [
     }
 }
 
+macro_rules! par_waves {
+    ($head:expr, $rest:ident, $ty:ty, $cand:expr, $ext:expr, $split:ident, $chunks:ident $(, $pre:expr)?) => {
+        run_waves($head.len(), $rest.len(), size_of::<$ty>(), $cand, fold_bits($head, $cand, $ext.clone()), |w, step| {
+            let (wave, next) = core::mem::take(&mut $rest).$split(w);
+            $rest = next;
+            wave.$chunks(step)
+                .map(|c| { $($pre(c);)? fold_bits(c, $cand, $ext.clone()) })
+                .reduce(|| (0, u128::MAX), |(u1, i1), (u2, i2)| (u1 | u2, i1 & i2))
+        })
+    };
+}
+
 pub(crate) fn argsort<T: Sync, E: Extract<T> + Clone + Send + Sync>(
     values: &[T],
     mut ext: E,
@@ -39,34 +50,16 @@ pub(crate) fn argsort<T: Sync, E: Extract<T> + Clone + Send + Sync>(
     let leaf = (MIN_TASK_BYTES / size_of::<T>().max(1)).max(2);
     let confirm_ro = |e: &mut E| {
         if len > leaf && confirm_order(&values[..leaf.min(64)], e) == Order::Unsorted {
-            return Order::Unsorted;
+            Order::Unsorted
+        } else {
+            reduce_order(values.par_chunks(leaf), e)
         }
-        finish_chunk_order(
-            values
-                .par_chunks(leaf)
-                .map(|s| fold_order(s, e.clone()))
-                .reduce_with(merge_order),
-        )
     };
     let mut ord = sample_order_pairs(values, &mut ext).unwrap_or_else(|| confirm_ro(&mut ext));
     let mut varying = 0u128;
     if ord >= Order::Flat {
         let (head, mut rest) = values.split_at(64.min(len));
-        varying = run_waves(
-            head.len(),
-            rest.len(),
-            size_of::<T>(),
-            E::KEY_MASK,
-            fold_bits(head, E::KEY_MASK, ext.clone()),
-            |w, step| {
-                let (wave, next) = rest.split_at(w);
-                rest = next;
-                wave.par_chunks(step)
-                    .map(|c| fold_bits(c, E::KEY_MASK, ext.clone()))
-                    .reduce(|| (0, u128::MAX), |(u1, i1), (u2, i2)| (u1 | u2, i1 & i2))
-            },
-        )
-        .0;
+        varying = par_waves!(head, rest, T, E::KEY_MASK, ext, split_at, par_chunks).0;
         if varying == 0 {
             ord = Order::Ascending;
         } else if ord == Order::Flat {
@@ -115,22 +108,16 @@ pub(crate) fn argsort<T: Sync, E: Extract<T> + Clone + Send + Sync>(
     for ties in huge {
         let (head, mut tail) = ties.split_at_mut(64.min(ties.len()));
         head.iter_mut().for_each(|w| *w &= mask);
-        let (sub, done) = run_waves(
-            head.len(),
-            tail.len(),
-            size_of::<usize>(),
+        let clear = |c: &mut [usize]| c.iter_mut().for_each(|x| *x &= mask);
+        let (sub, done) = par_waves!(
+            head,
+            tail,
+            usize,
             p.rem,
-            fold_bits(head, p.rem, e.clone()),
-            |w, step| {
-                let (wave, next) = core::mem::take(&mut tail).split_at_mut(w);
-                tail = next;
-                wave.par_chunks_mut(step)
-                    .map(|c| {
-                        c.iter_mut().for_each(|x| *x &= mask);
-                        fold_bits(c, p.rem, e.clone())
-                    })
-                    .reduce(|| (0, u128::MAX), |(u1, i1), (u2, i2)| (u1 | u2, i1 & i2))
-            },
+            e,
+            split_at_mut,
+            par_chunks_mut,
+            clear
         );
         if done < ties.len() {
             ties[done..].par_iter_mut().for_each(|w| *w &= mask);
@@ -188,16 +175,20 @@ fn merge_order<V: Ord>(l: Option<(u8, V, V)>, r: Option<(u8, V, V)>) -> Option<(
     (m & 3 != 0).then_some((m, f1, l2))
 }
 
-fn finish_chunk_order<V>(r: Option<Option<(u8, V, V)>>) -> Order {
-    let Some(Some((m, _, _))) = r else {
-        return Order::Unsorted;
-    };
-    if m & 1 != 0 {
-        Order::Ascending
-    } else if m & 4 != 0 {
-        Order::DescendingStrict
-    } else {
-        Order::DescendingTies
+fn reduce_order<T, E, I>(chunks: I, ext: &E) -> Order
+where
+    E: Extract<T> + Clone + Send + Sync,
+    I: ParallelIterator,
+    I::Item: AsRef<[T]>,
+{
+    match chunks
+        .map(|s| fold_order(s.as_ref(), ext.clone()))
+        .reduce_with(merge_order)
+    {
+        Some(Some((m, _, _))) if m & 1 != 0 => Order::Ascending,
+        Some(Some((m, _, _))) if m & 4 != 0 => Order::DescendingStrict,
+        Some(Some(_)) => Order::DescendingTies,
+        _ => Order::Unsorted,
     }
 }
 
@@ -207,20 +198,7 @@ fn scan_varying_waves<T: Send, E: Extract<T> + Clone + Sync>(
     ext: E,
 ) -> (u128, usize) {
     let (head, mut tail) = records.split_at_mut(64.min(records.len()));
-    run_waves(
-        head.len(),
-        tail.len(),
-        size_of::<T>(),
-        cand,
-        fold_bits(head, cand, ext.clone()),
-        |w, step| {
-            let (wave, next) = core::mem::take(&mut tail).split_at_mut(w);
-            tail = next;
-            wave.par_chunks_mut(step)
-                .map(|c| fold_bits(c, cand, ext.clone()))
-                .reduce(|| (0, u128::MAX), |(u1, i1), (u2, i2)| (u1 | u2, i1 & i2))
-        },
-    )
+    par_waves!(head, tail, T, cand, ext, split_at_mut, par_chunks_mut)
 }
 
 fn confirm_order_parallel<T: Send, E: Extract<T> + Clone + Send + Sync>(
@@ -229,14 +207,10 @@ fn confirm_order_parallel<T: Send, E: Extract<T> + Clone + Send + Sync>(
 ) -> Order {
     let leaf = (MIN_TASK_BYTES / size_of::<T>().max(1)).max(2);
     if records.len() > leaf && confirm_order(&records[..leaf.min(64)], ext) == Order::Unsorted {
-        return Order::Unsorted;
+        Order::Unsorted
+    } else {
+        reduce_order(records.par_chunks_mut(leaf), ext)
     }
-    finish_chunk_order(
-        records
-            .par_chunks_mut(leaf)
-            .map(|s| fold_order(s, ext.clone()))
-            .reduce_with(merge_order),
-    )
 }
 
 fn reverse_pair<T: Send>(a: &mut [T], b: &mut [T], leaf: usize) {
@@ -298,21 +272,23 @@ impl<T: Send, E: Extract<T> + Clone + Send + Sync> Sorter<'_, T, E> {
         let shards = rayon::current_num_threads()
             .min((records.len().saturating_mul(size_of::<T>()) / MIN_TASK_BYTES).max(1));
         let plan = plan_node(records, varying, self.2, shards, self.1);
-        let Ok(split) = plan.into_split(varying) else {
+        if matches!(plan, NodePlan::Runs { .. }) {
             return self.execute_node(records, varying, plan, req);
-        };
-        self.partition_root(records, split, shards, req);
+        }
+        self.partition_root(records, varying, plan, shards, req);
     }
 
     fn partition_root(
         &mut self,
         records: &mut [T],
-        split: Split<E::Value>,
+        varying: u128,
+        plan: NodePlan<E::Value>,
         shards: usize,
         req: usize,
     ) {
+        let (radix, rem, done) = plan.split_meta(varying).unwrap();
         let min_b = MIN_PARALLEL_BYTES / size_of::<T>().max(1);
-        let defer = if shards > 1 && split.1 != 0 {
+        let defer = if shards > 1 && rem != 0 {
             (records.len() / shards).max(min_b).max(4 * self.2)
         } else {
             usize::MAX
@@ -320,14 +296,14 @@ impl<T: Send, E: Extract<T> + Clone + Send + Sync> Sorter<'_, T, E> {
         let (pool, ext, tile_len) = (std::sync::Mutex::new(Vec::new()), &*self.1, self.2);
         let lock = || pool.lock().unwrap_or_else(|e| e.into_inner());
         let visit = |bucket: usize, range: Range<usize>, child: &mut [T]| {
-            if split.1 == 0 || split.2 == Some(bucket) || child.len() > defer {
+            if rem == 0 || done == Some(bucket) || child.len() > defer {
                 return;
             }
             let Some(sub) = project(req, range) else {
                 return;
             };
             let mut key = ext.clone();
-            let Some(v) = prepare_slice::<false, _, _>(child, split.1, &mut key, tile_len) else {
+            let Some(v) = prepare_slice::<false, _, _>(child, rem, &mut key, tile_len) else {
                 return;
             };
             let mut ws = lock().pop().unwrap_or_else(Workspace::new);
@@ -335,27 +311,21 @@ impl<T: Send, E: Extract<T> + Clone + Send + Sync> Sorter<'_, T, E> {
             Sorter(&mut ws, &mut key, cap).sort_node(child, v, sub);
             lock().push(ws);
         };
-        let (e, blk) = (self.1.clone(), &mut self.0.block);
-        macro_rules! run {
-            ($c:expr) => {
-                block::partition_parallel(records, split.0, $c, blk, shards, &visit)
-            };
-        }
-        let ends = match split.3 {
-            SplitKind::Equal(r) => run!(KeyRank(e, r)),
-            SplitKind::Digit(sh) => run!(KeyDigit(e, sh)),
-            SplitKind::Packed(p) => run!(KeyRuns(e, p)),
-        };
+        let blk = &mut self.0.block;
+        let ends = run_split!(plan, varying, |cls| {
+            let mut e = self.1.clone();
+            block::partition_parallel(records, radix, move |x| cls(&mut e, x), blk, shards, &visit)
+        });
         drop(pool);
         let mut start = 0;
         for (b, &end) in ends.iter().enumerate() {
             let band = core::mem::replace(&mut start, end)..end;
             if band.len() > defer
-                && split.2 != Some(b)
+                && done != Some(b)
                 && let Some(sub) = project(req, band.clone())
             {
                 let sl = &mut records[band];
-                if let Some(v) = prepare_parallel::<false, _, _>(sl, split.1, self.1, self.2) {
+                if let Some(v) = prepare_parallel::<false, _, _>(sl, rem, self.1, self.2) {
                     self.sort_root(sl, v, sub);
                 }
             }

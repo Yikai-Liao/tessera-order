@@ -3,27 +3,34 @@
 //! Exercise scoped bucket handoff through the real partition callback.
 
 use super::*;
-use crate::engine::key::{ByKey, KeyDigit};
+use crate::engine::key::ByKey;
 use crate::engine::unwind::{Drops, Tracked};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-fn sort_group<T: Send, E: Extract<T> + Clone + Send>(records: &mut [T], extractor: E) {
+fn key_digit<T, E: Extract<T> + Clone + Send>(
+    mut e: E,
+    sh: usize,
+) -> impl FnMut(&T) -> usize + Clone + Send {
+    let s = E::Value::from_usize(sh);
+    move |r| (e.key(r) >> s).to_usize()
+}
+
+fn sort_group<T: Send, E: Extract<T> + Clone + Send>(records: &mut [T], mut extractor: E) {
     let mut scratch = Workspace::new();
     let mut child_scratch = Workspace::new();
-    let mut visit = |_: usize,
-                     _: core::ops::Range<usize>,
-                     bucket: &mut [T],
-                     digit: &mut KeyDigit<E, E::Value>| {
-        Sorter(
-            &mut child_scratch,
-            &mut digit.0,
-            tile_capacity::<T>(TILE_BYTES),
-        )
-        .sort_child(bucket, 3, ALL);
-    };
-    let digit = KeyDigit::new(extractor, 2);
-    block::partition(records, 1, digit, &mut scratch.block, &mut visit);
+    let sh = E::Value::from_usize(2);
+    block::partition_with(
+        records,
+        1,
+        &mut extractor,
+        |e, r| (e.key(r) >> sh).to_usize(),
+        &mut scratch.block,
+        &mut |_, _, bucket, e| {
+            Sorter(&mut child_scratch, e, tile_capacity::<T>(TILE_BYTES))
+                .sort_child(bucket, 3, ALL);
+        },
+    );
 }
 
 #[test]
@@ -215,7 +222,8 @@ fn partial_root_bands_keep_exclusive_records_and_recover() {
                     let mut extractor = ByKey(&key);
                     Sorter(&mut Workspace::new(), &mut extractor, 4).partition_root(
                         &mut records,
-                        Split(1, u64::MAX as u128 >> 1, None, SplitKind::Digit(63)),
+                        u64::MAX as u128,
+                        NodePlan::Digit(Digit::new(63, 1)),
                         3,
                         index,
                     );
@@ -441,10 +449,10 @@ fn deferred_handoff_reuses_buffers_and_recovers() {
                 }
                 child.sort_by_key(|r| r.0);
             };
-            let ends = block::partition_sharded::<false, _, _>(
+            let ends = block::partition_sharded::<false, _>(
                 &mut records,
                 1,
-                KeyDigit::new(ext.clone(), 6),
+                key_digit(ext.clone(), 6),
                 &mut scratch.block,
                 2,
                 4,
@@ -462,10 +470,10 @@ fn deferred_handoff_reuses_buffers_and_recovers() {
                     );
                     child.sort_by_key(|r| r.0);
                 };
-            block::partition_sharded::<false, _, _>(
+            block::partition_sharded::<false, _>(
                 deferred,
                 2,
-                KeyDigit::new(ext, 2),
+                key_digit(ext, 2),
                 &mut scratch.block,
                 2,
                 4,

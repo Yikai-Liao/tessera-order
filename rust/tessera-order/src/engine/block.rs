@@ -184,21 +184,20 @@ impl<T, F: FnMut(&T) -> usize> Classify<T> for F {
 pub(crate) fn partition<'r, T, C: Classify<T>>(
     records: &'r mut [T],
     radix: usize,
-    classifier: C,
-    buffers: &mut Buffers<T>,
+    mut cls: C,
+    buf: &mut Buffers<T>,
     visit: ClassifierVisit<'_, 'r, T, C>,
 ) -> Vec<usize> {
     if records.len() < 2 || size_of::<T>() == 0 {
         return Vec::new();
     }
     assert!((1..=MAX_RADIX_BITS).contains(&radix));
-    let buckets = 1 << radix;
-    let cap = max_pass_records(size_of::<T>(), buckets, 1);
+    let (nb, cap) = (1 << radix, max_pass_records(size_of::<T>(), 1 << radix, 1));
     if records.len() > cap {
-        return partition_chunks(records, radix, cap, classifier, buffers, visit);
+        return run_oversize(records, cap, nb, 15, &mut cls, buf, Some(visit));
     }
-    let size = block_size::<Serial>(records.len(), size_of::<T>(), 1, buckets);
-    partition_in_blocks(records, radix, size, classifier, buffers, visit)
+    let size = block_size::<Serial>(records.len(), size_of::<T>(), 1, nb);
+    partition_in_blocks(records, radix, size, cls, buf, visit)
 }
 
 #[cfg(feature = "rayon")]
@@ -206,7 +205,7 @@ pub(crate) fn partition_parallel<'r, T: Send, C: Classify<T> + Clone + Send>(
     records: &'r mut [T],
     radix: usize,
     cls: C,
-    buffers: &mut Buffers<T>,
+    buf: &mut Buffers<T>,
     shards: usize,
     visit: BucketVisit<'_, 'r, T>,
 ) -> Vec<usize> {
@@ -216,11 +215,9 @@ pub(crate) fn partition_parallel<'r, T: Send, C: Classify<T> + Clone + Send>(
     if shards.min((records.len() / size).max(1)) == 1
         || records.len() > max_pass_records(size_of::<T>(), buckets, shards)
     {
-        return partition(records, radix, cls, buffers, &mut |b, r, c, _| {
-            visit(b, r, c)
-        });
+        return partition(records, radix, cls, buf, &mut |b, r, c, _| visit(b, r, c));
     }
-    partition_sharded::<true, _, _>(records, radix, cls, buffers, shards, size, Some(visit))
+    partition_sharded::<true, _, _>(records, radix, cls, buf, shards, size, Some(visit))
 }
 
 #[cfg(feature = "rayon")]
@@ -232,7 +229,7 @@ pub(crate) fn partition_sharded<
 >(
     records: &'r mut [T],
     radix: usize,
-    classifier: C,
+    cls: C,
     buffers: &mut Buffers<T>,
     shards: usize,
     size: usize,
@@ -243,43 +240,32 @@ pub(crate) fn partition_sharded<
     let (input, input_len, full) = (records.as_mut_ptr(), records.len(), records.len() / size);
     let shards = shards.clamp(1, input_len).min(full.max(1));
     let mut locals: Vec<_> = (1..shards).map(|_| Buffers::new()).collect();
-    let (mut tasks, mut first) = (Vec::with_capacity(shards), 0);
+    let (mut parts, mut start) = (Vec::with_capacity(shards), 0);
     for (i, buf) in core::iter::once(buffers).chain(&mut locals).enumerate() {
-        let blocks = full / shards + usize::from(i < full % shards);
-        let len = if i + 1 == shards {
-            input_len - first * size
+        let end = if i + 1 == shards {
+            input_len
         } else {
-            blocks * size
+            start + (full / shards + usize::from(i < full % shards)) * size
         };
         // SAFETY: disjoint consecutive block-aligned subranges derived from `input`.
-        let part = unsafe { core::slice::from_raw_parts_mut(input.add(first * size), len) };
-        tasks.push((
-            Partition::new(part, 1 << radix, size, buf),
-            classifier.clone(),
-        ));
-        first += blocks;
+        let part = unsafe { core::slice::from_raw_parts_mut(input.add(start), end - start) };
+        parts.push(Partition::new(part, 1 << radix, size, buf));
+        start = end;
     }
-    fn run<'a, 'w, T, C: Classify<T>>(
-        (mut p, c): (Partition<'a, 'w, T>, C),
-    ) -> Partition<'a, 'w, T> {
-        let _ = p.step(c);
-        p
-    }
-    let mut parts: Vec<_> = if PARALLEL {
-        tasks.into_par_iter().map(run).collect()
+    if PARALLEL {
+        parts
+            .par_iter_mut()
+            .for_each_with(cls, |c, p| _ = p.step(c.clone()));
     } else {
-        tasks.into_iter().map(run).collect()
-    };
+        parts.iter_mut().for_each(|p| _ = p.step(cls.clone()));
+    }
     // SAFETY: completed shards cover `0..input_len` in order from `input`.
     let mut c = unsafe { build_completion::<T, Parallel>(input, input_len, &mut parts) };
+    let finish = |b: &mut Bucket| b.finish(&c.storage, visit);
     if PARALLEL {
-        c.buckets
-            .par_iter_mut()
-            .for_each(|b| b.finish(&c.storage, visit));
+        c.buckets.par_iter_mut().for_each(finish);
     } else {
-        c.buckets
-            .iter_mut()
-            .for_each(|b| b.finish(&c.storage, visit));
+        c.buckets.iter_mut().for_each(finish);
     }
     c.buckets.iter().map(|b| b.band.end).collect()
 }
@@ -299,57 +285,54 @@ fn rotate_buckets<T>(slice: &mut [T], a: &[usize], b: &[usize], lo: usize, hi: u
     rotate_buckets(right, a, b, mid, hi);
 }
 
-fn run_oversize<T, C: Classify<T>>(
-    records: &mut [T],
+#[cold]
+#[inline(never)]
+fn run_oversize<'r, T, C: Classify<T>>(
+    records: &'r mut [T],
     cap: usize,
     buckets: usize,
     depth: u32,
     cls: &mut C,
     buffers: &mut Buffers<T>,
+    visit: Option<ClassifierVisit<'_, 'r, T, C>>,
 ) -> Vec<usize> {
-    if records.len() <= cap {
+    let ends = if records.len() <= cap {
         if records.len() < 2 {
             let b = cls.bucket(&records[0]) & (buckets - 1);
-            return (0..buckets).map(|i| usize::from(i >= b)).collect();
+            (0..buckets).map(|i| usize::from(i >= b)).collect()
+        } else {
+            let size = block_size::<Serial>(records.len(), size_of::<T>(), 1, buckets);
+            let mut sorter = Partition::new(records, buckets, size, buffers);
+            let _ = sorter.step(|r: &T| cls.bucket(r));
+            complete_serial(&mut sorter, None)
         }
-        let size = block_size::<Serial>(records.len(), size_of::<T>(), 1, buckets);
-        let mut sorter = Partition::new(records, buckets, size, buffers);
-        let _ = sorter.step(|r: &T| cls.bucket(r));
-        return complete_serial(&mut sorter, None);
-    }
-    let nd = depth.saturating_sub(1);
-    let mut mid = if depth > 0 { records.len() / 2 } else { cap };
-    let mut ends = run_oversize(&mut records[..mid], cap, buckets, nd, cls, buffers);
-    while mid < records.len() {
-        let step = (records.len() - mid).min(if depth > 0 { usize::MAX } else { cap });
-        let sub = &mut records[mid..mid + step];
-        let next = run_oversize(sub, cap, buckets, nd, cls, buffers);
-        rotate_buckets(&mut records[..mid + step], &ends, &next, 0, buckets);
-        ends.iter_mut().zip(&next).for_each(|(l, &r)| *l += r);
-        mid += step;
-    }
-    ends
-}
-
-#[cold]
-#[inline(never)]
-fn partition_chunks<'r, T, C: Classify<T>>(
-    records: &'r mut [T],
-    radix: usize,
-    chunk_cap: usize,
-    mut classifier: C,
-    buffers: &mut Buffers<T>,
-    visit: ClassifierVisit<'_, 'r, T, C>,
-) -> Vec<usize> {
-    let ends = run_oversize(records, chunk_cap, 1 << radix, 15, &mut classifier, buffers);
-    let (mut rest, mut start) = (records, 0);
-    for (bucket, &end) in ends.iter().enumerate() {
-        let (band, tail) = rest.split_at_mut(end - start);
-        rest = tail;
-        if !band.is_empty() {
-            visit(bucket, start..end, band, &mut classifier);
+    } else {
+        let nd = depth.saturating_sub(1);
+        let mut mid = if depth > 0 { records.len() / 2 } else { cap };
+        let mut ends = run_oversize(&mut records[..mid], cap, buckets, nd, cls, buffers, None);
+        while mid < records.len() {
+            let end = if depth > 0 {
+                records.len()
+            } else {
+                (mid + cap).min(records.len())
+            };
+            let next = run_oversize(&mut records[mid..end], cap, buckets, nd, cls, buffers, None);
+            rotate_buckets(&mut records[..end], &ends, &next, 0, buckets);
+            ends.iter_mut().zip(&next).for_each(|(l, &r)| *l += r);
+            mid = end;
         }
-        start = end;
+        ends
+    };
+    if let Some(visit) = visit {
+        let (mut rest, mut start) = (records, 0);
+        for (bucket, &end) in ends.iter().enumerate() {
+            let (band, tail) = rest.split_at_mut(end - start);
+            rest = tail;
+            if !band.is_empty() {
+                visit(bucket, start..end, band, cls);
+            }
+            start = end;
+        }
     }
     ends
 }
@@ -368,14 +351,10 @@ pub(crate) fn partition_in_blocks<'r, T, C: Classify<T>>(
     complete_serial(&mut sorter, Some(&mut |b, r, c| visit(b, r, c, &mut cls)))
 }
 
-struct ScatterPos(usize, usize);
-
 struct Refill<'a, T> {
     input: *mut T,
     block_size: usize,
-    scratch_blocks: usize,
-    full_blocks: usize,
-    pos: &'a mut ScatterPos,
+    pos: &'a mut (usize, usize),
     links: &'a mut [u32],
     wp: &'a mut [u32],
 }
@@ -384,19 +363,17 @@ impl<T> Refill<'_, T> {
     #[cold]
     #[inline(never)]
     fn next_block(&mut self, bucket: usize) -> BucketWriter<T> {
-        assert!(self.pos.1 < self.full_blocks);
-        let physical = self.scratch_blocks + self.pos.1;
-        // SAFETY: recycled input block `pos.output < full_blocks` was already read in full.
+        let physical = 2 * self.wp.len() + self.pos.1;
+        assert!(physical < self.links.len());
+        // SAFETY: recycled input block `pos.1 < full_blocks` was already read in full.
         let out = unsafe { self.input.add(self.pos.1 * self.block_size) };
         self.links[self.wp[bucket] as usize] = physical as u32;
         self.wp[bucket] = physical as u32;
         self.pos.1 += 1;
         trace::emit(|| Event::Writer { bucket, physical });
-        BucketWriter {
-            next: out,
-            // SAFETY: recycled full input block holds `block_size` records.
-            end: unsafe { out.add(self.block_size) },
-        }
+        // SAFETY: recycled full input block holds `block_size` records.
+        let end = unsafe { out.add(self.block_size) };
+        BucketWriter { next: out, end }
     }
 }
 
@@ -409,18 +386,18 @@ unsafe impl<T: Send> Send for BucketWriter<T> {}
 
 pub(crate) struct Buffers<T> {
     scratch: Vec<MaybeUninit<T>>,
-    block_links: Vec<u32>,
+    links: Vec<u32>,
     writers: Vec<BucketWriter<T>>,
-    writer_physical: Vec<u32>,
+    wp: Vec<u32>,
 }
 
 impl<T> Buffers<T> {
     pub(crate) fn new() -> Self {
         Self {
             scratch: Vec::new(),
-            block_links: Vec::new(),
+            links: Vec::new(),
             writers: Vec::new(),
-            writer_physical: Vec::new(),
+            wp: Vec::new(),
         }
     }
 }
@@ -430,10 +407,8 @@ struct Partition<'a, 'w, T> {
     input: *mut T,
     input_len: usize,
     block_size: usize,
-    scratch_blocks: usize,
-    block_count: usize,
     bucket_count: usize,
-    pos: ScatterPos,
+    pos: (usize, usize),
     owns_recovery: bool,
     input_borrow: PhantomData<&'a mut [T]>,
 }
@@ -449,13 +424,9 @@ impl<'a, 'w, T> Partition<'a, 'w, T> {
     ) -> Self {
         assert!(bucket_count.is_power_of_two());
         let (scratch_blocks, full_blocks) = (2 * bucket_count, input.len() / block_size);
-        let block_count = full_blocks
-            .checked_add(scratch_blocks)
-            .expect("block overflow");
+        let block_count = full_blocks.checked_add(scratch_blocks).unwrap();
         assert!(block_count < FINAL as usize);
-        let scratch_len = scratch_blocks
-            .checked_mul(block_size)
-            .expect("scratch overflow");
+        let scratch_len = scratch_blocks.checked_mul(block_size).unwrap();
         if buffers.scratch.len() < scratch_len {
             buffers
                 .scratch
@@ -463,9 +434,9 @@ impl<'a, 'w, T> Partition<'a, 'w, T> {
             // SAFETY: `MaybeUninit<T>` requires no element initialization.
             unsafe { buffers.scratch.set_len(scratch_len) };
         }
-        buffers.block_links.clear();
-        buffers.block_links.reserve_exact(block_count);
-        buffers.block_links.resize(block_count, 0);
+        buffers.links.clear();
+        buffers.links.reserve_exact(block_count);
+        buffers.links.resize(block_count, 0);
         trace::emit(|| Event::Begin {
             len: input.len(),
             block_size,
@@ -477,10 +448,8 @@ impl<'a, 'w, T> Partition<'a, 'w, T> {
             input: input.as_mut_ptr(),
             input_len: input.len(),
             block_size,
-            scratch_blocks,
-            block_count,
             bucket_count,
-            pos: ScatterPos(0, 0),
+            pos: (0, 0),
             owns_recovery: false,
             input_borrow: PhantomData,
         }
@@ -488,21 +457,17 @@ impl<'a, 'w, T> Partition<'a, 'w, T> {
 
     fn step<C: Classify<T>>(&mut self, classifier: C) -> C {
         assert!(!self.owns_recovery);
-        self.buffers.writers.clear();
-        self.buffers.writers.reserve_exact(self.bucket_count);
-        self.buffers.writer_physical.clear();
-        self.buffers
-            .writer_physical
-            .reserve_exact(self.bucket_count);
-        let base = self.buffers.scratch.as_mut_ptr().cast::<T>();
-        for physical in 0..self.bucket_count {
-            // SAFETY: `physical < bucket_count < scratch_blocks`; each scratch block holds `block_size` records.
-            let (next, end) = unsafe {
-                let out = base.add(physical * self.block_size);
-                (out, out.add(self.block_size))
-            };
-            self.buffers.writers.push(BucketWriter { next, end });
-            self.buffers.writer_physical.push(physical as u32);
+        let (n, bs, buf) = (self.bucket_count, self.block_size, &mut *self.buffers);
+        buf.writers.clear();
+        buf.writers.reserve_exact(n);
+        buf.wp.clear();
+        buf.wp.reserve_exact(n);
+        let base = buf.scratch.as_mut_ptr().cast::<T>();
+        for physical in 0..n {
+            // SAFETY: `physical < bucket_count < 2 * bucket_count`; each block holds `bs` records.
+            let (out, end) = unsafe { (base.add(physical * bs), base.add((physical + 1) * bs)) };
+            buf.writers.push(BucketWriter { next: out, end });
+            buf.wp.push(physical as u32);
             trace::emit(|| Event::Writer {
                 bucket: physical,
                 physical,
@@ -512,13 +477,12 @@ impl<'a, 'w, T> Partition<'a, 'w, T> {
         self.scatter(0, classifier, C::bucket)
     }
 
-    fn bucket_blocks(&self, bucket: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
-        let w = &self.buffers.writers[bucket];
-        let last = self.buffers.writer_physical[bucket] as usize;
+    fn bucket_blocks(&self, b: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let (w, last) = (&self.buffers.writers[b], self.buffers.wp[b] as usize);
         // SAFETY: `w.next` and `w.end` delimit the same reserved block.
         let tail_len = self.block_size - unsafe { w.end.offset_from(w.next) as usize };
-        core::iter::successors(Some(bucket), move |&p| {
-            (p != last).then(|| self.buffers.block_links[p] as usize)
+        core::iter::successors(Some(b), move |&p| {
+            (p != last).then(|| self.buffers.links[p] as usize)
         })
         .map(move |p| (p, if p == last { tail_len } else { self.block_size }))
     }
@@ -535,11 +499,9 @@ impl<'a, 'w, T> Partition<'a, 'w, T> {
         let mut refill = Refill {
             input: input_ptr,
             block_size,
-            scratch_blocks: self.scratch_blocks,
-            full_blocks: self.block_count - self.scratch_blocks,
             pos: &mut self.pos,
-            links: self.buffers.block_links.as_mut_slice(),
-            wp: self.buffers.writer_physical.as_mut_slice(),
+            links: &mut self.buffers.links,
+            wp: &mut self.buffers.wp,
         };
         let mask = buckets.len() - 1;
         while refill.pos.0 * block_size < input_len {
@@ -589,23 +551,21 @@ impl<'a, 'w, T> Partition<'a, 'w, T> {
 
 impl<T> Drop for Partition<'_, '_, T> {
     fn drop(&mut self) {
-        if self.owns_recovery {
-            if self.pos.0 * self.block_size < self.input_len {
-                // SAFETY: `next` and `end` belong to the same block.
-                let held: usize = self
-                    .buffers
-                    .writers
-                    .iter()
-                    .map(|b| self.block_size - unsafe { b.end.offset_from(b.next) as usize })
-                    .sum();
-                self.scatter(
-                    self.pos.1 * self.block_size + held - self.pos.0 * self.block_size,
-                    (),
-                    |_, _| 0,
-                );
-            }
-            complete_serial(self, None);
+        if !self.owns_recovery {
+            return;
         }
+        let read = self.pos.0 * self.block_size;
+        if read < self.input_len {
+            // SAFETY: `next` and `end` belong to the same block.
+            let held: usize = self
+                .buffers
+                .writers
+                .iter()
+                .map(|b| self.block_size - unsafe { b.end.offset_from(b.next) as usize })
+                .sum();
+            self.scatter(self.pos.1 * self.block_size + held - read, (), |_, _| 0);
+        }
+        complete_serial(self, None);
     }
 }
 
@@ -675,11 +635,9 @@ impl<T, M: SyncMode> Storage<T, M> {
         let buckets = self.free.len() - 1;
         assert!(buckets > 0);
         loop {
-            if let Some(p) = M::acquire(&self.free[buckets]).pop() {
-                return p as usize;
-            }
-            if let Some(p) = (1..buckets).find_map(|off| {
-                M::try_acquire(&self.free[(current + off) % buckets]).and_then(|mut f| f.pop())
+            if let Some(p) = { M::acquire(&self.free[buckets]).pop() }.or_else(|| {
+                (1..buckets)
+                    .find_map(|off| M::try_acquire(&self.free[(current + off) % buckets])?.pop())
             }) {
                 return p as usize;
             }
@@ -687,33 +645,28 @@ impl<T, M: SyncMode> Storage<T, M> {
         }
     }
 
-    fn protect_band(
-        &self,
-        band: Range<usize>,
-        init: usize,
-        local: &mut Vec<u32>,
-        cache: usize,
-    ) -> bool {
-        let (mut skipped, full) = (false, self.owners.len() - self.scratch_blocks);
-        for b in (band.start / self.block_size)..((band.end - 1) / self.block_size + 1).min(full) {
-            if self.scratch_blocks + b == init {
+    fn transfer(&self, logical: usize, start: usize, local: &mut Vec<u32>, cache: usize) -> usize {
+        let (src, sb, bs) = (&self.sources[logical], self.scratch_blocks, self.block_size);
+        let (slen, init) = (
+            src.len as usize,
+            src.location.load(Ordering::Acquire) as usize,
+        );
+        let (lo, hi) = (
+            sb + start / bs,
+            (sb + (start + slen).div_ceil(bs)).min(self.owners.len()),
+        );
+        let mut skipped = false;
+        for p in lo..hi {
+            if p == init {
                 skipped = true;
             } else {
-                self.protect(self.scratch_blocks + b, local, cache);
+                self.protect(p, local, cache);
             }
         }
-        skipped
-    }
-
-    fn transfer(&self, logical: usize, start: usize, local: &mut Vec<u32>, cache: usize) -> usize {
-        let src = &self.sources[logical];
-        let (slen, lid) = (src.len as usize, logical as u32);
-        let init = src.location.load(Ordering::Acquire) as usize;
-        let skipped = self.protect_band(start..start + slen, init, local, cache);
         loop {
             let physical = src.location.load(Ordering::Acquire) as usize;
             let mut owner = M::acquire(&self.owners[physical]);
-            if *owner != lid {
+            if *owner != logical as u32 {
                 continue;
             }
             // SAFETY: `[start..start + slen)` fits `input` and overlapping destinations were protected.
@@ -744,8 +697,7 @@ impl<T, M: SyncMode> Storage<T, M> {
             {
                 let mut owner = M::acquire(&self.owners[physical]);
                 if *owner >= FINAL {
-                    if *owner == FREE {
-                        *owner = FINAL;
+                    if core::mem::replace(&mut *owner, FINAL) == FREE {
                         trace::emit(|| Event::Final { physical });
                     }
                     return;
@@ -798,16 +750,11 @@ impl Bucket {
         if self.pending_sources.is_empty() {
             return;
         }
-        let (mut pos, slot) = (self.band.start, self.cache.min(storage.free.len() - 1));
-        for logical in self.pending_sources.clone() {
-            pos += storage.transfer(
-                logical,
-                pos,
-                &mut M::acquire(&storage.free[slot]),
-                self.cache,
-            );
+        let free = &storage.free[self.cache.min(storage.free.len() - 1)];
+        let mut pos = self.band.start;
+        for logical in self.pending_sources.by_ref() {
+            pos += storage.transfer(logical, pos, &mut M::acquire(free), self.cache);
         }
-        self.pending_sources.start = self.pending_sources.end;
         trace::emit(|| Event::Band {
             bucket: self.cache,
             start: self.band.start,
@@ -828,28 +775,28 @@ unsafe fn build_completion<T, M: SyncMode>(
     input_len: usize,
     partitions: &mut [Partition<'_, '_, T>],
 ) -> Completion<T, M> {
-    let (block_size, local_scratch) = (partitions[0].block_size, partitions[0].scratch_blocks);
-    let bucket_count = partitions[0].buffers.writers.len();
-    assert!(block_size <= u32::MAX as usize && local_scratch.is_power_of_two());
-    let (scratch_blocks, full_blocks) = (partitions.len() * local_scratch, input_len / block_size);
-    let count = scratch_blocks + full_blocks;
-    let max_sources = full_blocks + partitions.len() * bucket_count;
+    let (bs, nb, nparts) = (
+        partitions[0].block_size,
+        partitions[0].bucket_count,
+        partitions.len(),
+    );
+    let (local_scratch, full) = (2 * nb, input_len / bs);
+    let (scratch_blocks, count) = (nparts * local_scratch, nparts * local_scratch + full);
+    let max_sources = full + nparts * nb;
+    assert!(bs <= u32::MAX as usize && local_scratch.is_power_of_two());
     assert!(count < FINAL as usize && max_sources < FINAL as usize);
     let scratch_bases = partitions
         .iter_mut()
         .map(|p| p.buffers.scratch.as_mut_ptr().cast::<T>())
         .collect();
-    let (mut owners, mut sources, mut buckets, mut start) = (
-        (0..count).map(|_| M::new(FREE)).collect::<Vec<_>>(),
-        Vec::with_capacity(max_sources),
-        Vec::with_capacity(bucket_count),
-        0,
-    );
-    for bucket in 0..bucket_count {
+    let mut owners: Vec<_> = (0..count).map(|_| M::new(FREE)).collect();
+    let (mut sources, mut buckets, mut start) =
+        (Vec::with_capacity(max_sources), Vec::with_capacity(nb), 0);
+    for bucket in 0..nb {
         let (first_source, mut len) = (sources.len(), 0);
         for (idx, p) in partitions.iter().enumerate() {
             // SAFETY: shard inputs are block-aligned subranges of `input`.
-            let first_block = unsafe { p.input.offset_from(input) } as usize / block_size;
+            let first_block = unsafe { p.input.offset_from(input) } as usize / bs;
             for (local, prefix) in p.bucket_blocks(bucket) {
                 if prefix == 0 {
                     continue;
@@ -886,7 +833,7 @@ unsafe fn build_completion<T, M: SyncMode>(
             reserve.push(p as u32);
         }
     }
-    let mut free = Vec::with_capacity(if M::LOCAL_CACHES { bucket_count + 1 } else { 1 });
+    let mut free = Vec::with_capacity(if M::LOCAL_CACHES { nb + 1 } else { 1 });
     if M::LOCAL_CACHES {
         free.extend(buckets.iter().map(|b| {
             let l = b.pending_sources.len();
@@ -901,7 +848,7 @@ unsafe fn build_completion<T, M: SyncMode>(
             local_scratch_shift: local_scratch.trailing_zeros(),
             input,
             scratch_blocks,
-            block_size,
+            block_size: bs,
             owners,
             sources,
             free,
@@ -911,17 +858,16 @@ unsafe fn build_completion<T, M: SyncMode>(
 }
 
 fn complete_serial<'r, T>(
-    partition: &mut Partition<'r, '_, T>,
-    mut visit: Option<Visit<'_, 'r, T>>,
+    p: &mut Partition<'r, '_, T>,
+    mut v: Option<Visit<'_, 'r, T>>,
 ) -> Vec<usize> {
-    assert!(partition.owns_recovery);
-    let (input, len) = (partition.input, partition.input_len);
-    // SAFETY: `completion` finishes or drops before `partition` or its scratch ends.
+    assert!(p.owns_recovery);
+    // SAFETY: `c` finishes or drops before `p` or its scratch ends.
     let mut c =
-        unsafe { build_completion::<T, Serial>(input, len, core::slice::from_mut(partition)) };
-    c.buckets
-        .iter_mut()
-        .for_each(|b| b.finish(&c.storage, visit.as_deref_mut()));
+        unsafe { build_completion::<T, Serial>(p.input, p.input_len, core::slice::from_mut(p)) };
+    for b in &mut c.buckets {
+        b.finish(&c.storage, v.as_deref_mut());
+    }
     c.buckets.iter().map(|b| b.band.end).collect()
 }
 
@@ -1187,17 +1133,19 @@ mod tests {
                 expected.sort_by_key(|r| r.0);
                 let mut buffers = Buffers::new();
                 let mut visited = Vec::new();
-                let ends = partition_chunks(
+                let mut cls = |r: &(usize, Rc<usize>)| r.0;
+                let ends = run_oversize(
                     &mut records,
-                    3,
                     chunk_cap,
-                    |r: &(usize, Rc<usize>)| r.0,
+                    8,
+                    15,
+                    &mut cls,
                     &mut buffers,
-                    &mut |bucket, range, band, _| {
+                    Some(&mut |bucket, range, band, _| {
                         assert_eq!(band.len(), range.len());
                         assert!(band.iter().all(|r| r.0 == bucket));
                         visited.push((bucket, range));
-                    },
+                    }),
                 );
                 assert_eq!(records, expected);
                 assert_eq!(ends.last().copied().unwrap_or(0), len);
@@ -1213,17 +1161,19 @@ mod tests {
             let mut buffers = Buffers::new();
             let mut calls = 0;
             let res = unwind::catch(|| {
-                partition_chunks(
+                let mut cls = |r: &Rc<usize>| {
+                    calls += 1;
+                    assert_ne!(calls, panic_at, "chunk panic");
+                    **r % 4
+                };
+                run_oversize(
                     &mut records,
-                    2,
                     5,
-                    |r: &Rc<usize>| {
-                        calls += 1;
-                        assert_ne!(calls, panic_at, "chunk panic");
-                        **r % 4
-                    },
+                    4,
+                    15,
+                    &mut cls,
                     &mut buffers,
-                    &mut |_, _, _, _| {},
+                    Some(&mut |_, _, _, _| {}),
                 )
             });
             assert!(res.is_err());
@@ -1247,6 +1197,7 @@ mod tests {
             2,
             &mut |r: &(usize, Rc<usize>)| r.0,
             &mut buf,
+            None,
         );
         assert_eq!(ends.last().copied(), Some(123));
         assert_eq!(records, expected);

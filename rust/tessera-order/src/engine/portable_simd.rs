@@ -153,7 +153,7 @@ fn finish_msd_with<S: Simd, K: RadixKey>(simd: S, keys: &mut [K], largest: usize
 
 #[inline(never)]
 pub(crate) fn insertion_sort_simd<K: RadixKey>(keys: &mut [K], budget: usize) -> Option<usize> {
-    dispatch!(Level::new(), simd => order::insertion_loop(keys, budget, &mut Direct, |v, _| scan_pairs::<false, _, _>(simd, v)))
+    dispatch!(Level::new(), simd => order::insertion_loop(keys, budget, &mut Direct, |v, _| scan_pairs::<false, _, _>(simd, v, SIMD_MIN)))
 }
 
 const SCAN_MASKS: [[u8; 16]; 4] = [
@@ -199,11 +199,11 @@ pub(crate) fn confirm_descending_simd<K: RadixKey>(values: &[K], strict: bool) -
         )
     };
     dispatch!(Level::new(), simd => {
-        if !strict { return scan_pairs::<false, _, _>(simd, rev).is_none().then_some(false); }
-        match scan_pairs::<true, _, _>(simd, rev) {
+        if !strict { return scan_pairs::<false, _, _>(simd, rev, SIMD_PAIR_MIN).is_none().then_some(false); }
+        match scan_pairs::<true, _, _>(simd, rev, SIMD_PAIR_MIN) {
             None => Some(true),
             Some(i) if values[i].encode() < values[i + 1].encode() => None,
-            Some(i) => scan_pairs::<false, _, _>(simd, &rev[i + 1..]).is_none().then_some(false),
+            Some(i) => scan_pairs::<false, _, _>(simd, &rev[i + 1..], SIMD_PAIR_MIN).is_none().then_some(false),
         }
     })
 }
@@ -222,7 +222,8 @@ fn scan_bits_with<const ANY: bool, S: Simd, K: RadixKey>(
     let lanes = K::Vec::<S>::LEN;
     let anchor = K::splat_encoded(simd, Some(values[0]));
     let (first, w) = (values[0].encode().to_u128(), size_of::<K>());
-    let mut acc = K::Vec::<S>::splat(simd, false.into());
+    let zero = K::Vec::<S>::splat(simd, false.into());
+    let mut acc = zero;
     let (mut tail, mut idx, mut batch) = (0u128, 1, (4 * lanes).max(64));
     loop {
         let end = (idx + batch).min(values.len());
@@ -239,15 +240,17 @@ fn scan_bits_with<const ANY: bool, S: Simd, K: RadixKey>(
         }
         idx = end;
         let mut seen = tail;
-        for lane in acc.to_bytes().as_slice().chunks_exact(w) {
-            let mut b = [0u8; 16];
-            b[if cfg!(target_endian = "little") {
-                0..w
-            } else {
-                16 - w..16
-            }]
-            .copy_from_slice(lane);
-            seen |= u128::from_ne_bytes(b);
+        if acc.simd_ne(zero).to_bitmask() != 0 {
+            for lane in acc.to_bytes().as_slice().chunks_exact(w) {
+                let mut b = [0u8; 16];
+                b[if cfg!(target_endian = "little") {
+                    0..w
+                } else {
+                    16 - w..16
+                }]
+                .copy_from_slice(lane);
+                seen |= u128::from_ne_bytes(b);
+            }
         }
         seen &= candidate;
         if idx == values.len() || (ANY && seen != 0) || seen == candidate {
@@ -259,7 +262,7 @@ fn scan_bits_with<const ANY: bool, S: Simd, K: RadixKey>(
 
 #[inline(never)]
 pub(crate) fn first_inversion<K: RadixKey>(values: &[K]) -> Option<usize> {
-    dispatch!(Level::new(), simd => scan_pairs::<false, _, _>(simd, values))
+    dispatch!(Level::new(), simd => scan_pairs::<false, _, _>(simd, values, SIMD_PAIR_MIN))
 }
 
 #[inline(always)]
@@ -274,14 +277,17 @@ fn first_bad_scalar<const OR_EQUAL: bool, K: RadixKey>(values: &[K]) -> Option<u
 }
 
 #[inline(always)]
-fn scan_pairs<const OR_EQUAL: bool, S: Simd, K: RadixKey>(simd: S, values: &[K]) -> Option<usize> {
-    let (lanes, mut base) = (K::Vec::<S>::LEN, 0);
-    if K::SIMD && values.len() >= SIMD_PAIR_MIN && lanes > 1 {
-        let peel = PEEL.min(values.len() - 1);
-        if let Some(i) = first_bad_scalar::<OR_EQUAL, K>(&values[..=peel]) {
+fn scan_pairs<const OR_EQUAL: bool, S: Simd, K: RadixKey>(
+    s: S,
+    values: &[K],
+    min: usize,
+) -> Option<usize> {
+    let (lanes, mut base, simd) = (K::Vec::<S>::LEN, 0, s);
+    if K::SIMD && values.len() >= min.max(PEEL + 1) && lanes > 1 {
+        if let Some(i) = first_bad_scalar::<OR_EQUAL, K>(&values[..=PEEL]) {
             return Some(i);
         }
-        let rest = &values[peel..];
+        let rest = &values[PEEL..];
         let (pairs, block_len, mut index) = (rest.len().saturating_sub(1), 4 * lanes, 0);
         macro_rules! bad {
             ($src:expr, $o:expr) => {{
@@ -302,7 +308,7 @@ fn scan_pairs<const OR_EQUAL: bool, S: Simd, K: RadixKey>(simd: S, values: &[K])
                 for (v, m) in [m0, m1, m2, m3].into_iter().enumerate() {
                     let bits = m.to_bitmask();
                     if bits != 0 {
-                        return Some(peel + index + v * lanes + bits.trailing_zeros() as usize);
+                        return Some(PEEL + index + v * lanes + bits.trailing_zeros() as usize);
                     }
                 }
             }
@@ -311,11 +317,11 @@ fn scan_pairs<const OR_EQUAL: bool, S: Simd, K: RadixKey>(simd: S, values: &[K])
         while index + lanes <= pairs {
             let bits = bad!(rest, index).to_bitmask();
             if bits != 0 {
-                return Some(peel + index + bits.trailing_zeros() as usize);
+                return Some(PEEL + index + bits.trailing_zeros() as usize);
             }
             index += lanes;
         }
-        base = peel + index;
+        base = PEEL + index;
     }
     first_bad_scalar::<OR_EQUAL, K>(&values[base..]).map(|i| base + i)
 }
@@ -470,7 +476,7 @@ mod tests {
         }
         for level in test_levels() {
             assert_eq!(
-                dispatch!(level, simd => scan_pairs::<false, _, _>(simd, &values)),
+                dispatch!(level, simd => scan_pairs::<false, _, _>(simd, &values, SIMD_PAIR_MIN)),
                 None
             );
             assert_eq!(first_inversion(&values), None);
@@ -485,7 +491,7 @@ mod tests {
                 }
                 values.swap(index, index + 1);
                 assert_eq!(
-                    dispatch!(level, simd => scan_pairs::<false, _, _>(simd, &values)),
+                    dispatch!(level, simd => scan_pairs::<false, _, _>(simd, &values, SIMD_PAIR_MIN)),
                     Some(index),
                     "level={level:?} len={} index={index}",
                     values.len()
@@ -644,7 +650,7 @@ mod tests {
                 keys.swap(first, first + 1);
                 keys.swap(later, later + 1);
                 assert_eq!(
-                    dispatch!(level, simd => scan_pairs::<false, _, _>(simd, &keys)),
+                    dispatch!(level, simd => scan_pairs::<false, _, _>(simd, &keys, SIMD_PAIR_MIN)),
                     Some(first),
                     "level={level:?} first={first} later={later}"
                 );
@@ -653,7 +659,7 @@ mod tests {
                     .map(|key| core::cmp::Reverse(!key))
                     .collect();
                 assert_eq!(
-                    dispatch!(level, simd => scan_pairs::<false, _, _>(simd, &keys)),
+                    dispatch!(level, simd => scan_pairs::<false, _, _>(simd, &keys, SIMD_PAIR_MIN)),
                     Some(first)
                 );
             }

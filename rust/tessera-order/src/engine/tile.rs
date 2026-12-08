@@ -234,6 +234,7 @@ impl<T> Scratch<T> {
         largest
     }
 
+    #[inline(always)]
     fn partition_tile<E: Extract<T>>(
         &mut self,
         records: &mut [T],
@@ -256,7 +257,6 @@ impl<T> Scratch<T> {
         varying: u128,
         ext: &mut E,
     ) {
-        assert!((1usize << digit.width) <= N);
         let mut counts = MaybeUninit::<[Cursor; N]>::uninit();
         let largest =
             self.counting_passes(records, &[digit], counts.as_mut_ptr().cast(), ext) as usize;

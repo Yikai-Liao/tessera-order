@@ -156,9 +156,18 @@ impl<T> Scratch<T> {
         }
     }
 
-    #[inline(never)]
     pub(super) fn lsd_passes<E: Extract<T>>(&mut self, r: &mut [T], d: &[Digit], ext: &mut E) {
-        self.counting_passes(r, d, &mut MaybeUninit::uninit(), ext);
+        if d.iter().all(|x| x.width <= 9) {
+            self.lsd_with::<512, E>(r, d, ext);
+        } else {
+            self.lsd_with::<MAX_DIGIT_BUCKETS, E>(r, d, ext);
+        }
+    }
+
+    #[inline(never)]
+    fn lsd_with<const N: usize, E: Extract<T>>(&mut self, r: &mut [T], d: &[Digit], ext: &mut E) {
+        let mut c = MaybeUninit::<[Cursor; N]>::uninit();
+        self.counting_passes(r, d, c.as_mut_ptr().cast(), ext);
     }
 
     pub(super) fn finish_child<E: Extract<T>>(
@@ -182,17 +191,18 @@ impl<T> Scratch<T> {
     }
 
     fn reserve_scratch<E: Extract<T>>(&mut self, len: usize) -> (*mut T, *mut Cursor) {
-        if !E::PURE_KEY {
-            let tail =
-                (len * size_of::<Cursor>() + align_of::<Cursor>() - 1).div_ceil(size_of::<T>());
-            let req = len.checked_add(tail).expect("tile scratch overflow");
-            if self.0.capacity() < req {
-                self.0.reserve_exact(req - self.0.len());
-            }
+        let tail = if E::PURE_KEY {
+            0
+        } else {
+            (len * size_of::<Cursor>() + align_of::<Cursor>() - 1).div_ceil(size_of::<T>())
+        };
+        let req = len.checked_add(tail).expect("tile scratch overflow");
+        if self.0.capacity() < req {
+            self.0.reserve_exact(req - self.0.len());
         }
         if self.0.len() < len {
-            self.0.reserve_exact(len - self.0.len());
-            self.0.resize_with(len, MaybeUninit::uninit);
+            // SAFETY: `capacity() >= req >= len` and `MaybeUninit<T>` needs no initialization.
+            unsafe { self.0.set_len(len) };
         }
         let base = self.0.as_mut_ptr().cast::<T>();
         let ids = if !E::PURE_KEY {
@@ -212,12 +222,12 @@ impl<T> Scratch<T> {
         &mut self,
         records: &mut [T],
         digits: &[Digit],
-        cursor: &mut MaybeUninit<[Cursor; MAX_DIGIT_BUCKETS]>,
+        cur: *mut Cursor,
         ext: &mut E,
     ) -> Cursor {
         let len = records.len();
         let (mut dest, ids) = self.reserve_scratch::<E>(len);
-        let (cur, tile) = (cursor.as_mut_ptr().cast::<Cursor>(), records.as_mut_ptr());
+        let tile = records.as_mut_ptr();
         let mut guard = RestoreTile {
             tile,
             len,
@@ -232,7 +242,6 @@ impl<T> Scratch<T> {
         largest
     }
 
-    #[inline(never)]
     fn partition_tile<E: Extract<T>>(
         &mut self,
         records: &mut [T],
@@ -240,8 +249,25 @@ impl<T> Scratch<T> {
         varying: u128,
         ext: &mut E,
     ) {
-        let mut counts = MaybeUninit::<[Cursor; MAX_DIGIT_BUCKETS]>::uninit();
-        let largest = self.counting_passes(records, &[digit], &mut counts, ext) as usize;
+        if digit.width <= 9 {
+            self.partition_with::<512, E>(records, digit, varying, ext);
+        } else {
+            self.partition_with::<MAX_DIGIT_BUCKETS, E>(records, digit, varying, ext);
+        }
+    }
+
+    #[inline(never)]
+    fn partition_with<const N: usize, E: Extract<T>>(
+        &mut self,
+        records: &mut [T],
+        digit: Digit,
+        varying: u128,
+        ext: &mut E,
+    ) {
+        assert!((1usize << digit.width) <= N);
+        let mut counts = MaybeUninit::<[Cursor; N]>::uninit();
+        let largest =
+            self.counting_passes(records, &[digit], counts.as_mut_ptr().cast(), ext) as usize;
         if largest <= 1
             || E::DIRECT
                 .and_then(|d| d.msd)

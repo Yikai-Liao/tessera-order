@@ -106,7 +106,6 @@ fn choose_packed_split<V: Unsigned>(
     bytes: usize,
     var: u128,
     init: usize,
-    max_r: usize,
     kids: usize,
     sample: &KeySample<V>,
 ) -> Option<PackedRuns> {
@@ -115,7 +114,7 @@ fn choose_packed_split<V: Unsigned>(
         len.saturating_mul(2) / block::block_floors(bytes),
         var.count_ones() as usize,
     );
-    while p.width() < total && p.width() + 2 <= max_r {
+    while p.width() < total && p.width() + 2 <= MAX_SPLIT_BITS {
         let (b, wider) = (1usize << p.width(), (p.width() + 2).min(total));
         let occ = sample.occupancy(V::from_u128(p.mask()));
         if (1 << wider) <= cap_b
@@ -143,23 +142,19 @@ fn choose_split<V: Unsigned>(
 ) -> NodePlan<V> {
     let kids = (len / (tile_len.max(64) / 2)).max(2);
     let bits = bit_len((kids - 1) as u128);
-    let max_r = (1..=MAX_SPLIT_BITS)
-        .rfind(|&r| len <= block::max_pass_records(bytes, 1usize << r, shards))
-        .unwrap_or(1);
     let step = if shards == 1 && bits >= SPLIT_BITS + 2 {
         ((bits - 1) % SPLIT_BITS + 1).max(4)
     } else {
         bits
     };
-    let cap = SPLIT_BITS.min(max_r);
-    let init = step.clamp(3.min(cap), cap);
+    let init = step.clamp(3, SPLIT_BITS);
     if ((var << (128 - top)).leading_ones() as usize) < init.min(top)
-        && let Some(p) = choose_packed_split(len, bytes, var, init, max_r, kids, sample)
+        && let Some(p) = choose_packed_split(len, bytes, var, init, kids, sample)
     {
         return NodePlan::Packed(p);
     }
     let mut w = init.min(top).max(1);
-    while w < top && w + 2 <= max_r {
+    while w < top && w + 2 <= MAX_SPLIT_BITS {
         let (b, wider) = (1usize << w, (w + 2).min(top));
         if var & (((1u128 << (wider - w)) - 1) << (top - wider)) == 0
             || (b <= 4 * sample.1 && sample.occupancy(Digit::new(top - w, w).mask()) * 4 >= b)

@@ -25,9 +25,9 @@ Tessera needs `std` and Rust 1.89 or newer. It selects supported vector instruct
 | sort in place on several threads (`rayon`) | `par_sort` / `par_sort_by_key` | `(&mut [K])` / `(&mut [T], F)` |
 | get sorted indices on several threads (`rayon`) | `par_argsort` / `par_argsort_by_key` | `(&[K]) -> Vec<usize>` / `(&[T], F) -> Vec<usize>` |
 
-Every signature requires `K: RadixKey` (a sealed trait implying `Copy + Send + Sync`). Serial `_by_key` and `sort_by_cached_key` calls require `F: FnMut(&T) -> K` and place no trait bounds on `T`. Parallel `_by_key` calls require `F: Fn(&T) -> K + Sync`, with `T: Send` for `par_sort_by_key` and `T: Sync` for `par_argsort_by_key`. All of them place equal keys exactly as a stable sort would; see [ordering semantics](../../conformance/semantics.md#space) for workspace and output-memory bounds.
+Every signature requires `K: RadixKey` (implying `Copy + Send + Sync`). Serial `_by_key` and `sort_by_cached_key` calls require `F: FnMut(&T) -> K` and place no trait bounds on `T`. Parallel `_by_key` calls require `F: Fn(&T) -> K + Sync`, with `T: Send` for `par_sort_by_key` and `T: Sync` for `par_argsort_by_key`. All of them place equal keys exactly as a stable sort would; see [ordering semantics](../../conformance/semantics.md#space) for workspace and output-memory bounds.
 
-Supported `RadixKey` families are primitive integers (`u8`–`u128`, `usize`, `i8`–`i128`, `isize`), `f32`, `f64`, `bool`, `char`, `NonZero` primitive integers, fixed-size byte arrays, `Reverse<K>` and tuples of supported keys; see [key encoding](../../conformance/semantics.md#key-encoding) for exact encoding rules, array lengths and tuple limits.
+Supported `RadixKey` families are primitive integers (`u8`–`u128`, `usize`, `i8`–`i128`, `isize`), `f32`, `f64`, `bool`, `char`, `NonZero` primitive integers, `Wrapping<K>`, `Saturating<K>`, `Duration`, `Ipv4Addr`, `Ipv6Addr`, fixed-size byte arrays, `Option<K>` (up to 120 encoded bits), `Reverse<K>`, tuples of supported keys, and custom fixed-width types implementing `RadixOrder`; see [key encoding](../../conformance/semantics.md#key-encoding) for exact encoding rules, array lengths and tuple limits.
 
 ## Sort keys
 

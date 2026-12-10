@@ -30,12 +30,16 @@
 //!
 //! # Ordering
 //!
-//! Integers sort in their usual order. Floats follow [`f64::total_cmp`]:
-//! `-0.0` sorts before `+0.0`, and NaNs sort by sign and payload, negative NaNs
-//! first and positive NaNs last. To treat every NaN or both zeros as equal,
-//! normalize the key in the key function. For descending order, wrap the key in
-//! `Reverse` rather than reversing an ascending result, which would also
-//! reverse the order of equal keys.
+//! Integers, `bool`, `char`, `NonZero`, `Wrapping`, `Saturating`, `Duration`,
+//! `Ipv4Addr`, `Ipv6Addr` and `[u8; 1..=16]` sort in their usual order.
+//! `Option<K>` (for keys up to 120 encoded bits) places `None` before `Some(k)`.
+//! Floats follow [`f64::total_cmp`]: `-0.0` sorts before `+0.0`, and NaNs sort
+//! by sign and payload, negative NaNs first and positive NaNs last. To treat
+//! every NaN or both zeros as equal, normalize the key in the key function. For
+//! descending order, wrap the key in `Reverse` rather than reversing an
+//! ascending result, which would also reverse the order of equal keys. Custom
+//! fixed-width domain types can implement [`RadixOrder`] to project into any
+//! supported key without `unsafe` code.
 //!
 //! # Panics and unwinding
 //!
@@ -92,7 +96,7 @@ pub use algorithms::parallel::{
 pub use algorithms::{argsort, argsort_by_key, select_nth, select_nth_by_key, sort, sort_by_key};
 #[allow(deprecated)]
 pub use algorithms::{stable_sort, stable_sort_by_key};
-pub use engine::RadixKey;
+pub use engine::{RadixKey, RadixOrder};
 
 /// Internal thresholds, exported for benchmarks that probe boundary sizes.
 ///

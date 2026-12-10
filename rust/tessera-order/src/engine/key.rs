@@ -5,8 +5,10 @@
 use crate::engine::portable_simd::{self, SimdKey};
 use core::{
     cmp::Reverse,
-    num::NonZero,
+    net::{Ipv4Addr, Ipv6Addr},
+    num::{NonZero, Saturating, Wrapping},
     ops::{BitAnd, BitOrAssign, Not, Shl, Shr},
+    time::Duration,
 };
 use fearless_simd::Simd;
 
@@ -14,24 +16,30 @@ use fearless_simd::Simd;
 ///
 /// Implemented for `bool`, `char`, every primitive integer from `u8`/`i8` to
 /// `u128`/`i128` (including `usize` and `isize`), [`NonZero<T>`](NonZero) for
-/// every primitive integer `T`, `f32` and `f64`, fixed-size byte arrays
-/// `[u8; 1]` through `[u8; 16]`, [`Reverse<K>`](Reverse) of any supported key,
-/// and tuples of 2 to 16 supported keys whose encoded widths sum to at most
-/// 128 bits. The trait is sealed: other types, empty or over-wide byte arrays,
-/// 1-tuples, and tuples wider than 128 bits cannot implement it, so an
-/// unsupported key is a compile error.
+/// every primitive integer `T`, [`Wrapping<K>`](Wrapping) and
+/// [`Saturating<K>`](Saturating) of any supported key, `f32` and `f64`,
+/// [`Duration`], [`Ipv4Addr`], [`Ipv6Addr`], fixed-size byte arrays `[u8; 1]`
+/// through `[u8; 16]`, [`Option<K>`] of any supported key up to 120 encoded
+/// bits, [`Reverse<K>`](Reverse) of any supported key, tuples of 2 to 16
+/// supported keys whose encoded widths sum to at most 128 bits, and any user
+/// type implementing [`RadixOrder`]. Direct implementation of `RadixKey` is
+/// sealed to this crate so unsupported widths fail at compile time; custom
+/// fixed-width domain types implement [`RadixOrder`].
 ///
-/// Integers, `bool`, `char`, [`NonZero<T>`](NonZero) and byte arrays sort in
-/// their standard [`Ord`] order, `f32` and `f64` follow [`f64::total_cmp`],
-/// [`Reverse<K>`](Reverse) reverses the order of `K` while preserving stability
-/// for equal keys, and tuples compare lexicographically by each field's Tessera
-/// key order (so floats inside tuples follow `total_cmp`, e.g. `(false, -0.0)`
-/// sorts before `(false, +0.0)`). See
+/// Integers, `bool`, `char`, [`NonZero<T>`](NonZero), [`Wrapping<K>`](Wrapping),
+/// [`Saturating<K>`](Saturating), [`Duration`], [`Ipv4Addr`], [`Ipv6Addr`] and
+/// byte arrays sort in their standard [`Ord`] order, `f32` and `f64` follow
+/// [`f64::total_cmp`], [`Option<K>`] places `None` before `Some(k)` (compose
+/// with [`Reverse`] for `NULLS LAST`), [`Reverse<K>`](Reverse) reverses the
+/// order of `K` while preserving stability for equal keys, and tuples compare
+/// lexicographically by each field's Tessera key order (so floats inside
+/// `Option` or tuples follow `total_cmp`, e.g. `(false, -0.0)` sorts before
+/// `(false, +0.0)`). See
 /// [`conformance/semantics.md`](https://github.com/Yikai-Liao/tessera-order/blob/main/conformance/semantics.md#key-encoding)
 /// for the normative bit-level encoding and padding rules.
 ///
-/// Unsupported byte-array lengths, one-field tuples, and tuples whose fields
-/// exceed 128 encoded bits fail to compile:
+/// Unsupported byte-array lengths, one-field tuples, `Option` over a 128-bit
+/// key, and tuples whose fields exceed 128 encoded bits fail to compile:
 ///
 /// ```compile_fail
 /// let mut keys = [[0u8; 0]];
@@ -62,6 +70,16 @@ use fearless_simd::Simd;
 /// let mut keys = [(0u128, 0u8)];
 /// tessera_order::sort(&mut keys);
 /// ```
+///
+/// ```compile_fail
+/// let mut keys = [Some(0u128), None];
+/// tessera_order::sort(&mut keys);
+/// ```
+///
+/// ```compile_fail
+/// let mut keys = [Some(core::net::Ipv6Addr::LOCALHOST), None];
+/// tessera_order::sort(&mut keys);
+/// ```
 pub trait RadixKey: SimdKey + Copy + Send + Sync {
     #[doc(hidden)]
     type Encoded: Unsigned;
@@ -70,9 +88,91 @@ pub trait RadixKey: SimdKey + Copy + Send + Sync {
     #[doc(hidden)]
     const VARYING_MASK: u128 = Self::Width::MASK;
     #[doc(hidden)]
+    const TRUSTED: bool;
+    #[doc(hidden)]
     fn encode(self) -> Self::Encoded;
     #[doc(hidden)]
     fn decode(encoded: Self::Encoded) -> Self;
+}
+
+/// Projects a fixed-width value type to an existing [`RadixKey`].
+///
+/// Implementing `RadixOrder` automatically implements [`RadixKey`] for `Self`,
+/// enabling [`crate::sort`], [`crate::argsort`], [`crate::select_nth`],
+/// [`crate::sort_by_key`], [`crate::sort_by_cached_key`], the Rayon entry
+/// points, tuples `(Self, ...)`, [`Option<Self>`] (when `Self::Key` is at most
+/// 120 encoded bits), and [`Reverse<Self>`](Reverse) without `unsafe` code.
+///
+/// # Key contract
+///
+/// Ordering follows the Tessera encoding of `self.radix_key()` (rather than any
+/// [`Ord`] implementation on `Self`), under the same rules as a
+/// [`crate::sort_by_key`] closure: `radix_key` may run several times per value
+/// and must return equal keys for the same value throughout a call to obtain a
+/// stable sorted result. Values are moved whole without reconstructing them
+/// from encoded bits, so non-key fields on `Self` remain intact, and
+/// inconsistent or panicking implementations preserve every record without
+/// undefined behavior.
+///
+/// # Examples
+///
+/// ```
+/// use core::cmp::Reverse;
+/// use tessera_order::RadixOrder;
+///
+/// #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// struct EventKey {
+///     tenant: u32,
+///     timestamp: i64,
+///     seq: u32,
+/// }
+///
+/// impl RadixOrder for EventKey {
+///     type Key = (u32, i64);
+///
+///     #[inline]
+///     fn radix_key(self) -> Self::Key {
+///         (self.tenant, self.timestamp)
+///     }
+/// }
+///
+/// let mut events = [
+///     EventKey { tenant: 2, timestamp: 10, seq: 1 },
+///     EventKey { tenant: 1, timestamp: 5, seq: 2 },
+///     EventKey { tenant: 2, timestamp: 10, seq: 3 },
+/// ];
+/// tessera_order::sort(&mut events);
+/// assert_eq!(events.map(|e| (e.tenant, e.seq)), [(1, 2), (2, 1), (2, 3)]);
+///
+/// let mut nullable = [Some(Reverse(events[0])), None, Some(Reverse(events[1]))];
+/// tessera_order::sort(&mut nullable);
+/// assert!(nullable[0].is_none());
+/// ```
+pub trait RadixOrder: Copy + Send + Sync {
+    /// The underlying fixed-width key that defines the ordering of `Self`.
+    type Key: RadixKey;
+
+    /// Projects `self` into its fixed-width radix key.
+    fn radix_key(self) -> Self::Key;
+}
+
+impl<T: RadixOrder> SimdKey for T {
+    type Vec<S: Simd> = S::u64s;
+}
+
+impl<T: RadixOrder> RadixKey for T {
+    type Encoded = <T::Key as RadixKey>::Encoded;
+    type Width = <T::Key as RadixKey>::Width;
+    const VARYING_MASK: u128 = <T::Key as RadixKey>::VARYING_MASK;
+    const TRUSTED: bool = false;
+    #[inline]
+    fn encode(self) -> Self::Encoded {
+        self.radix_key().encode()
+    }
+    #[cold]
+    fn decode(_: Self::Encoded) -> Self {
+        unreachable!("RadixOrder keys disable counted reconstruction")
+    }
 }
 
 #[doc(hidden)]
@@ -128,17 +228,20 @@ macro_rules! all_radix_keys {
             }
             impl RadixKey for $uty {
                 type Encoded = Self; type Width = Width<{ <$uty>::BITS as usize }>;
+                const TRUSTED: bool = true;
                 #[inline] fn encode(self) -> Self { self }
                 #[inline] fn decode(e: Self) -> Self { e }
             }
             impl RadixKey for $sty {
                 type Encoded = $uty; type Width = Width<{ <$uty>::BITS as usize }>;
+                const TRUSTED: bool = true;
                 #[inline] fn encode(self) -> $uty { (self as $uty) ^ (1 << (<$uty>::BITS - 1)) }
                 #[inline] fn decode(e: $uty) -> $sty { (e ^ (1 << (<$uty>::BITS - 1))) as $sty }
             }
         )+
         $( impl RadixKey for $fty {
             type Encoded = $fu; type Width = Width<{ <$fu>::BITS as usize }>;
+            const TRUSTED: bool = true;
             #[inline] fn encode(self) -> $fu { let b = self.to_bits(); b ^ ((0 as $fu).wrapping_sub(b >> (<$fu>::BITS - 1)) | (1 << (<$fu>::BITS - 1))) }
             #[inline] fn decode(e: $fu) -> $fty { <$fty>::from_bits(e ^ (((e >> (<$fu>::BITS - 1)).wrapping_sub(1)) | (1 << (<$fu>::BITS - 1)))) }
         } )+
@@ -146,28 +249,93 @@ macro_rules! all_radix_keys {
             impl SimdKey for NonZero<$nz> { type Vec<S: Simd> = S::u64s; }
             impl RadixKey for NonZero<$nz> {
                 type Encoded = <$nz as RadixKey>::Encoded; type Width = <$nz as RadixKey>::Width;
+                const TRUSTED: bool = true;
                 #[inline] fn encode(self) -> Self::Encoded { self.get().encode() }
                 #[inline] fn decode(e: Self::Encoded) -> Self { NonZero::new(<$nz>::decode(e)).expect("non-zero") }
             }
         )+
         $( impl RadixKey for [u8; $an] {
             type Width = Width<{ $an * 8 }>; type Encoded = <Self::Width as BitWidth>::Encoded;
+            const TRUSTED: bool = true;
             #[inline] fn encode(self) -> Self::Encoded { let mut b = [0u8; 16]; b[16 - $an..].copy_from_slice(&self); Self::Encoded::from_u128(u128::from_be_bytes(b)) }
             #[inline] fn decode(e: Self::Encoded) -> Self { let mut o = [0u8; $an]; o.copy_from_slice(&e.to_u128().to_be_bytes()[16 - $an..]); o }
         } )+
         $( impl SimdKey for $sk { type Vec<S: Simd> = S::u64s; } )+
         impl RadixKey for bool {
             type Encoded = u8; type Width = Width<8>; const VARYING_MASK: u128 = 1;
+            const TRUSTED: bool = true;
             #[inline] fn encode(self) -> u8 { u8::from(self) }
             #[inline] fn decode(e: u8) -> bool { debug_assert!(e <= 1); e != 0 }
         }
         impl RadixKey for char {
             type Encoded = u32; type Width = Width<32>; const VARYING_MASK: u128 = 0x001f_ffff;
+            const TRUSTED: bool = true;
             #[inline] fn encode(self) -> u32 { u32::from(self) }
             #[inline] fn decode(e: u32) -> char { char::from_u32(e).expect("valid char") }
         }
+        // `Ipv4Addr` and `Ipv6Addr` have 1-byte alignment, so `SimdKey::SIMD`
+        // must stay `false` (`sk` list) to prevent misaligned integer slice casts.
+        impl RadixKey for Ipv4Addr {
+            type Encoded = u32; type Width = Width<32>; const TRUSTED: bool = true;
+            #[inline] fn encode(self) -> u32 { self.to_bits() }
+            #[inline] fn decode(e: u32) -> Self { Self::from_bits(e) }
+        }
+        impl RadixKey for Ipv6Addr {
+            type Encoded = u128; type Width = Width<128>; const TRUSTED: bool = true;
+            #[inline] fn encode(self) -> u128 { self.to_bits() }
+            #[inline] fn decode(e: u128) -> Self { Self::from_bits(e) }
+        }
+        impl RadixKey for Duration {
+            type Encoded = u128; type Width = Width<96>; const TRUSTED: bool = true;
+            const VARYING_MASK: u128 = ((u64::MAX as u128) << 32) | 0x3fff_ffff;
+            #[inline] fn encode(self) -> u128 { ((self.as_secs() as u128) << 32) | (self.subsec_nanos() as u128) }
+            #[inline] fn decode(e: u128) -> Self { Self::new((e >> 32) as u64, e as u32) }
+        }
+        impl<K: SimdKey> SimdKey for Wrapping<K> { type Vec<S: Simd> = S::u64s; }
+        impl<K: RadixKey> RadixKey for Wrapping<K> {
+            type Encoded = K::Encoded; type Width = K::Width;
+            const VARYING_MASK: u128 = K::VARYING_MASK; const TRUSTED: bool = K::TRUSTED;
+            #[inline] fn encode(self) -> Self::Encoded { self.0.encode() }
+            #[inline] fn decode(e: Self::Encoded) -> Self { Self(K::decode(e)) }
+        }
+        impl<K: SimdKey> SimdKey for Saturating<K> { type Vec<S: Simd> = S::u64s; }
+        impl<K: RadixKey> RadixKey for Saturating<K> {
+            type Encoded = K::Encoded; type Width = K::Width;
+            const VARYING_MASK: u128 = K::VARYING_MASK; const TRUSTED: bool = K::TRUSTED;
+            #[inline] fn encode(self) -> Self::Encoded { self.0.encode() }
+            #[inline] fn decode(e: Self::Encoded) -> Self { Self(K::decode(e)) }
+        }
+        impl<K: SimdKey> SimdKey for Option<K> { type Vec<S: Simd> = S::u64s; }
+        impl<K: RadixKey> RadixKey for Option<K> where K::Width: SumWidth<Width<8>> {
+            type Width = <K::Width as SumWidth<Width<8>>>::Sum;
+            type Encoded = <Self::Width as BitWidth>::Encoded;
+            // Cover the full `K::Width::MASK` rather than `K::VARYING_MASK`:
+            // `Reverse<Inner>` sets unused bits of `Inner` to constant 1s, which
+            // then differ against `None` (0) inside `Option<Reverse<Inner>>`.
+            const VARYING_MASK: u128 = (1u128 << K::Width::BITS) | K::Width::MASK;
+            const TRUSTED: bool = K::TRUSTED;
+            #[inline]
+            fn encode(self) -> Self::Encoded {
+                match self {
+                    None => Self::Encoded::from_usize(0),
+                    Some(k) => Self::Encoded::from_u128((1u128 << K::Width::BITS) | k.encode().to_u128()),
+                }
+            }
+            #[inline]
+            fn decode(e: Self::Encoded) -> Self {
+                // Check the tag byte before decoding `K` so niche-bearing payloads
+                // such as `NonZero<T>` or `char` never decode an all-zero `None`.
+                let r = e.to_u128();
+                if (r >> K::Width::BITS) == 0 {
+                    None
+                } else {
+                    Some(K::decode(K::Encoded::from_u128(r & K::Width::MASK)))
+                }
+            }
+        }
         impl<K: RadixKey> RadixKey for Reverse<K> {
-            type Encoded = K::Encoded; type Width = K::Width; const VARYING_MASK: u128 = K::VARYING_MASK;
+            type Encoded = K::Encoded; type Width = K::Width;
+            const VARYING_MASK: u128 = K::VARYING_MASK; const TRUSTED: bool = K::TRUSTED;
             #[inline] fn encode(self) -> Self::Encoded { !self.0.encode() & K::Encoded::from_u128(K::Width::MASK) }
             #[inline] fn decode(e: Self::Encoded) -> Self { Reverse(K::decode(!e & K::Encoded::from_u128(K::Width::MASK))) }
         }
@@ -175,6 +343,7 @@ macro_rules! all_radix_keys {
         impl<A: RadixKey, B: RadixKey> RadixKey for (A, B) where A::Width: SumWidth<B::Width> {
             type Width = <A::Width as SumWidth<B::Width>>::Sum; type Encoded = <Self::Width as BitWidth>::Encoded;
             const VARYING_MASK: u128 = (A::VARYING_MASK << B::Width::BITS) | B::VARYING_MASK;
+            const TRUSTED: bool = A::TRUSTED && B::TRUSTED;
             #[inline] fn encode(self) -> Self::Encoded { Self::Encoded::from_u128((self.0.encode().to_u128() << B::Width::BITS) | self.1.encode().to_u128()) }
             #[inline] fn decode(e: Self::Encoded) -> Self { let r = e.to_u128(); (A::decode(A::Encoded::from_u128(r >> B::Width::BITS)), B::decode(B::Encoded::from_u128(r & B::Width::MASK))) }
         }
@@ -205,6 +374,7 @@ macro_rules! tuple_keys {
             type Width = <<($($h,)+) as RadixKey>::Width as SumWidth<$l::Width>>::Sum;
             type Encoded = <Self::Width as BitWidth>::Encoded;
             const VARYING_MASK: u128 = <(($($h,)+), $l) as RadixKey>::VARYING_MASK;
+            const TRUSTED: bool = <(($($h,)+), $l) as RadixKey>::TRUSTED;
             #[inline] fn encode(self) -> Self::Encoded { #[allow(non_snake_case)] let ($($h,)+ $l) = self; (($($h,)+), $l).encode() }
             #[inline] fn decode(e: Self::Encoded) -> Self { #[allow(non_snake_case)] let (($($h,)+), $l) = <(($($h,)+), $l) as RadixKey>::decode(e); ($($h,)+ $l) }
         }
@@ -219,7 +389,7 @@ all_radix_keys!(
     f: [ (f32, u32), (f64, u64) ];
     nz: [ u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize ];
     arr: [ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 ];
-    sk: [ bool, char, u128, i128 ];
+    sk: [ bool, char, u128, i128, Ipv4Addr, Ipv6Addr, Duration ];
     tup: [ C, D, E, F, G, H, I, J, K, L, M, N, O, P ]
 );
 
@@ -414,9 +584,14 @@ unsafe impl<T, K: RadixKey, F: FnMut(&T) -> K> Extract<T> for ByKey<F> {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Direct;
-// SAFETY: sealed key encodings are deterministic, panic-free and bitwise bijective.
+// SAFETY: `DIRECT` (and thus `PURE_KEY`) is enabled only when `K::TRUSTED` holds,
+// where crate-verified encodings are deterministic, panic-free and bitwise bijective.
 unsafe impl<K: RadixKey> Extract<K> for Direct {
-    const DIRECT: Option<DirectKeys<K>> = Some(portable_simd::direct_keys(Some(count_keys::<K>)));
+    const DIRECT: Option<DirectKeys<K>> = if K::TRUSTED {
+        Some(portable_simd::direct_keys(Some(count_keys::<K>)))
+    } else {
+        None
+    };
     type Value = K::Encoded;
     const KEY_MASK: u128 = K::VARYING_MASK;
     #[inline(always)]
@@ -743,6 +918,61 @@ mod tests {
             (false, nz(1i16), [0x12, 0x34, 0x57], Reverse('\u{d7ff}')),
             (true, NonZero::<i16>::MAX, [0xff; 3], Reverse('\0')),
         ]);
+
+        assert_eq!(<Ipv4Addr as RadixKey>::Width::BITS, 32);
+        assert_eq!(<Ipv6Addr as RadixKey>::Width::BITS, 128);
+        assert_eq!(<Duration as RadixKey>::Width::BITS, 96);
+        assert_eq!(<(u32, Duration) as RadixKey>::Width::BITS, 128);
+        assert_eq!(<Option<bool> as RadixKey>::Width::BITS, 16);
+        assert_eq!(<Option<u32> as RadixKey>::Width::BITS, 40);
+        assert_eq!(<Option<Duration> as RadixKey>::Width::BITS, 104);
+        assert_eq!(<Option<[u8; 15]> as RadixKey>::Width::BITS, 128);
+        assert_eq!(<Option<Option<u16>> as RadixKey>::Width::BITS, 32);
+        assert_eq!(<Option<bool> as RadixKey>::VARYING_MASK, 0x01ff);
+        assert_eq!(
+            <Duration as RadixKey>::VARYING_MASK,
+            ((u64::MAX as u128) << 32) | 0x3fff_ffff
+        );
+
+        check_ordered(&[
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::BROADCAST,
+        ]);
+        check_ordered(&[
+            Ipv6Addr::UNSPECIFIED,
+            Ipv6Addr::LOCALHOST,
+            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+            Ipv6Addr::from_bits(u128::MAX),
+        ]);
+        check_ordered(&[
+            Duration::ZERO,
+            Duration::new(0, 1),
+            Duration::new(0, 999_999_999),
+            Duration::new(1, 0),
+            Duration::MAX,
+        ]);
+        check_ordered(&[
+            Wrapping(i16::MIN),
+            Wrapping(-1),
+            Wrapping(0),
+            Wrapping(i16::MAX),
+        ]);
+        check_ordered(&[
+            Saturating(i16::MIN),
+            Saturating(-1),
+            Saturating(0),
+            Saturating(i16::MAX),
+        ]);
+        check_ordered(&[
+            None,
+            Some(NonZero::<u8>::MIN),
+            Some(NonZero::new(0x80).unwrap()),
+            Some(NonZero::<u8>::MAX),
+        ]);
+        check_ordered(&[None, Some(None), Some(Some(0u16)), Some(Some(u16::MAX))]);
+        check_ordered(&[None, Some([0u8; 15]), Some([0xffu8; 15])]);
     }
 
     #[test]
@@ -772,6 +1002,49 @@ mod tests {
         check(&[3u8, 1, 2].map(|v| NonZero::new(v).unwrap()), 0, 2);
         check(&[-2i8, 2, -1, 1].map(|v| NonZero::new(v).unwrap()), 0, 8);
         check(&[0x35, 0x02, 0x3f, 0x00].map(|b| [0xab, b, 0xef]), 8, 6);
+        check(
+            &[
+                Some(NonZero::<u8>::new(0xc0).unwrap()),
+                None,
+                Some(NonZero::new(0x80).unwrap()),
+                None,
+            ],
+            6,
+            3,
+        );
+        check(
+            &[
+                Duration::new(42, 999_999_900),
+                Duration::new(42, 999_999_999),
+                Duration::new(42, 999_999_800),
+            ],
+            0,
+            8,
+        );
+    }
+
+    #[test]
+    fn radix_order_propagates_untrusted_mode_through_combinators() {
+        #[derive(Clone, Copy)]
+        struct UserId(u64);
+        impl RadixOrder for UserId {
+            type Key = u64;
+            fn radix_key(self) -> u64 {
+                self.0
+            }
+        }
+        const {
+            assert!(!<UserId as RadixKey>::TRUSTED);
+            assert!(!<Option<UserId> as RadixKey>::TRUSTED);
+            assert!(!<Reverse<Option<UserId>> as RadixKey>::TRUSTED);
+            assert!(!<Wrapping<UserId> as RadixKey>::TRUSTED);
+            assert!(!<Saturating<UserId> as RadixKey>::TRUSTED);
+            assert!(!<(u32, UserId, u8) as RadixKey>::TRUSTED);
+            assert!(<Direct as Extract<UserId>>::DIRECT.is_none());
+            assert!(!<Direct as Extract<UserId>>::PURE_KEY);
+            assert!(<Direct as Extract<(u32, Option<UserId>)>>::DIRECT.is_none());
+            assert!(!<Direct as Extract<(u32, Option<UserId>)>>::PURE_KEY);
+        }
     }
 
     #[test]

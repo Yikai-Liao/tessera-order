@@ -15,7 +15,7 @@ mod unwind;
 
 pub mod thresholds;
 
-pub use key::RadixKey;
+pub use key::{RadixKey, RadixOrder};
 #[cfg(feature = "trace")]
 pub use trace::{Event, partition as trace_partition, plan_tile, top_window};
 

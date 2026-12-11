@@ -121,9 +121,8 @@ fn bucket_ordered_input_keeps_scratch_in_one_tile() {
         above.iter().chain(&body).copied().collect::<Vec<_>>(),
     ] {
         let mut keys = keys;
-        let ((allocations, net), peak) = measure_peak(|| sort(&mut keys));
+        let ((_, net), peak) = measure_peak(|| sort(&mut keys));
         assert!(keys.is_sorted());
-        assert!(allocations > 0);
         assert_eq!(net, 0);
         assert!(peak <= 128 * 1024, "peak scratch {peak}");
     }

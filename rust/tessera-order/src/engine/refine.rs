@@ -420,6 +420,61 @@ fn resolve_varying<T, E: Extract<T>>(
     Ok(varying)
 }
 
+#[inline(never)]
+fn finish_ordered_prefix<T, E: Extract<T>>(
+    records: &mut [T],
+    confirmed: usize,
+    ext: &mut E,
+    tile_len: usize,
+) -> bool {
+    debug_assert!((2..records.len()).contains(&confirmed));
+    let unit = tile_len.max(1);
+    let tail_cap = unit * records.len().div_ceil(unit).isqrt();
+    if let Some(span) = records.len().checked_sub(tail_cap + confirmed + 1)
+        && span >= 32
+    {
+        let step = span / 16;
+        let mut prev = ext.key(&records[confirmed - 1]);
+        for s in 1..=16 {
+            let idx = confirmed + s * step;
+            let (k0, k1) = (ext.key(&records[idx - 1]), ext.key(&records[idx]));
+            if prev > k0 || k0 > k1 {
+                return false;
+            }
+            prev = k1;
+        }
+    }
+    let Some(off) = order::first_inversion(&records[confirmed - 1..], ext) else {
+        return true;
+    };
+    let cut = confirmed + off;
+    if records.len() - cut > tail_cap {
+        return false;
+    }
+    let tail = &mut records[cut..];
+    if tail.len() <= insertion_limit::<T>().min(tile_len) {
+        order::finish_insertion(tail, ext);
+    } else if let Some(v) =
+        prepare_slice::<false, _, _, _>(tail, E::KEY_MASK, ext, tile_len, &mut ())
+    {
+        Sorter(&mut Workspace::new(), ext, tile_len, &mut ()).sort_node(tail, v, ALL);
+    }
+    let first_tail = ext.key(&records[cut]);
+    let last_left = ext.key(&records[cut - 1]);
+    if last_left > first_tail {
+        let lo = records[..cut].partition_point(|r| ext.key(r) <= first_tail);
+        let hi = cut + records[cut..].partition_point(|r| ext.key(r) < last_left);
+        if cut - lo == 1 {
+            records[lo..hi].rotate_left(1);
+        } else if hi - cut == 1 {
+            records[lo..hi].rotate_right(1);
+        } else {
+            order::merge_sorted_tail(&mut records[lo..hi], cut - lo, ext);
+        }
+    }
+    true
+}
+
 fn insertion_probe<T, E: Extract<T>>(records: &mut [T], ext: &mut E, tile_len: usize) -> bool {
     const HEAD: usize = 64;
     if records.len() <= insertion_limit::<T>().min(tile_len) {
@@ -439,7 +494,7 @@ fn insertion_probe<T, E: Extract<T>>(records: &mut [T], ext: &mut E, tile_len: u
                 if probe_len < records.len()
                     && order::confirm_ascending(&records[HEAD..probe_len], ext, head[HEAD - 1]) =>
             {
-                return false;
+                return finish_ordered_prefix(records, probe_len, ext, tile_len);
             }
             Some(_) => {}
         }
@@ -449,7 +504,8 @@ fn insertion_probe<T, E: Extract<T>>(records: &mut [T], ext: &mut E, tile_len: u
     }
     let mut keys: Vec<_> = records[..probe_len].iter().map(|r| ext.key(r)).collect();
     match order::insertion_sort(&mut keys, budget, &mut Direct) {
-        Some(0) | None => false,
+        None => false,
+        Some(0) => finish_ordered_prefix(records, probe_len, ext, tile_len),
         Some(swaps) => {
             let scaled = (swaps as u128 * records.len() as u128 / probe_len as u128) as usize;
             order::insertion_sort(records, scaled, ext).is_some()
@@ -1028,5 +1084,109 @@ mod tests {
             &[Reverse('\u{0f_ffff}'), Reverse('\u{10_ffff}')],
         );
         assert_early_stop((false, 0u64), &[(true, u64::MAX)]);
+    }
+
+    #[test]
+    fn ordered_prefix_finishes_overlaps_ties_inconsistent_keys_and_early_rejects() {
+        use crate::engine::unwind::{Drops, Tracked};
+
+        const SMALL_TILE: usize = 128;
+        let prefix_len = if cfg!(miri) { 80 } else { 400 };
+        let tail_len = if cfg!(miri) { 10 } else { 24 };
+
+        // 1. Single-left (`cut - lo == 1`), single-right (`hi - cut == 1`), and full
+        // overlapping tail with duplicate keys across the boundary preserve stability.
+        let cases: [Vec<u64>; 3] = [
+            // `cut - lo == 1`: first tail element sits above prefix, remaining tail sits between prefix and it.
+            (0..prefix_len as u64)
+                .map(|i| i * 2)
+                .chain(core::iter::once(prefix_len as u64 * 4))
+                .chain(
+                    (0..tail_len as u64 - 1)
+                        .rev()
+                        .map(|i| prefix_len as u64 * 2 + i),
+                )
+                .collect(),
+            // `hi - cut == 1`: one low key followed by keys at or above `last_left`.
+            (0..prefix_len as u64)
+                .map(|i| i * 2 + 10)
+                .chain(core::iter::once(3))
+                .chain((0..tail_len as u64 - 1).map(|i| prefix_len as u64 * 2 + 10 + i))
+                .collect(),
+            // General overlap with duplicate keys straddling prefix and tail.
+            (0..prefix_len as u64)
+                .map(|i| i / 2 * 2)
+                .chain((0..tail_len as u64).map(|i| (i * 7) % (prefix_len as u64 / 2)))
+                .collect(),
+        ];
+        for keys in cases {
+            let (drops, mut recs) = Drops::records(keys.len(), |i| keys[i]);
+            sort_with_tile_bytes(&mut recs, ByKey(|r: &Tracked<u64>| r.value), SMALL_TILE);
+            drops.assert_live(&recs);
+            let mut expected: Vec<(u64, usize)> = keys
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(i, k)| (k, i))
+                .collect();
+            expected.sort_by_key(|x| x.0);
+            assert_eq!(
+                recs.iter().map(|r| (r.value, r.id)).collect::<Vec<_>>(),
+                expected
+            );
+            drops.assert_dropped(recs);
+        }
+
+        // 2. `sort_by_prefix` merges equal-prefix records across the prefix/tail seam
+        // before invoking the tie callback once per merged equal-prefix band.
+        let n_pref = if cfg!(miri) { 128 } else { 9_000 };
+        let mut pref_rows: Vec<(u64, u32, usize)> = (0..n_pref)
+            .map(|i| ((i as u64 / 4) * 2, (3 - (i % 4)) as u32, i))
+            .collect();
+        for t in 0..16usize {
+            pref_rows.push(((t as u64) * 4, 100 + (15 - t) as u32, n_pref + t));
+        }
+        let mut expected_rows = pref_rows.clone();
+        expected_rows.sort_by_key(|r| (r.0, r.1));
+        crate::sort_by_prefix(&mut pref_rows, |r| r.0, |band| band.sort_by_key(|r| r.1));
+        assert_eq!(pref_rows, expected_rows);
+
+        // 3. Inconsistent changing keys across `finish_ordered_prefix` preserve every record.
+        let (drops, mut flips) = Drops::records(prefix_len + tail_len, |i| i as u64);
+        let tick = core::cell::Cell::new(0u64);
+        sort_with_tile_bytes(
+            &mut flips,
+            ByKey(|r: &Tracked<u64>| {
+                let c = tick.get().wrapping_add(1);
+                tick.set(c);
+                if r.id < prefix_len && c <= prefix_len as u64 + 8 {
+                    r.value
+                } else {
+                    c.wrapping_mul(0x9e37_79b9_7f4a_7c15) & 0xff
+                }
+            }),
+            SMALL_TILE,
+        );
+        drops.assert_live(&flips);
+        drops.assert_dropped(flips);
+
+        // 4. 16-waypoint gate rejects concatenated half-sorted runs in O(1) reads.
+        let half = if cfg!(miri) { 120 } else { 2_000 };
+        let mut probe_copy: Vec<u64> = (0..half as u64).chain(0..half as u64).collect();
+        let mut reads = 0usize;
+        let tile_len = tile_capacity::<u64>(SMALL_TILE);
+        assert!(!finish_ordered_prefix(
+            &mut probe_copy,
+            tile_len,
+            &mut ByKey(|k: &u64| {
+                reads += 1;
+                *k
+            }),
+            tile_len,
+        ));
+        assert!(
+            reads <= 36,
+            "expected O(1) waypoint rejection, got {reads} reads"
+        );
     }
 }

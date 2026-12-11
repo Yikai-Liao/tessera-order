@@ -7,7 +7,7 @@ Many real inputs are already sorted, nearly sorted, reversed, constant or domina
 | sorted | order probe, one confirming scan | ~1 read pass, no allocation |
 | reversed | order probe, scan, stable reversal | ~2 passes, no allocation |
 | all keys equal | varying-bit scan | ~1 read pass, no allocation |
-| nearly sorted | budgeted insertion | linear in n plus inversions |
+| nearly sorted, or sorted prefix + O(√n) tail | budgeted insertion or ordered-prefix tail merge | linear in n plus inversions, or sort tail + bounded merge |
 | a few records out of place, or one dominant key | sparse source order | sorts only the exceptions; each run moves once |
 | one frequent key | equality partition | one partition; the equal band is done |
 | already grouped by the top bit | split at that bit | one scan, no record moves |
@@ -38,7 +38,7 @@ The sample stride is at least 128 records, which bounds what an ordered input pa
 - An unsorted input of at most [the width-dependent insertion limit](tiles.md#three-leaves) is insertion-sorted without a budget; that is its leaf anyway.
 - Beyond 64 records, a 64-key stack prefix is checked first at the same one-swap-per-four-records rate, rejecting random and skewed inputs before moving records or allocating a key buffer.
 - An input that fits in one [tile](tiles.md) then gets one swap per four records.
-- A larger input confirms whether an already ordered prefix extends across the rest of the first tile without allocating; otherwise it insertion-sorts a copy of one tile's worth of keys and scales that swap count to the whole input, capped at one swap per four records. A window that needed no swaps proves nothing, because the inversions may be elsewhere, so the radix path continues.
+- A larger input confirms whether an already ordered prefix extends across the rest of the first tile without allocating; otherwise it insertion-sorts a copy of one tile's worth of keys and scales that swap count to the whole input, capped at one swap per four records. When that first-tile window needs no swaps, a 16-waypoint monotonic check rejects early disorder before scanning forward to the first inversion; if at most O(√n) trailing records remain after the ordered prefix (`t · ⌈n / t⌉^{1/2}` records for tile capacity `t`), the engine sorts that tail, trims non-overlapping ends by binary search, and merges the overlap from a scratch buffer of the tail's size (or rotates a single boundary record without allocating). Longer unsorted suffixes fall back to the radix path.
 
 The quarter-record allowance is a work budget, not a test for any distribution: it limits how much a failed attempt can waste.
 

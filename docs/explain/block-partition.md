@@ -75,7 +75,7 @@ Neither floor depends on n, so the bound stays O(√n) across every slice in the
 
 <BlockSizeChart />
 
-The chart models the serial Rust constants (`d = 20` B and `3·⌈b*⌉`). At small n the applicable floor decides b and scratch dominates; from a few million records on, `3·⌈b*⌉` takes over and both terms grow as √n.
+The chart models the serial Rust constants (`d = 20` B and `b = max(3·⌈b*⌉, block_floors(s))`). While `3·⌈b*⌉ ≤ block_floors(s)`, the floor fixes `b` and flat scratch dominates; once `3·⌈b*⌉ > block_floors(s)` (a crossover in `n` that rises with `R` and falls with `s`), `3·⌈b*⌉` takes over and both terms grow as √n.
 
 ## What the port adds to the C reference
 

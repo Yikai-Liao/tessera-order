@@ -292,9 +292,11 @@ fn continue_parallel<Item, B>(
 /// keeping equal values in input order.
 ///
 /// Accepts any slice whose elements implement [`AsRef<[u8]>`], including `&str`,
-/// `String`, `&[u8]`, `Vec<u8>`, `Cow<'_, str>` and `Box<[u8]>`. Because UTF-8
-/// code-point order matches raw byte order, `&str` and `String` sort in their
-/// standard [`Ord`] order without cloning or dropping elements.
+/// `String`, `&[u8]`, `Vec<u8>`, `[u8; N]`, `Cow<'_, [u8]>` and `Box<[u8]>`
+/// (for `Cow<'_, str>` or `Box<str>`, pass `|s| s.as_bytes()` to
+/// [`sort_by_bytes`]). Because UTF-8 code-point order matches raw byte order,
+/// `&str` and `String` sort in their standard [`Ord`] order without cloning or
+/// dropping elements.
 ///
 /// # Memory
 ///

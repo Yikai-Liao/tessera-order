@@ -588,3 +588,64 @@ fn unwind_and_inconsistent_prefixes_preserve_non_copy_records() {
         assert_eq!(ids, (0..par_len).collect::<Vec<_>>());
     }
 }
+
+#[test]
+fn documented_byte_input_types_typecheck_and_sort() {
+    use std::borrow::Cow;
+
+    let mut strs: [&str; 3] = ["b", "a", ""];
+    sort_bytes(&mut strs);
+    assert_eq!(strs, ["", "a", "b"]);
+
+    let mut strings = vec![String::from("b"), String::from("a")];
+    sort_bytes(&mut strings);
+    assert_eq!(strings, ["a", "b"]);
+
+    let mut byte_refs: [&[u8]; 3] = [b"b", b"a", b""];
+    sort_bytes(&mut byte_refs);
+    assert_eq!(byte_refs, [&b""[..], &b"a"[..], &b"b"[..]]);
+
+    let mut vecs = vec![b"b".to_vec(), b"a".to_vec()];
+    sort_bytes(&mut vecs);
+    assert_eq!(vecs, [b"a".to_vec(), b"b".to_vec()]);
+
+    let mut cow_bytes: Vec<Cow<'_, [u8]>> = vec![
+        Cow::Borrowed(b"c"),
+        Cow::Owned(b"a".to_vec()),
+        Cow::Borrowed(b"b"),
+    ];
+    sort_bytes(&mut cow_bytes);
+    assert_eq!(
+        cow_bytes.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+        [&b"a"[..], &b"b"[..], &b"c"[..]]
+    );
+
+    let mut boxed_bytes: Vec<Box<[u8]>> = vec![b"b".to_vec().into(), b"a".to_vec().into()];
+    sort_bytes(&mut boxed_bytes);
+    assert_eq!(
+        boxed_bytes.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+        [&b"a"[..], &b"b"[..]]
+    );
+
+    let mut byte_arrays: [[u8; 2]; 2] = [*b"ba", *b"ab"];
+    sort_bytes(&mut byte_arrays);
+    assert_eq!(byte_arrays, [*b"ab", *b"ba"]);
+
+    let mut boxed_strs: Vec<Box<str>> = vec!["b".into(), "a".into()];
+    sort_by_bytes(&mut boxed_strs, |s| s.as_bytes());
+    assert_eq!(
+        boxed_strs.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+
+    let mut cow_strs: Vec<Cow<'_, str>> = vec![
+        Cow::Borrowed("c"),
+        Cow::Owned(String::from("a")),
+        Cow::Borrowed("b"),
+    ];
+    sort_by_bytes(&mut cow_strs, |s| s.as_bytes());
+    assert_eq!(
+        cow_strs.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+        ["a", "b", "c"]
+    );
+}

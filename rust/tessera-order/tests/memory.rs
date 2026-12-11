@@ -286,14 +286,33 @@ fn ordered_byte_inputs_do_not_allocate() {
 
     #[cfg(feature = "rayon")]
     {
-        use rayon::prelude::*;
-
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(2)
             .build()
             .unwrap();
-        let mut warm = [0u8; 64];
-        pool.install(|| warm.par_chunks_mut(1).for_each(|_| {}));
+        // Force both workers to steal from a peer deque before arming counters,
+        // initializing `crossbeam_epoch`'s lazy thread-local collector handle on
+        // each worker rather than only the first thief.
+        let b1 = std::sync::Barrier::new(2);
+        let b2 = std::sync::Barrier::new(2);
+        pool.install(|| {
+            rayon::join(
+                || {
+                    b1.wait();
+                },
+                || {
+                    rayon::join(
+                        || {
+                            b1.wait();
+                            b2.wait();
+                        },
+                        || {
+                            b2.wait();
+                        },
+                    );
+                },
+            );
+        });
         pool.broadcast(|_| {
             IS_POOL_WORKER.with(|w| w.set(true));
             ENABLED.with(|x| x.set(true));

@@ -726,7 +726,7 @@ fn standard_fixed_width_and_radix_order_keys() {
     #[cfg(feature = "rayon")]
     {
         let par_len = if cfg!(miri) { len } else { 66_000 };
-        let run_in_pool = |f: &mut dyn FnMut()| {
+        fn run_in_pool(f: impl FnOnce() + Send) {
             if cfg!(miri) {
                 f();
             } else {
@@ -736,7 +736,7 @@ fn standard_fixed_width_and_radix_order_keys() {
                     .unwrap()
                     .install(f);
             }
-        };
+        }
 
         // Narrow 4-bit window above the 1 MiB parallel root cutoff: verifies
         // `sort_root` never admits `RadixOrder` projections to `try_count_window`.
@@ -751,7 +751,7 @@ fn standard_fixed_width_and_radix_order_keys() {
         expected_narrow_idx.sort_by_key(|&i| (par_narrow[i].tenant, par_narrow[i].timestamp));
         let expected_narrow: Vec<EventKey> =
             expected_narrow_idx.iter().map(|&i| par_narrow[i]).collect();
-        run_in_pool(&mut || {
+        run_in_pool(|| {
             assert_eq!(tessera_order::par_argsort(&par_narrow), expected_narrow_idx);
             tessera_order::par_sort(&mut par_narrow);
         });
@@ -770,7 +770,7 @@ fn standard_fixed_width_and_radix_order_keys() {
         expected_par_idx.sort_by_key(|&i| par_events[i].map(|e| (e.tenant, e.timestamp)));
         let expected_par: Vec<Option<EventKey>> =
             expected_par_idx.iter().map(|&i| par_events[i]).collect();
-        run_in_pool(&mut || {
+        run_in_pool(|| {
             assert_eq!(tessera_order::par_argsort(&par_events), expected_par_idx);
             tessera_order::par_sort(&mut par_events);
         });

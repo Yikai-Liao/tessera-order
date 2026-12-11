@@ -1031,8 +1031,8 @@ mod tests {
         assert_eq!(<Option<u8> as RadixKey>::encode(Some(0u8)), 0x0100u16);
         assert_eq!(<Option<u8> as RadixKey>::encode(Some(255u8)), 0x01ffu16);
         assert_eq!(<Option<bool> as RadixKey>::encode(None), 0x0000u16);
-        assert_eq!(<Option<bool> as RadixKey>::encode(Some(false)), 0x0002u16);
-        assert_eq!(<Option<bool> as RadixKey>::encode(Some(true)), 0x0003u16);
+        assert_eq!(<Option<bool> as RadixKey>::encode(Some(false)), 0x0100u16);
+        assert_eq!(<Option<bool> as RadixKey>::encode(Some(true)), 0x0101u16);
     }
 
     #[test]

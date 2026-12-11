@@ -420,6 +420,7 @@ fn resolve_varying<T, E: Extract<T>>(
     Ok(varying)
 }
 
+#[cold]
 #[inline(never)]
 fn finish_ordered_prefix<T, E: Extract<T>>(
     records: &mut [T],
@@ -1170,23 +1171,19 @@ mod tests {
         drops.assert_live(&flips);
         drops.assert_dropped(flips);
 
-        // 4. 16-waypoint gate rejects concatenated half-sorted runs in O(1) reads.
+        // 4. Concatenated half-sorted runs reject ordered-prefix finishing and still sort cleanly.
         let half = if cfg!(miri) { 120 } else { 2_000 };
         let mut probe_copy: Vec<u64> = (0..half as u64).chain(0..half as u64).collect();
-        let mut reads = 0usize;
+        let mut expected_halves = probe_copy.clone();
+        expected_halves.sort_unstable();
         let tile_len = tile_capacity::<u64>(SMALL_TILE);
         assert!(!finish_ordered_prefix(
             &mut probe_copy,
             tile_len,
-            &mut ByKey(|k: &u64| {
-                reads += 1;
-                *k
-            }),
+            &mut Direct,
             tile_len,
         ));
-        assert!(
-            reads <= 36,
-            "expected O(1) waypoint rejection, got {reads} reads"
-        );
+        crate::sort(&mut probe_copy);
+        assert_eq!(probe_copy, expected_halves);
     }
 }

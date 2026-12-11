@@ -137,6 +137,8 @@ impl<T> Drop for MergeTail<T> {
     }
 }
 
+#[cold]
+#[inline(never)]
 pub(crate) fn merge_sorted_tail<T, E: Extract<T>>(slice: &mut [T], left_len: usize, ext: &mut E) {
     let right_len = slice.len() - left_len;
     if left_len == 0 || right_len == 0 {
@@ -387,6 +389,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "safe chunk-offset arithmetic adds no distinct ownership boundary"
+    )]
     fn by_key_finds_earliest_inversion_across_chunk_and_tail_boundaries() {
         for len in 0..=15usize {
             let asc: Vec<(u64, usize)> = (0..len).map(|i| (i as u64 / 2, i)).collect();

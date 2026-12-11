@@ -459,8 +459,8 @@ fn insertion_probe<T, E: Extract<T>>(records: &mut [T], ext: &mut E, tile_len: u
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Order {
-    Ascending,
     Equal,
+    Ascending,
     DescendingStrict,
     DescendingTies,
     Flat,
@@ -476,12 +476,10 @@ fn finish_ordered<T, E: Extract<T>, S: TieSink<T>>(
 ) {
     if ord >= Order::DescendingStrict {
         reverse_ordered(records, ord == Order::DescendingTies, ext, ties);
-    } else if const { S::ACTIVE } {
-        if ord == Order::Equal {
-            ties.finish_equal(records);
-        } else {
-            finish_sorted_ties(records, ext, ties);
-        }
+    } else if ord == Order::Equal {
+        ties.finish_equal(records);
+    } else {
+        finish_sorted_ties(records, ext, ties);
     }
 }
 

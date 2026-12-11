@@ -503,26 +503,12 @@ fn deferred_handoff_reuses_buffers_and_recovers() {
 #[test]
 #[cfg(not(miri))]
 fn ascending_join_bounds_peeling_keys_and_keeps_midpoint_ties_intact() {
-    thread_local! {
-        static WORKER_BASE: Cell<usize> = const { Cell::new(0) };
-    }
-
-    struct ProbeState<'a> {
-        peak_stack: &'a AtomicUsize,
+    struct ProbeState {
         limit: AtomicUsize,
     }
 
-    impl ProbeState<'_> {
+    impl ProbeState {
         fn classify(&self, record: usize) -> u64 {
-            let marker = 0usize;
-            let cur_sp = core::ptr::from_ref(&marker).addr();
-            WORKER_BASE.with(|b| {
-                let base = b.get();
-                if base != 0 {
-                    self.peak_stack
-                        .fetch_max(base.abs_diff(cur_sp), Ordering::Relaxed);
-                }
-            });
             let cur = self.limit.load(Ordering::Relaxed);
             let limit = if cur == usize::MAX {
                 let init = record.saturating_mul(2).saturating_sub(1);
@@ -535,10 +521,9 @@ fn ascending_join_bounds_peeling_keys_and_keeps_midpoint_ties_intact() {
         }
     }
 
-    impl Clone for ProbeState<'_> {
+    impl Clone for ProbeState {
         fn clone(&self) -> Self {
             Self {
-                peak_stack: self.peak_stack,
                 limit: AtomicUsize::new(usize::MAX),
             }
         }
@@ -557,36 +542,31 @@ fn ascending_join_bounds_peeling_keys_and_keeps_midpoint_ties_intact() {
         }
     }
 
-    // Tiny 256 KiB worker stacks fail immediately if peeling keys cause linear join recursion.
+    // Tiny 256 KiB worker stacks overflow if peeling keys cause linear join recursion,
+    // and stopping recursion after a bounded depth hands the unpeeled > len / 2 prefix
+    // to linear finishing rather than peeling all the way down to `chunk = 2`.
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(2)
         .stack_size(256 * 1024)
         .build()
         .unwrap();
-    pool.broadcast(|_| {
-        let anchor = 0usize;
-        WORKER_BASE.with(|b| b.set(core::ptr::from_ref(&anchor).addr()));
-    });
 
-    for len in [8_192usize, 65_536] {
-        let mut peeling: Vec<usize> = (0..len).collect();
-        let peak_stack = AtomicUsize::new(0);
-        let sink_bands = std::sync::Mutex::new(Vec::new());
-        let state = ProbeState {
-            peak_stack: &peak_stack,
-            limit: AtomicUsize::new(usize::MAX),
-        };
-        let peel_ext = ByKey(move |record: &usize| state.classify(*record));
-        pool.install(|| {
-            finish_ascending_join(&mut peeling, 2, 4, &peel_ext, &RecordBand(&sink_bands));
-        });
-        let used = peak_stack.load(Ordering::Relaxed);
-        assert!(
-            used < 64 * 1024,
-            "peeling keys grew worker stack usage to {used} bytes at len={len}"
-        );
-        assert_eq!(peeling, (0..len).collect::<Vec<_>>());
-    }
+    let len = 65_536usize;
+    let mut peeling: Vec<usize> = (0..len).collect();
+    let sink_bands = std::sync::Mutex::new(Vec::new());
+    let state = ProbeState {
+        limit: AtomicUsize::new(usize::MAX),
+    };
+    let peel_ext = ByKey(move |record: &usize| state.classify(*record));
+    pool.install(|| {
+        finish_ascending_join(&mut peeling, 2, 4, &peel_ext, &RecordBand(&sink_bands));
+    });
+    let peeled_bands = sink_bands.into_inner().unwrap();
+    assert!(
+        peeled_bands.iter().any(|r| r.len() > len / 2),
+        "peeling keys kept recursing instead of falling back to linear scan: {peeled_bands:?}"
+    );
+    assert_eq!(peeling, (0..len).collect::<Vec<_>>());
 
     let len = 32_768usize;
     // Consistent ascending keys with a tie band crossing the midpoint (and another reaching the

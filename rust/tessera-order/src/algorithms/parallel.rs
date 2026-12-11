@@ -2,7 +2,7 @@
 
 //! Rayon sorting entry points and their record and extractor bounds.
 
-use crate::engine::{self, ByKey, Direct, RadixKey};
+use crate::engine::{self, ByKey, Direct, ParTie, RadixKey};
 use alloc::vec::Vec;
 
 /// Sorts keys stably through the Rayon entry point.
@@ -145,6 +145,89 @@ where
     F: Fn(&T) -> K + Sync,
 {
     engine::par_argsort(values, ByKey(&key))
+}
+
+/// Sorts records stably in parallel by a fixed-width prefix key, then invokes
+/// `tie` on each contiguous equal-prefix run of at least two records.
+///
+/// Available with the `rayon` feature. Records in every `tie` band enter in
+/// stable input order, and disjoint equal-prefix bands may run `tie`
+/// concurrently across Rayon's current pool.
+///
+/// # Key, tie and panic contracts
+///
+/// Both `prefix` and `tie` implement `Fn + Sync`. If either unwinds, all
+/// concurrent tasks join and every original record is restored to `values`
+/// exactly once before the panic propagates (provided `tie` preserves its band
+/// slice on unwind).
+///
+/// # Examples
+///
+/// ```
+/// let mut events = [
+///     (2u128, 30u64, "b"),
+///     (1, 40, "x"),
+///     (2, 10, "a"),
+///     (2, 30, "c"),
+/// ];
+/// tessera_order::par_sort_by_prefix(
+///     &mut events,
+///     |e| e.0,
+///     |ties| tessera_order::par_sort_by_key(ties, |e| e.1),
+/// );
+/// assert_eq!(
+///     events,
+///     [(1, 40, "x"), (2, 10, "a"), (2, 30, "b"), (2, 30, "c")]
+/// );
+/// ```
+pub fn par_sort_by_prefix<T, K, P, F>(values: &mut [T], prefix: P, tie: F)
+where
+    T: Send,
+    K: RadixKey,
+    P: Fn(&T) -> K + Sync,
+    F: Fn(&mut [T]) + Sync,
+{
+    engine::par_sort_with_ties::<T, _, _>(values, ByKey(&prefix), ParTie(&tie));
+}
+
+/// Returns the indices that would sort `values` in parallel by a fixed-width
+/// prefix key, invoking `tie` on each contiguous equal-prefix index run of
+/// length at least two without moving `values`.
+///
+/// Available with the `rayon` feature. Indices passed to `tie` lie in
+/// `0..values.len()` and enter in ascending source-index order; disjoint tie
+/// bands may run concurrently across Rayon's current pool.
+///
+/// # Key, tie and panic contracts
+///
+/// Both `prefix` and `tie` implement `Fn + Sync`. To obtain a permutation of
+/// `0..values.len()`, `tie` must only permute the indices in the slice it
+/// receives without overwriting, duplicating or introducing other index values.
+/// If `prefix` or `tie` unwinds, all concurrent tasks join, the partial index
+/// output is discarded and the panic propagates. Source records are never
+/// moved, and changes made through interior mutability remain visible in
+/// `values`.
+///
+/// # Examples
+///
+/// ```
+/// let events = [(2u128, 30u64), (1, 40), (2, 10), (2, 30)];
+/// let idx = tessera_order::par_argsort_by_prefix(
+///     &events,
+///     |e| e.0,
+///     |ties| tessera_order::par_sort_by_key(ties, |&i| events[i].1),
+/// );
+/// assert_eq!(idx, [1, 2, 0, 3]);
+/// ```
+#[must_use]
+pub fn par_argsort_by_prefix<T, K, P, F>(values: &[T], prefix: P, tie: F) -> Vec<usize>
+where
+    T: Sync,
+    K: RadixKey,
+    P: Fn(&T) -> K + Sync,
+    F: Fn(&mut [usize]) + Sync,
+{
+    engine::par_argsort_with_ties(values, ByKey(&prefix), ParTie(&tie))
 }
 
 /// Renamed to [`par_sort`]; the contract is unchanged.

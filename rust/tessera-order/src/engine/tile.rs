@@ -5,6 +5,7 @@
 use crate::engine::{
     key::{self, Digit, Extract, Unsigned},
     order,
+    refine::{TieSink, finish_sorted_ties},
     thresholds::{MAX_CURSOR_BYTES, MAX_TILE_RECORDS, insertion_limit},
 };
 use alloc::vec::Vec;
@@ -51,9 +52,11 @@ pub(in crate::engine) fn plan_digits(
     for hw in 1..high.width {
         let (h, win) = top_window(varying, hw);
         let (l, _) = top_window(varying & !win, 128);
-        let cost = (1 << h.width) + (1 << l.width);
-        if l.width <= width && cost < slots {
-            (digits, slots) = ([h, l], cost);
+        if l.width <= width {
+            let cost = (1usize << h.width) + (1usize << l.width);
+            if cost < slots {
+                (digits, slots) = ([h, l], cost);
+            }
         }
     }
     if simd_msd && (1usize << high.width) >= len && slots > (1usize << high.width) {
@@ -136,49 +139,78 @@ impl<T> Scratch<T> {
         Self(Vec::new())
     }
 
-    pub(super) fn sort<E: Extract<T>>(&mut self, records: &mut [T], varying: u128, ext: &mut E) {
+    pub(super) fn sort<E: Extract<T>, S: TieSink<T>>(
+        &mut self,
+        records: &mut [T],
+        varying: u128,
+        ext: &mut E,
+        ties: &mut S,
+    ) {
         let len = records.len();
-        if len < 2 || varying == 0 {
+        if len < 2 {
             return;
         }
-        let msd = E::DIRECT.and_then(|d| d.msd).is_some_and(|f| {
-            (crate::engine::portable_simd::SIMD_MIN..=1usize << MAX_TILE_DIGIT_BITS).contains(&len)
-                && f(records, 0)
-        });
+        if varying == 0 {
+            return ties.finish_equal(records);
+        }
+        let msd = const { !S::ACTIVE }
+            && E::DIRECT.and_then(|d| d.msd).is_some_and(|f| {
+                (crate::engine::portable_simd::SIMD_MIN..=1usize << MAX_TILE_DIGIT_BITS)
+                    .contains(&len)
+                    && f(records, 0)
+            });
         match plan_tile::<T>(len, varying, msd) {
-            TilePlan::Insertion => order::finish_insertion(records, ext),
-            TilePlan::Msd(digit) => self.partition_tile::<_>(records, digit, varying, ext),
+            TilePlan::Insertion => {
+                order::finish_insertion(records, ext);
+                finish_sorted_ties(records, ext, ties);
+            }
+            TilePlan::Msd(digit) => self.partition_tile::<_, _>(records, digit, varying, ext, ties),
             TilePlan::Lsd { digits, passes } => {
-                if !key::try_count_window::<T, E>(records, varying, false) {
-                    self.lsd_passes(records, &digits[..passes], ext);
+                if const { !S::ACTIVE } && key::try_count_window::<T, E>(records, varying, false) {
+                    return;
+                }
+                let largest = self.lsd_passes(records, &digits[..passes], ext) as usize;
+                if const { S::ACTIVE } && (passes > 1 || largest >= 2) {
+                    finish_sorted_ties(records, ext, ties);
                 }
             }
         }
     }
 
     #[inline(never)]
-    pub(super) fn lsd_passes<E: Extract<T>>(&mut self, r: &mut [T], d: &[Digit], ext: &mut E) {
+    pub(super) fn lsd_passes<E: Extract<T>>(
+        &mut self,
+        r: &mut [T],
+        d: &[Digit],
+        ext: &mut E,
+    ) -> Cursor {
         let mut c = MaybeUninit::<[Cursor; MAX_DIGIT_BUCKETS]>::uninit();
-        self.counting_passes(r, d, c.as_mut_ptr().cast(), ext);
+        self.counting_passes(r, d, c.as_mut_ptr().cast(), ext)
     }
 
-    pub(super) fn finish_child<E: Extract<T>>(
+    pub(super) fn finish_child<E: Extract<T>, S: TieSink<T>>(
         &mut self,
         records: &mut [T],
         candidate: u128,
         ext: &mut E,
+        ties: &mut S,
     ) {
-        if candidate == 0 || records.len() < 2 {
+        if records.len() < 2 {
             return;
         }
+        if candidate == 0 {
+            return ties.finish_equal(records);
+        }
         if records.len() > insertion_limit::<T>() {
-            self.sort::<_>(
+            self.sort::<_, _>(
                 records,
                 order::scan_varying_bits(records, candidate, ext),
                 ext,
+                ties,
             );
         } else {
             order::finish_insertion(records, ext);
+            finish_sorted_ties(records, ext, ties);
         }
     }
 
@@ -235,40 +267,45 @@ impl<T> Scratch<T> {
     }
 
     #[inline(always)]
-    fn partition_tile<E: Extract<T>>(
+    fn partition_tile<E: Extract<T>, S: TieSink<T>>(
         &mut self,
         records: &mut [T],
         digit: Digit,
         varying: u128,
         ext: &mut E,
+        ties: &mut S,
     ) {
         if digit.width <= 9 {
-            self.partition_with::<512, E>(records, digit, varying, ext);
+            self.partition_with::<512, E, S>(records, digit, varying, ext, ties);
         } else {
-            self.partition_with::<MAX_DIGIT_BUCKETS, E>(records, digit, varying, ext);
+            self.partition_with::<MAX_DIGIT_BUCKETS, E, S>(records, digit, varying, ext, ties);
         }
     }
 
     #[inline(never)]
-    fn partition_with<const N: usize, E: Extract<T>>(
+    fn partition_with<const N: usize, E: Extract<T>, S: TieSink<T>>(
         &mut self,
         records: &mut [T],
         digit: Digit,
         varying: u128,
         ext: &mut E,
+        ties: &mut S,
     ) {
         let mut counts = MaybeUninit::<[Cursor; N]>::uninit();
         let largest =
             self.counting_passes(records, &[digit], counts.as_mut_ptr().cast(), ext) as usize;
         if largest <= 1
-            || E::DIRECT
-                .and_then(|d| d.msd)
-                .is_some_and(|f| f(records, largest))
+            || (const { !S::ACTIVE }
+                && E::DIRECT
+                    .and_then(|d| d.msd)
+                    .is_some_and(|f| f(records, largest)))
         {
             return;
         }
         if largest <= insertion_limit::<T>() {
-            return order::finish_insertion(records, ext);
+            order::finish_insertion(records, ext);
+            finish_sorted_ties(records, ext, ties);
+            return;
         }
         let (candidate, mut start) = (varying & !digit.mask::<E::Value>().to_u128(), 0);
         // SAFETY: `counting_passes` initialized `1 << digit.width` cursor ends.
@@ -278,7 +315,7 @@ impl<T> Scratch<T> {
         for &end in ends {
             let end = end as usize;
             if end > start + 1 {
-                self.finish_child::<_>(&mut records[start..end], candidate, ext);
+                self.finish_child::<_, _>(&mut records[start..end], candidate, ext, ties);
             }
             start = end;
         }
@@ -353,7 +390,7 @@ mod tests {
             let mut expected = records.clone();
             expected.sort();
             let mut scratch = Scratch::new();
-            scratch.sort(&mut records, mask, &mut key::Direct);
+            scratch.sort(&mut records, mask, &mut key::Direct, &mut ());
             assert_eq!(records, expected);
             assert!(
                 scratch.0.is_empty(),
@@ -383,7 +420,7 @@ mod tests {
                 u64::MAX
             }
         });
-        scratch.sort::<_>(&mut records, u64::MAX as u128, &mut extractor);
+        scratch.sort::<_, _>(&mut records, u64::MAX as u128, &mut extractor, &mut ());
         assert!(changed, "fixture never supplied a varying key");
         records.sort_unstable();
         assert_eq!(records, (0..len).collect::<Vec<_>>());
@@ -400,11 +437,12 @@ mod tests {
                 calls << SHIFT
             });
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                Scratch::new().partition_tile::<_>(
+                Scratch::new().partition_tile::<_, _>(
                     &mut records,
                     Digit::new(SHIFT, 6),
                     63u128 << SHIFT,
                     &mut key,
+                    &mut (),
                 );
             }));
             assert_eq!(result.is_err(), panic_at.is_some());
@@ -441,12 +479,22 @@ mod tests {
         expected.sort_by_key(|x| u16::from_le_bytes([x.0[0], x.0[1]]));
         let mut scratch = Scratch::new();
         let mut key = ByKey(|x: &Odd| u16::from_le_bytes([x.0[0], x.0[1]]));
-        scratch.partition_tile::<_>(
+        scratch.partition_tile::<_, _>(
             &mut records,
             Digit::new(0, width),
             u128::from(mask),
             &mut key,
+            &mut (),
         );
         assert_eq!(records, expected);
+    }
+
+    #[test]
+    fn wide_gap_u128_digit_search_does_not_overflow_shift() {
+        let varying = (1u128 << 122) | (1u128 << 115) | (1u128 << 4);
+        assert!(matches!(
+            plan_digits(varying, 10, 64, false),
+            TilePlan::Lsd { passes: 2, .. }
+        ));
     }
 }

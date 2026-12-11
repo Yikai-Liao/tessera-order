@@ -19,13 +19,16 @@ Tessera needs `std` and Rust 1.89 or newer. It selects supported vector instruct
 |---|---|---|
 | sort keys in place | `sort` | `(&mut [K])` |
 | sort records by a key | `sort_by_key` | `(&mut [T], F)` |
+| sort by a prefix key and finish equal-prefix ties | `sort_by_prefix` / `argsort_by_prefix` | `(&mut [T], P, F)` / `(&[T], P, F) -> Vec<usize>` |
+| sort UTF-8 strings or byte slices | `sort_bytes` / `sort_by_bytes` | `(&mut [B])` / `(&mut [T], F)` |
+| get sorted indices for strings or byte slices | `argsort_bytes` / `argsort_by_bytes` | `(&[B]) -> Vec<usize>` / `(&[T], F) -> Vec<usize>` |
 | sort by a key evaluated at most once per record ([exceptions](#partitions-and-groups)) | `sort_by_cached_key` | `(&mut [T], F)` |
 | know the sorted order without moving records | `argsort` / `argsort_by_key` | `(&[K]) -> Vec<usize>` / `(&[T], F) -> Vec<usize>` |
 | find the record at one rank, such as the median | `select_nth` / `select_nth_by_key` | `(&mut [K], usize) -> (&mut [K], &mut K, &mut [K])` / `(&mut [T], usize, F) -> (&mut [T], &mut T, &mut [T])` |
-| sort in place on several threads (`rayon`) | `par_sort` / `par_sort_by_key` | `(&mut [K])` / `(&mut [T], F)` |
-| get sorted indices on several threads (`rayon`) | `par_argsort` / `par_argsort_by_key` | `(&[K]) -> Vec<usize>` / `(&[T], F) -> Vec<usize>` |
+| sort in place on several threads (`rayon`) | `par_sort` / `par_sort_by_key` / `par_sort_by_prefix` / `par_sort_bytes` / `par_sort_by_bytes` | `(&mut [K])` / `(&mut [T], F)` / `(&mut [T], P, F)` / `(&mut [B])` / `(&mut [T], F)` |
+| get sorted indices on several threads (`rayon`) | `par_argsort` / `par_argsort_by_key` / `par_argsort_by_prefix` / `par_argsort_bytes` / `par_argsort_by_bytes` | `(&[K]) -> Vec<usize>` / `(&[T], F) -> Vec<usize>` / `(&[T], P, F) -> Vec<usize>` / `(&[B]) -> Vec<usize>` / `(&[T], F) -> Vec<usize>` |
 
-Every signature requires `K: RadixKey` (implying `Copy + Send + Sync`). Serial `_by_key` and `sort_by_cached_key` calls require `F: FnMut(&T) -> K` and place no trait bounds on `T`. Parallel `_by_key` calls require `F: Fn(&T) -> K + Sync`, with `T: Send` for `par_sort_by_key` and `T: Sync` for `par_argsort_by_key`. All of them place equal keys exactly as a stable sort would; see [ordering semantics](../../conformance/semantics.md#space) for workspace and output-memory bounds.
+Fixed-width and `_by_prefix` operations require `K: RadixKey` (implying `Copy + Send + Sync`): serial `_by_key` and `sort_by_cached_key` calls take `F: FnMut(&T) -> K` (`P: FnMut(&T) -> K` plus a tie finisher `F: FnMut(&mut [T])` or `FnMut(&mut [usize])` for `_by_prefix`) with no trait bounds on `T`, while parallel `_by_key` and `par_*_by_prefix` calls take `Fn(&T) -> K + Sync` (and `Fn(&mut [T]) + Sync` or `Fn(&mut [usize]) + Sync`). Byte operations do not use `RadixKey`: `sort_bytes`, `argsort_bytes`, `par_sort_bytes` and `par_argsort_bytes` take `B: AsRef<[u8]>` (such as `&str`, `String`, `&[u8]` or `Vec<u8>`), while `sort_by_bytes` and `argsort_by_bytes` take `F: FnMut(&T) -> &[u8]` (`Fn(&T) -> &[u8] + Sync` for `par_*_by_bytes`) to sort records by any borrowed byte field. Parallel in-place calls require `Send` elements (`T: Send` or `B: Send`), and parallel argsort calls require `Sync` elements (`T: Sync` or `B: Sync`). Every sort and argsort places equal keys in stable input order, while `_by_prefix` calls hand each equal-prefix band to the tie finisher in stable input or ascending source-index order so that finisher determines the final order within the band; see [ordering semantics](../../conformance/semantics.md#space) for workspace and output-memory bounds.
 
 Supported `RadixKey` families are primitive integers (`u8`–`u128`, `usize`, `i8`–`i128`, `isize`), `f32`, `f64`, `bool`, `char`, `NonZero` primitive integers, `Wrapping<K>`, `Saturating<K>`, `Duration`, `Ipv4Addr`, `Ipv6Addr`, fixed-size byte arrays, `Option<K>`, `Reverse<K>`, tuples of supported keys, and custom fixed-width types implementing `RadixOrder`; see [key encoding](../../conformance/semantics.md#key-encoding) for exact encoding rules, width limits, array lengths and tuple limits.
 
@@ -110,13 +113,26 @@ assert_eq!(counts, [(1, 2), (2, 2)]);
 
 After sorting, `chunk_by` walks contiguous groups whenever its equality matches the sort key or a leading prefix of a tuple key. Here it compares only the primary user field (`a.0 == b.0`), not the whole tuple, so each user forms one group with its timestamps still descending.
 
-When the combined fields exceed the [tuple limit](../../conformance/semantics.md#key-encoding), sort in separate calls from the least significant field to the most significant. Stability keeps the earlier order within each group:
+When the combined fields exceed the [tuple limit](../../conformance/semantics.md#key-encoding), `sort_by_prefix` orders the primary prefix once and finishes only equal-prefix bands (`len >= 2`), avoiding a second full-slice pass when prefixes are mostly distinct:
 
 ```rust
 let mut events = [(2u128, 30u64), (1, 40), (2, 10), (1, 20)];
-tessera_order::sort_by_key(&mut events, |e| e.1); // Secondary: timestamp.
-tessera_order::sort_by_key(&mut events, |e| e.0); // Primary: 128-bit ID.
+tessera_order::sort_by_prefix(
+    &mut events,
+    |e| e.0,
+    |ties| tessera_order::sort_by_key(ties, |e| e.1),
+);
 assert_eq!(events, [(1, 20), (1, 40), (2, 10), (2, 30)]);
+```
+
+## Sort strings and byte slices
+
+`sort_bytes`, `sort_by_bytes`, `argsort_bytes` and `argsort_by_bytes` sort UTF-8 strings (`&str`, `String`) and arbitrary byte slices (`&[u8]`, `Vec<u8>`) stably in lexicographical byte order with O(√n) workspace:
+
+```rust
+let mut words = ["tessera", "radix", "rad", "radix", ""];
+tessera_order::sort_bytes(&mut words);
+assert_eq!(words, ["", "rad", "radix", "radix", "tessera"]);
 ```
 
 <a id="index-output-and-chunks"></a>
@@ -180,7 +196,7 @@ Small inputs and one-thread pools run serially, and sorted or constant inputs ne
 
 ## When to use something else
 
-- **A comparator**, strings or other variable-length keys: use `slice::sort_by`. A comparator cannot be turned into radix digits.
+- **An arbitrary comparator without a monotone key prefix**: use `slice::sort_by`. A pure black-box comparator cannot be turned into radix digits.
 - **No allocator**: Tessera needs O(√n) scratch memory.
 
 ## Versions

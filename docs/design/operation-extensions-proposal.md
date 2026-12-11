@@ -27,6 +27,6 @@ Unadmitted candidates and deferred directions:
 | `par_select_nth` | No precedent; single-rank selection is bandwidth-bound and already skips unrelated bands. |
 | `sort_unstable` | A radix engine saves nothing by dropping stability, so the name would not denote a weaker contract. |
 | Unique values and counts | No Rust slice precedent fixes the result shape; waits for a consumer of [full-key counts](../../ROADMAP.md#operation-extension-experiment). |
-| Variable-length and string keys | Require a different representation than fixed-width encoded keys. |
+| Variable-length keys in Go and Python | Rust ships [prefix-tie continuation and byte-slice sorting](../guide/getting-started.md#sort-strings-and-byte-slices) ([ordering semantics](../../conformance/semantics.md#serial-slice-operations), [explanation](../explain/operations.md#prefix-ties-and-byte-slices)); Go and Python bindings remain scoped to fixed-width keys. |
 
 Incremental prefix sessions (retaining only completed range and progress facts across calls under a concrete workload and state bound), external sorting and Wavelet matrix construction remain separate future work.

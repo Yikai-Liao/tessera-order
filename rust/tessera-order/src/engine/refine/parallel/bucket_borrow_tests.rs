@@ -19,6 +19,7 @@ fn sort_group<T: Send, E: Extract<T> + Clone + Send>(records: &mut [T], extracto
             &mut child_scratch,
             &mut digit.0,
             tile_capacity::<T>(TILE_BYTES),
+            &mut (),
         )
         .sort_child(bucket, 3, ALL);
     };
@@ -58,7 +59,7 @@ fn streamed_child_can_reenter_and_panic() {
                     }
                     row.0
                 });
-                Sorter(&mut Workspace::new(), &mut extractor, 8).sort_root(
+                Sorter(&mut Workspace::new(), &mut extractor, 8, &mut ()).sort_root(
                     &mut records,
                     u128::from(u64::MAX),
                     ALL,
@@ -112,14 +113,14 @@ fn equality_roots_match_serial_policy() {
         assert!(
             matches!(plan_node(&records, u128::MAX, 1, 1, &mut extractor), NodePlan::Equal(pivot) if pivot == equal)
         );
-        Sorter(&mut Workspace::new(), &mut extractor, 1).execute_node(
+        Sorter(&mut Workspace::new(), &mut extractor, 1, &mut ()).execute_node(
             &mut serial,
             u128::MAX,
             NodePlan::Equal(equal),
             ALL,
         );
         pool.install(|| {
-            Sorter(&mut Workspace::new(), &mut extractor, 1).sort_root(
+            Sorter(&mut Workspace::new(), &mut extractor, 1, &mut ()).sort_root(
                 &mut records,
                 u128::MAX,
                 ALL,
@@ -164,6 +165,7 @@ fn descending_children_keep_equal_key_order() {
             &mut Workspace::new(),
             &mut ByKey(|row: &(u64, usize)| row.0),
             cap,
+            &mut (),
         )
         .sort_child(&mut records, 3, ALL);
         assert_eq!(records, expected);
@@ -213,7 +215,7 @@ fn partial_root_bands_keep_exclusive_records_and_recover() {
             let result = catch_unwind(AssertUnwindSafe(|| {
                 pool.install(|| {
                     let mut extractor = ByKey(&key);
-                    Sorter(&mut Workspace::new(), &mut extractor, 4).partition_root(
+                    Sorter(&mut Workspace::new(), &mut extractor, 4, &mut ()).partition_root(
                         &mut records,
                         Split(1, u64::MAX as u128 >> 1, None, SplitKind::Digit(63)),
                         3,
@@ -303,11 +305,12 @@ fn parallel_preparation_preserves_order_ties_and_send_only() {
             Order::DescendingStrict
         ));
         assert_eq!(
-            prepare_parallel::<true, _, _>(
+            prepare_parallel::<true, _, _, _>(
                 &mut strict_desc,
                 u128::from(u64::MAX),
                 &mut ext,
                 tile_len,
+                &mut (),
             ),
             None
         );
@@ -334,11 +337,12 @@ fn parallel_preparation_preserves_order_ties_and_send_only() {
             Order::DescendingTies
         ));
         assert_eq!(
-            prepare_parallel::<true, _, _>(
+            prepare_parallel::<true, _, _, _>(
                 &mut seam_tie,
                 u128::from(u64::MAX),
                 &mut ext,
                 tile_len,
+                &mut (),
             ),
             None
         );
@@ -359,11 +363,12 @@ fn parallel_preparation_preserves_order_ties_and_send_only() {
         let mut flat_asc = mk(&|i| u64::from(i >= 50));
         assert!(sample_order_pairs(&flat_asc, &mut ext) == Some(Order::Flat));
         assert_eq!(
-            prepare_parallel::<true, _, _>(
+            prepare_parallel::<true, _, _, _>(
                 &mut flat_asc,
                 u128::from(u64::MAX),
                 &mut ext,
                 tile_len,
+                &mut (),
             ),
             None
         );
@@ -372,11 +377,12 @@ fn parallel_preparation_preserves_order_ties_and_send_only() {
         let mut flat_desc = mk(&|i| u64::from(i < 50));
         assert!(sample_order_pairs(&flat_desc, &mut ext) == Some(Order::Flat));
         assert_eq!(
-            prepare_parallel::<true, _, _>(
+            prepare_parallel::<true, _, _, _>(
                 &mut flat_desc,
                 u128::from(u64::MAX),
                 &mut ext,
                 tile_len,
+                &mut (),
             ),
             None
         );
@@ -496,6 +502,104 @@ fn deferred_handoff_reuses_buffers_and_recovers() {
 
 #[test]
 #[cfg(not(miri))]
+fn ascending_join_bounds_peeling_keys_and_keeps_midpoint_ties_intact() {
+    struct ProbeState {
+        limit: AtomicUsize,
+    }
+
+    impl ProbeState {
+        fn classify(&self, record: usize) -> u64 {
+            let cur = self.limit.load(Ordering::Relaxed);
+            let limit = if cur == usize::MAX {
+                let init = record.saturating_mul(2).saturating_sub(1);
+                self.limit.store(init, Ordering::Relaxed);
+                init
+            } else {
+                cur
+            };
+            u64::from(record >= limit)
+        }
+    }
+
+    impl Clone for ProbeState {
+        fn clone(&self) -> Self {
+            Self {
+                limit: AtomicUsize::new(usize::MAX),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct RecordBand<'a>(&'a std::sync::Mutex<Vec<Range<usize>>>);
+
+    impl TieSink<usize> for RecordBand<'_> {
+        const ACTIVE: bool = true;
+        fn finish_band(&mut self, band: &mut [usize]) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(band[0]..band[band.len() - 1] + 1);
+        }
+    }
+
+    // Tiny 256 KiB worker stacks overflow if peeling keys cause linear join recursion,
+    // and stopping recursion after a bounded depth hands the unpeeled > len / 2 prefix
+    // to linear finishing rather than peeling all the way down to `chunk = 2`.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .stack_size(256 * 1024)
+        .build()
+        .unwrap();
+
+    let len = 65_536usize;
+    let mut peeling: Vec<usize> = (0..len).collect();
+    let sink_bands = std::sync::Mutex::new(Vec::new());
+    let state = ProbeState {
+        limit: AtomicUsize::new(usize::MAX),
+    };
+    let peel_ext = ByKey(move |record: &usize| state.classify(*record));
+    pool.install(|| {
+        finish_ascending_join(&mut peeling, 2, 4, &peel_ext, &RecordBand(&sink_bands));
+    });
+    let peeled_bands = sink_bands.into_inner().unwrap();
+    assert!(
+        peeled_bands.iter().any(|r| r.len() > len / 2),
+        "peeling keys kept recursing instead of falling back to linear scan: {peeled_bands:?}"
+    );
+    assert_eq!(peeling, (0..len).collect::<Vec<_>>());
+
+    let len = 32_768usize;
+    // Consistent ascending keys with a tie band crossing the midpoint (and another reaching the
+    // end) must deliver each multi-record tie band intact and once, even at budget = 1.
+    let key_of = |i: &usize| -> u64 {
+        if (10_000..22_000).contains(i) {
+            10_000
+        } else if *i >= 28_000 {
+            28_000
+        } else {
+            *i as u64
+        }
+    };
+    for budget in [1, 4] {
+        let mut consistent: Vec<usize> = (0..len).collect();
+        let bands = std::sync::Mutex::new(Vec::new());
+        pool.install(|| {
+            finish_ascending_join(
+                &mut consistent,
+                64,
+                budget,
+                &ByKey(key_of),
+                &RecordBand(&bands),
+            );
+        });
+        let mut got = bands.into_inner().unwrap();
+        got.sort_by_key(|r| r.start);
+        assert_eq!(got, vec![10_000..22_000, 28_000..len]);
+    }
+}
+
+#[test]
+#[cfg(not(miri))]
 fn deferred_parallel_children_sort_and_recover() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     let record_bytes = core::mem::size_of::<(u64, usize, &mut Cell<usize>)>();
@@ -528,13 +632,14 @@ fn deferred_parallel_children_sort_and_recover() {
                     row.0
                 });
                 let tile_len = tile_capacity::<(u64, usize, &mut Cell<usize>)>(TILE_BYTES);
-                if let Some(varying) = prepare_parallel::<true, _, _>(
+                if let Some(varying) = prepare_parallel::<true, _, _, _>(
                     &mut records,
                     u128::from(u64::MAX),
                     &mut ext,
                     tile_len,
+                    &mut (),
                 ) {
-                    Sorter(&mut Workspace::new(), &mut ext, tile_len).sort_root(
+                    Sorter(&mut Workspace::new(), &mut ext, tile_len, &mut ()).sort_root(
                         &mut records,
                         varying,
                         ALL,

@@ -198,6 +198,14 @@ where
 /// `0..values.len()` and enter in ascending source-index order; disjoint tie
 /// bands may run concurrently across Rayon's current pool.
 ///
+/// # Key, tie and panic contracts
+///
+/// Both `prefix` and `tie` implement `Fn + Sync`. To obtain a permutation of
+/// `0..values.len()`, `tie` must only permute the indices in the slice it
+/// receives without overwriting, duplicating or introducing other index values.
+/// If `prefix` or `tie` unwinds, all concurrent tasks join, the partial index
+/// output is discarded and `values` remains untouched.
+///
 /// # Examples
 ///
 /// ```

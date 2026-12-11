@@ -300,13 +300,13 @@ fn split_runs<T, K: Ord>(
     (bands, huge)
 }
 
-fn finish_ascending_join<T, E, S>(records: &mut [T], chunk: usize, ext: &E, ties: &S)
+fn finish_ascending_join<T, E, S>(records: &mut [T], chunk: usize, budget: usize, ext: &E, ties: &S)
 where
     T: Send,
     E: Extract<T> + Clone + Sync,
     S: TieSink<T> + Clone + Send + Sync,
 {
-    if records.len() <= chunk {
+    if records.len() <= chunk || budget == 0 {
         return finish_sorted_ties(records, &mut ext.clone(), &mut ties.clone());
     }
     let mut probe = ext.clone();
@@ -316,8 +316,8 @@ where
     if end < records.len() {
         let (left, right) = records.split_at_mut(end);
         rayon::join(
-            || finish_ascending_join(left, chunk, ext, ties),
-            || finish_ascending_join(right, chunk, ext, ties),
+            || finish_ascending_join(left, chunk, budget - 1, ext, ties),
+            || finish_ascending_join(right, chunk, budget - 1, ext, ties),
         );
         return;
     }
@@ -327,7 +327,7 @@ where
     }
     let (left, right) = records.split_at_mut(start);
     rayon::join(
-        || finish_ascending_join(left, chunk, ext, ties),
+        || finish_ascending_join(left, chunk, budget - 1, ext, ties),
         || ties.clone().finish_equal(right),
     );
 }
@@ -346,7 +346,8 @@ where
         return finish_sorted_ties(records, &mut ext.clone(), ties);
     }
     let chunk = records.len().div_ceil(threads).max(2);
-    finish_ascending_join(records, chunk, ext, ties);
+    let budget = 2 * (threads.next_power_of_two().ilog2() as usize) + 2;
+    finish_ascending_join(records, chunk, budget, ext, ties);
 }
 
 fn prepare_parallel<const ROOT: bool, T, E, S>(

@@ -43,6 +43,35 @@ fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
     ac.len() * 8 + ar.iter().zip(br).take_while(|(x, y)| x == y).count()
 }
 
+trait ByteSource<T> {
+    fn bytes<'a>(&self, record: &'a T) -> &'a [u8];
+
+    #[inline(always)]
+    fn suffix<'a>(&self, record: &'a T, offset: usize) -> &'a [u8] {
+        self.bytes(record).get(offset..).unwrap_or(&[])
+    }
+}
+
+struct MutKey<'c, F>(&'c RefCell<F>);
+
+impl<T, F: FnMut(&T) -> &[u8]> ByteSource<T> for MutKey<'_, F> {
+    #[inline(always)]
+    fn bytes<'a>(&self, record: &'a T) -> &'a [u8] {
+        (*self.0.borrow_mut())(record)
+    }
+}
+
+#[cfg(feature = "rayon")]
+struct SharedKey<'f, F>(&'f F);
+
+#[cfg(feature = "rayon")]
+impl<T, F: Fn(&T) -> &[u8] + Sync> ByteSource<T> for SharedKey<'_, F> {
+    #[inline(always)]
+    fn bytes<'a>(&self, record: &'a T) -> &'a [u8] {
+        (self.0)(record)
+    }
+}
+
 trait ByteBackend<Item> {
     fn bytes<'a>(&'a self, item: &'a Item) -> &'a [u8];
     fn is_sorted_from(&self, slice: &[Item], offset: usize) -> bool;
@@ -54,81 +83,19 @@ trait ByteBackend<Item> {
     }
 }
 
-struct RecordBytes<'c, F>(&'c RefCell<F>);
+struct RecordView<S>(S);
 
-impl<T, F: FnMut(&T) -> &[u8]> ByteBackend<T> for RecordBytes<'_, F> {
+impl<T, S: ByteSource<T>> ByteBackend<T> for RecordView<S> {
     #[inline(always)]
     fn bytes<'a>(&'a self, item: &'a T) -> &'a [u8] {
-        (*self.0.borrow_mut())(item)
+        self.0.bytes(item)
     }
 
     #[inline]
     fn is_sorted_from(&self, slice: &[T], offset: usize) -> bool {
-        let f = &mut *self.0.borrow_mut();
         slice
             .windows(2)
-            .all(|w| f(&w[0]).get(offset..).unwrap_or(&[]) <= f(&w[1]).get(offset..).unwrap_or(&[]))
-    }
-
-    #[inline]
-    fn finish_leaf(&self, band: &mut [T], next_offset: usize) {
-        if self.is_sorted_from(band, next_offset) {
-            return;
-        }
-        let f = &mut *self.0.borrow_mut();
-        band.sort_by(|a, b| {
-            let ka = f(a).get(next_offset..).unwrap_or(&[]);
-            let kb = f(b).get(next_offset..).unwrap_or(&[]);
-            ka.cmp(kb)
-        });
-    }
-}
-
-struct IndexBytes<'v, 'c, T, F>(&'v [T], &'c RefCell<F>);
-
-impl<T, F: FnMut(&T) -> &[u8]> ByteBackend<usize> for IndexBytes<'_, '_, T, F> {
-    #[inline(always)]
-    fn bytes<'a>(&'a self, &idx: &'a usize) -> &'a [u8] {
-        (*self.1.borrow_mut())(&self.0[idx])
-    }
-
-    #[inline]
-    fn is_sorted_from(&self, slice: &[usize], offset: usize) -> bool {
-        let f = &mut *self.1.borrow_mut();
-        slice.windows(2).all(|w| {
-            let ka = f(&self.0[w[0]]).get(offset..).unwrap_or(&[]);
-            let kb = f(&self.0[w[1]]).get(offset..).unwrap_or(&[]);
-            (ka, w[0]) <= (kb, w[1])
-        })
-    }
-
-    #[inline]
-    fn finish_leaf(&self, band: &mut [usize], next_offset: usize) {
-        let f = &mut *self.1.borrow_mut();
-        band.sort_unstable_by(|&a, &b| {
-            let ka = f(&self.0[a]).get(next_offset..).unwrap_or(&[]);
-            let kb = f(&self.0[b]).get(next_offset..).unwrap_or(&[]);
-            ka.cmp(kb).then_with(|| a.cmp(&b))
-        });
-    }
-}
-
-#[cfg(feature = "rayon")]
-struct ParRecordBytes<'f, F>(&'f F);
-
-#[cfg(feature = "rayon")]
-impl<T, F: Fn(&T) -> &[u8] + Sync> ByteBackend<T> for ParRecordBytes<'_, F> {
-    #[inline(always)]
-    fn bytes<'a>(&'a self, item: &'a T) -> &'a [u8] {
-        (self.0)(item)
-    }
-
-    #[inline]
-    fn is_sorted_from(&self, slice: &[T], offset: usize) -> bool {
-        slice.windows(2).all(|w| {
-            (self.0)(&w[0]).get(offset..).unwrap_or(&[])
-                <= (self.0)(&w[1]).get(offset..).unwrap_or(&[])
-        })
+            .all(|w| self.0.suffix(&w[0], offset) <= self.0.suffix(&w[1], offset))
     }
 
     #[inline]
@@ -137,38 +104,39 @@ impl<T, F: Fn(&T) -> &[u8] + Sync> ByteBackend<T> for ParRecordBytes<'_, F> {
             return;
         }
         band.sort_by(|a, b| {
-            let ka = (self.0)(a).get(next_offset..).unwrap_or(&[]);
-            let kb = (self.0)(b).get(next_offset..).unwrap_or(&[]);
-            ka.cmp(kb)
+            self.0
+                .suffix(a, next_offset)
+                .cmp(self.0.suffix(b, next_offset))
         });
     }
 }
 
-#[cfg(feature = "rayon")]
-struct ParIndexBytes<'v, 'f, T, F>(&'v [T], &'f F);
+struct IndexView<'v, T, S>(&'v [T], S);
 
-#[cfg(feature = "rayon")]
-impl<T: Sync, F: Fn(&T) -> &[u8] + Sync> ByteBackend<usize> for ParIndexBytes<'_, '_, T, F> {
+impl<T, S: ByteSource<T>> ByteBackend<usize> for IndexView<'_, T, S> {
     #[inline(always)]
     fn bytes<'a>(&'a self, &idx: &'a usize) -> &'a [u8] {
-        (self.1)(&self.0[idx])
+        self.1.bytes(&self.0[idx])
     }
 
     #[inline]
     fn is_sorted_from(&self, slice: &[usize], offset: usize) -> bool {
         slice.windows(2).all(|w| {
-            let ka = (self.1)(&self.0[w[0]]).get(offset..).unwrap_or(&[]);
-            let kb = (self.1)(&self.0[w[1]]).get(offset..).unwrap_or(&[]);
-            (ka, w[0]) <= (kb, w[1])
+            (self.1.suffix(&self.0[w[0]], offset), w[0])
+                <= (self.1.suffix(&self.0[w[1]], offset), w[1])
         })
     }
 
     #[inline]
     fn finish_leaf(&self, band: &mut [usize], next_offset: usize) {
+        if self.is_sorted_from(band, next_offset) {
+            return;
+        }
         band.sort_unstable_by(|&a, &b| {
-            let ka = (self.1)(&self.0[a]).get(next_offset..).unwrap_or(&[]);
-            let kb = (self.1)(&self.0[b]).get(next_offset..).unwrap_or(&[]);
-            ka.cmp(kb).then_with(|| a.cmp(&b))
+            self.1
+                .suffix(&self.0[a], next_offset)
+                .cmp(self.1.suffix(&self.0[b], next_offset))
+                .then_with(|| a.cmp(&b))
         });
     }
 }
@@ -374,7 +342,7 @@ pub fn sort_bytes<T: AsRef<[u8]>>(values: &mut [T]) {
 /// let ordered: Vec<(&str, u32)> = entries.iter().map(|e| (e.path.as_str(), e.line)).collect();
 /// assert_eq!(ordered, [("/var/log/a", 1), ("/var/log/b", 2), ("/var/log/b", 9)]);
 /// ```
-pub fn sort_by_bytes<T, F>(values: &mut [T], mut key: F)
+pub fn sort_by_bytes<T, F>(values: &mut [T], key: F)
 where
     F: FnMut(&T) -> &[u8],
 {
@@ -382,14 +350,11 @@ where
     if len < 2 {
         return;
     }
-    if size_of::<T>() == 0 {
-        if !values.windows(2).all(|w| key(&w[0]) <= key(&w[1])) {
-            values.sort_by(|a, b| key(a).cmp(key(b)));
-        }
-        return;
-    }
     let cell = RefCell::new(key);
-    let backend = RecordBytes(&cell);
+    let backend = RecordView(MutKey(&cell));
+    if size_of::<T>() == 0 {
+        return backend.finish_leaf(values, 0);
+    }
     super::sort_by_prefix(
         values,
         |r| backend.prefix(r, 0),
@@ -434,10 +399,10 @@ where
         return (0..len).collect();
     }
     let cell = RefCell::new(key);
-    let backend = IndexBytes(values, &cell);
+    let backend = IndexView(values, MutKey(&cell));
     super::argsort_by_prefix(
         values,
-        |r| byte_prefix((*cell.borrow_mut())(r), 0),
+        |r| byte_prefix(backend.1.bytes(r), 0),
         |band| continue_serial(band, 0, len, 0, &backend),
     )
 }
@@ -483,13 +448,10 @@ where
     if len < 2 {
         return;
     }
+    let backend = RecordView(SharedKey(&key));
     if size_of::<T>() == 0 {
-        if !values.windows(2).all(|w| key(&w[0]) <= key(&w[1])) {
-            values.sort_by(|a, b| key(a).cmp(key(b)));
-        }
-        return;
+        return backend.finish_leaf(values, 0);
     }
-    let backend = ParRecordBytes(&key);
     super::parallel::par_sort_by_prefix(
         values,
         |r| backend.prefix(r, 0),
@@ -538,10 +500,10 @@ where
     if len < 2 {
         return (0..len).collect();
     }
-    let backend = ParIndexBytes(values, &key);
+    let backend = IndexView(values, SharedKey(&key));
     super::parallel::par_argsort_by_prefix(
         values,
-        |r| byte_prefix(key(r), 0),
+        |r| byte_prefix(backend.1.bytes(r), 0),
         |band| continue_parallel(band, 0, len, 0, &backend),
     )
 }

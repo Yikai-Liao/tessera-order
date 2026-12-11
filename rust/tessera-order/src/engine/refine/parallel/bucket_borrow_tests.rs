@@ -502,6 +502,106 @@ fn deferred_handoff_reuses_buffers_and_recovers() {
 
 #[test]
 #[cfg(not(miri))]
+fn ascending_join_bounds_peeling_keys_and_keeps_midpoint_ties_intact() {
+    struct ProbeState<'a> {
+        clones: &'a AtomicUsize,
+        limit: AtomicUsize,
+    }
+
+    impl ProbeState<'_> {
+        fn classify(&self, record: usize) -> u64 {
+            let cur = self.limit.load(Ordering::Relaxed);
+            let limit = if cur == usize::MAX {
+                let init = record.saturating_mul(2).saturating_sub(1);
+                self.limit.store(init, Ordering::Relaxed);
+                init
+            } else {
+                cur
+            };
+            u64::from(record >= limit)
+        }
+    }
+
+    impl Clone for ProbeState<'_> {
+        fn clone(&self) -> Self {
+            self.clones.fetch_add(1, Ordering::Relaxed);
+            Self {
+                clones: self.clones,
+                limit: AtomicUsize::new(usize::MAX),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct RecordBand<'a>(&'a std::sync::Mutex<Vec<Range<usize>>>);
+
+    impl TieSink<usize> for RecordBand<'_> {
+        const ACTIVE: bool = true;
+        fn finish_band(&mut self, band: &mut [usize]) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(band[0]..band[band.len() - 1] + 1);
+        }
+    }
+
+    // Tiny 256 KiB worker stacks fail immediately if peeling keys cause linear join recursion.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .stack_size(256 * 1024)
+        .build()
+        .unwrap();
+
+    let len = 32_768usize;
+    let mut peeling: Vec<usize> = (0..len).collect();
+    let clones = AtomicUsize::new(0);
+    let sink_bands = std::sync::Mutex::new(Vec::new());
+    let state = ProbeState {
+        clones: &clones,
+        limit: AtomicUsize::new(usize::MAX),
+    };
+    let peel_ext = ByKey(move |record: &usize| state.classify(*record));
+    pool.install(|| {
+        finish_ascending_join(&mut peeling, 2, 4, &peel_ext, &RecordBand(&sink_bands));
+    });
+    assert!(
+        clones.load(Ordering::Relaxed) <= 32,
+        "peeling keys caused unbounded join clones: {}",
+        clones.load(Ordering::Relaxed)
+    );
+    assert_eq!(peeling, (0..len).collect::<Vec<_>>());
+
+    // Consistent ascending keys with a tie band crossing the midpoint (and another reaching the
+    // end) must deliver each multi-record tie band intact and once, even at budget = 1.
+    let key_of = |i: &usize| -> u64 {
+        if (10_000..22_000).contains(i) {
+            10_000
+        } else if *i >= 28_000 {
+            28_000
+        } else {
+            *i as u64
+        }
+    };
+    for budget in [1, 4] {
+        let mut consistent: Vec<usize> = (0..len).collect();
+        let bands = std::sync::Mutex::new(Vec::new());
+        pool.install(|| {
+            finish_ascending_join(
+                &mut consistent,
+                64,
+                budget,
+                &ByKey(key_of),
+                &RecordBand(&bands),
+            );
+        });
+        let mut got = bands.into_inner().unwrap();
+        got.sort_by_key(|r| r.start);
+        assert_eq!(got, vec![10_000..22_000, 28_000..len]);
+    }
+}
+
+#[test]
+#[cfg(not(miri))]
 fn deferred_parallel_children_sort_and_recover() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     let record_bytes = core::mem::size_of::<(u64, usize, &mut Cell<usize>)>();

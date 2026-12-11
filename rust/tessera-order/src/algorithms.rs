@@ -148,6 +148,9 @@ where
 /// Indices passed to `tie` lie in `0..values.len()` and enter in ascending
 /// source-index order. Chain [`sort_by_key`], `sort_by_prefix` or
 /// [`slice::sort_by`] on `ties: &mut [usize]` to order remaining fields stably.
+/// To obtain a permutation of `0..values.len()`, `tie` must only permute the
+/// indices in the slice it receives without overwriting, duplicating or
+/// introducing other index values.
 ///
 /// # Panics
 ///

@@ -377,13 +377,15 @@ fn deep_caterpillar_byte_tries_switch_to_iterative_work_stack() {
 
 #[test]
 fn unwind_and_inconsistent_prefixes_preserve_non_copy_records() {
-    let len = if cfg!(miri) { 73 } else { 1_025 };
+    let len: usize = if cfg!(miri) { 135 } else { 1_025 };
+    let bucket0_len = len.div_ceil(2);
     let make_records = || -> Vec<(Box<usize>, Cell<u32>, Vec<u8>)> {
         (0..len)
             .map(|i| {
                 let mut b = vec![b'p'; 18];
-                b[0] = (i % 7) as u8;
-                b[17] = (len - i) as u8;
+                b[0] = (i % 2) as u8;
+                b[16] = ((i.wrapping_mul(73)) % 251) as u8;
+                b[17] = ((i.wrapping_mul(131)) % 251) as u8;
                 (Box::new(i), Cell::new(0), b)
             })
             .collect()
@@ -410,18 +412,59 @@ fn unwind_and_inconsistent_prefixes_preserve_non_copy_records() {
     assert!(recs.iter().any(|r| r.1.get() == 99));
     assert_intact(recs);
 
-    // 2. Panic inside `sort_by_bytes` key function mid-recursion preserves all records.
-    let mut recs = make_records();
-    let mut calls = 0usize;
-    let res = catch_unwind(AssertUnwindSafe(|| {
-        sort_by_bytes(&mut recs, |r| {
-            calls += 1;
-            assert!(calls != len + 17, "byte key unwind");
-            r.2.as_slice()
-        });
-    }));
-    assert!(res.is_err());
-    assert_intact(recs);
+    // 2. Panic inside `sort_by_bytes` suffix continuation (both during `plan_continuation`
+    //    and after child `tile::Scratch` Pass 1 has moved owned records out of `recs` into
+    //    scratch) cannot pass on a root-only unwind and never calls the extractor on recovery.
+    for panic_in_scratch in [false, true] {
+        let mut recs = make_records();
+        let start_addr = recs.as_ptr().addr();
+        let end_addr = start_addr + recs.len() * core::mem::size_of_val(&recs[0]);
+        let slice_addrs = start_addr..end_addr;
+        let mut zero_run = 0usize;
+        let mut awaiting_suffix = false;
+        let mut in_suffix = false;
+        let mut suffix_reads = 0usize;
+        let mut panicked = false;
+        let mut recovery_called = false;
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            sort_by_bytes(&mut recs, |r| {
+                if panicked || std::thread::panicking() {
+                    recovery_called = true;
+                }
+                if !in_suffix {
+                    if r.2[0] == 0 {
+                        if awaiting_suffix {
+                            in_suffix = true;
+                        } else {
+                            zero_run += 1;
+                        }
+                    } else {
+                        if zero_run >= bucket0_len {
+                            awaiting_suffix = true;
+                        }
+                        zero_run = 0;
+                    }
+                }
+                if in_suffix {
+                    suffix_reads += 1;
+                    let moved_to_scratch = !slice_addrs.contains(&core::ptr::from_ref(r).addr());
+                    if (!panic_in_scratch && suffix_reads == 2)
+                        || (panic_in_scratch && moved_to_scratch)
+                    {
+                        panicked = true;
+                        panic!("byte suffix key unwind");
+                    }
+                }
+                r.2.as_slice()
+            });
+        }));
+        let err = res.expect_err("expected panic during byte suffix continuation");
+        assert_eq!(err.downcast_ref::<&str>(), Some(&"byte suffix key unwind"));
+        assert!(in_suffix, "panic occurred before suffix continuation");
+        assert!(panicked, "intended suffix panic trigger did not fire");
+        assert!(!recovery_called, "recovery called extractor during unwind");
+        assert_intact(recs);
+    }
 
     // 3. Inconsistent / alternating long byte keys terminate and preserve all records & valid indices.
     static ALT_A: [u8; 256] = [0x11; 256];
@@ -485,7 +528,8 @@ fn unwind_and_inconsistent_prefixes_preserve_non_copy_records() {
                     // Each completed 80-record root bucket is lent exclusively to one Rayon task;
                     // after that task panics, any further extractor call on any of the 80 records
                     // in `bucket` (not only the panicking record) would come from unwind recovery.
-                    if panicked_bucket.load(Ordering::Acquire) == bucket {
+                    if std::thread::panicking() || panicked_bucket.load(Ordering::Acquire) == bucket
+                    {
                         recovery_called_extractor.store(true, Ordering::Release);
                     }
                     let all_classified = unique_seen.load(Ordering::Acquire) == par_len;

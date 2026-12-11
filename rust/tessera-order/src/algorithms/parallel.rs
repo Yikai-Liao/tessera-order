@@ -204,7 +204,9 @@ where
 /// `0..values.len()`, `tie` must only permute the indices in the slice it
 /// receives without overwriting, duplicating or introducing other index values.
 /// If `prefix` or `tie` unwinds, all concurrent tasks join, the partial index
-/// output is discarded and `values` remains untouched.
+/// output is discarded and the panic propagates. Source records are never
+/// moved, and changes made through interior mutability remain visible in
+/// `values`.
 ///
 /// # Examples
 ///

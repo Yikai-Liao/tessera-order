@@ -45,6 +45,9 @@ where
         || records.len().saturating_mul(size_of::<T>()) < MIN_PARALLEL_BYTES
         || rayon::current_num_threads() == 1
     {
+        if const { !S::ACTIVE } {
+            return super::sort(records, ext);
+        }
         return super::sort_with_ties::<T, E, S>(records, ext, ties);
     }
     let tile_len = tile_capacity::<T>(TILE_BYTES);
@@ -332,6 +335,7 @@ where
     );
 }
 
+#[inline(always)]
 fn finish_ascending_parallel<T, E, S>(records: &mut [T], ext: &E, ties: &mut S)
 where
     T: Send,

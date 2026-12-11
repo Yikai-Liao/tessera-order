@@ -155,7 +155,8 @@ where
 /// # Panics
 ///
 /// If `prefix` or `tie` unwinds, the partial index output is discarded and
-/// `values` remains untouched.
+/// the panic propagates. Source records are never moved, and changes made
+/// through interior mutability remain visible in `values`.
 ///
 /// # Examples
 ///

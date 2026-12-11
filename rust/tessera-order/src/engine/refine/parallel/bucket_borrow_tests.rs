@@ -503,13 +503,26 @@ fn deferred_handoff_reuses_buffers_and_recovers() {
 #[test]
 #[cfg(not(miri))]
 fn ascending_join_bounds_peeling_keys_and_keeps_midpoint_ties_intact() {
+    thread_local! {
+        static WORKER_BASE: Cell<usize> = const { Cell::new(0) };
+    }
+
     struct ProbeState<'a> {
-        clones: &'a AtomicUsize,
+        peak_stack: &'a AtomicUsize,
         limit: AtomicUsize,
     }
 
     impl ProbeState<'_> {
         fn classify(&self, record: usize) -> u64 {
+            let marker = 0usize;
+            let cur_sp = core::ptr::from_ref(&marker).addr();
+            WORKER_BASE.with(|b| {
+                let base = b.get();
+                if base != 0 {
+                    self.peak_stack
+                        .fetch_max(base.abs_diff(cur_sp), Ordering::Relaxed);
+                }
+            });
             let cur = self.limit.load(Ordering::Relaxed);
             let limit = if cur == usize::MAX {
                 let init = record.saturating_mul(2).saturating_sub(1);
@@ -524,9 +537,8 @@ fn ascending_join_bounds_peeling_keys_and_keeps_midpoint_ties_intact() {
 
     impl Clone for ProbeState<'_> {
         fn clone(&self) -> Self {
-            self.clones.fetch_add(1, Ordering::Relaxed);
             Self {
-                clones: self.clones,
+                peak_stack: self.peak_stack,
                 limit: AtomicUsize::new(usize::MAX),
             }
         }
@@ -551,26 +563,32 @@ fn ascending_join_bounds_peeling_keys_and_keeps_midpoint_ties_intact() {
         .stack_size(256 * 1024)
         .build()
         .unwrap();
+    pool.broadcast(|_| {
+        let anchor = 0usize;
+        WORKER_BASE.with(|b| b.set(core::ptr::from_ref(&anchor).addr()));
+    });
+
+    for len in [8_192usize, 65_536] {
+        let mut peeling: Vec<usize> = (0..len).collect();
+        let peak_stack = AtomicUsize::new(0);
+        let sink_bands = std::sync::Mutex::new(Vec::new());
+        let state = ProbeState {
+            peak_stack: &peak_stack,
+            limit: AtomicUsize::new(usize::MAX),
+        };
+        let peel_ext = ByKey(move |record: &usize| state.classify(*record));
+        pool.install(|| {
+            finish_ascending_join(&mut peeling, 2, 4, &peel_ext, &RecordBand(&sink_bands));
+        });
+        let used = peak_stack.load(Ordering::Relaxed);
+        assert!(
+            used < 64 * 1024,
+            "peeling keys grew worker stack usage to {used} bytes at len={len}"
+        );
+        assert_eq!(peeling, (0..len).collect::<Vec<_>>());
+    }
 
     let len = 32_768usize;
-    let mut peeling: Vec<usize> = (0..len).collect();
-    let clones = AtomicUsize::new(0);
-    let sink_bands = std::sync::Mutex::new(Vec::new());
-    let state = ProbeState {
-        clones: &clones,
-        limit: AtomicUsize::new(usize::MAX),
-    };
-    let peel_ext = ByKey(move |record: &usize| state.classify(*record));
-    pool.install(|| {
-        finish_ascending_join(&mut peeling, 2, 4, &peel_ext, &RecordBand(&sink_bands));
-    });
-    assert!(
-        clones.load(Ordering::Relaxed) <= 32,
-        "peeling keys caused unbounded join clones: {}",
-        clones.load(Ordering::Relaxed)
-    );
-    assert_eq!(peeling, (0..len).collect::<Vec<_>>());
-
     // Consistent ascending keys with a tie band crossing the midpoint (and another reaching the
     // end) must deliver each multi-record tie band intact and once, even at budget = 1.
     let key_of = |i: &usize| -> u64 {

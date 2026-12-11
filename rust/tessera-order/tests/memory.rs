@@ -7,10 +7,14 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tessera_order::{sort, sort_by_key};
+
+static POOL_GATE: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static ENABLED: Cell<bool> = const { Cell::new(false) };
+    static IS_POOL_WORKER: Cell<bool> = const { Cell::new(false) };
     static ALLOCS: Cell<usize> = const { Cell::new(0) };
     static BYTES: Cell<isize> = const { Cell::new(0) };
     static PEAK: Cell<isize> = const { Cell::new(0) };
@@ -20,7 +24,10 @@ struct Counting;
 static ALLOCATOR: Counting = Counting;
 
 fn record(bytes: isize, allocation: bool) {
-    if ENABLED.try_with(Cell::get).unwrap_or(false) {
+    if ENABLED.try_with(Cell::get).unwrap_or(false)
+        && (!IS_POOL_WORKER.try_with(Cell::get).unwrap_or(false)
+            || POOL_GATE.load(Ordering::Acquire))
+    {
         BYTES.with(|total| {
             let live = total.get() + bytes;
             total.set(live);
@@ -279,26 +286,25 @@ fn ordered_byte_inputs_do_not_allocate() {
 
     #[cfg(feature = "rayon")]
     {
+        use rayon::prelude::*;
+
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(2)
             .build()
             .unwrap();
-        pool.install(|| {});
-        pool.broadcast(|_| {});
+        let mut warm = [0u8; 64];
+        pool.install(|| warm.par_chunks_mut(1).for_each(|_| {}));
+        pool.broadcast(|_| {
+            IS_POOL_WORKER.with(|w| w.set(true));
+            ENABLED.with(|x| x.set(true));
+        });
 
         let measure_pool = |f: &mut (dyn FnMut() + Send)| -> usize {
-            pool.broadcast(|_| {
-                ALLOCS.with(|x| x.set(0));
-                ENABLED.with(|x| x.set(true));
-            });
+            pool.broadcast(|_| ALLOCS.with(|x| x.set(0)));
+            POOL_GATE.store(true, Ordering::Release);
             let (caller_allocs, _) = measure(|| pool.install(f));
-            let worker_allocs: usize = pool
-                .broadcast(|_| {
-                    ENABLED.with(|x| x.set(false));
-                    ALLOCS.with(Cell::get)
-                })
-                .into_iter()
-                .sum();
+            POOL_GATE.store(false, Ordering::Release);
+            let worker_allocs: usize = pool.broadcast(|_| ALLOCS.with(Cell::get)).into_iter().sum();
             caller_allocs + worker_allocs
         };
 

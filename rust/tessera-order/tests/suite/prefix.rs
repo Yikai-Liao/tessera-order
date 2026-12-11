@@ -412,6 +412,21 @@ fn unwind_and_inconsistent_prefixes_preserve_non_copy_records() {
     assert!(recs.iter().any(|r| r.1.get() == 99));
     assert_intact(recs);
 
+    let recs = make_records();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let _ = argsort_by_prefix(
+            &recs,
+            |r| r.2[0],
+            |ties| {
+                recs[ties[0]].1.set(77);
+                panic!("argsort tie unwind");
+            },
+        );
+    }));
+    assert!(res.is_err());
+    assert!(recs.iter().enumerate().all(|(i, r)| *r.0 == i));
+    assert!(recs.iter().any(|r| r.1.get() == 77));
+
     // 2. Panic inside `sort_by_bytes` suffix continuation (both during `plan_continuation`
     //    and after child `tile::Scratch` Pass 1 has moved owned records out of `recs` into
     //    scratch) cannot pass on a root-only unwind and never calls the extractor on recovery.

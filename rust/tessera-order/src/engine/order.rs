@@ -394,7 +394,7 @@ mod tests {
         ignore = "safe chunk-offset arithmetic adds no distinct ownership boundary"
     )]
     fn by_key_finds_earliest_inversion_across_chunk_and_tail_boundaries() {
-        for len in 0..=15usize {
+        for len in [0, 1, 2, 3, 4, 15, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40] {
             let asc: Vec<(u64, usize)> = (0..len).map(|i| (i as u64 / 2, i)).collect();
             assert_eq!(by_key(&asc, &mut ByKey(|r: &(u64, usize)| r.0)), None);
             for first in 0..len.saturating_sub(1) {

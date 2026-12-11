@@ -7,7 +7,7 @@ Many real inputs are already sorted, nearly sorted, reversed, constant or domina
 | sorted | order probe, one confirming scan | ~1 read pass, no allocation |
 | reversed | order probe, scan, stable reversal | ~2 passes, no allocation |
 | all keys equal | varying-bit scan | ~1 read pass, no allocation |
-| nearly sorted, or sorted prefix + O(√n) tail | budgeted insertion or ordered-prefix tail merge | linear in n plus inversions, or sort tail + bounded merge |
+| nearly sorted, or sorted prefix + O(√n) tail | budgeted insertion or ordered-prefix tail merge | linear in n plus inversions; or scan to first inversion, sort O(√n) suffix, and merge overlapping prefix in O(√n) scratch |
 | a few records out of place, or one dominant key | sparse source order | sorts only the exceptions; each run moves once |
 | one frequent key | equality partition | one partition; the equal band is done |
 | already grouped by the top bit | split at that bit | one scan, no record moves |

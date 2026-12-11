@@ -139,7 +139,7 @@ Every insertion pass, a budgeted probe or the finish of a tile or bucket, runs `
 
 | Pass | Implementation |
 |---|---|
-| Key function (`sort_by_key`) | Narrow records check four successive keys per scan step while retaining the earliest inversion; wide cache-line-spanning records scan one pair at a time |
+| Key function (`sort_by_key`) | Short slices and wide cache-line-spanning records scan one pair at a time; longer narrow-record slices check an initial scalar prefix of adjacent pairs before scanning four successive keys per step while retaining the earliest inversion |
 | Primitive direct keys, probe and finish | Vector scan, instruction set selected once per pass |
 | Primitive direct keys, directional and bit-variation scans | Four-vector scans in `portable_simd.rs` (`confirm_ascending`, `confirm_descending`, `confirm_equal`, `scan_varying_bits`, `first_inversion_slice`) |
 | `Reverse<K>` direct keys | Encoded-order vector load/store via bitwise complement of `K`'s encoding |

@@ -122,7 +122,7 @@ fn skipped_bands_receive_only_parent_classification() {
             );
             record.0
         });
-        Sorter(&mut Workspace::new(), &mut extractor, tile_len).execute_node(
+        Sorter(&mut Workspace::new(), &mut extractor, tile_len, &mut ()).execute_node(
             &mut records,
             u64::MAX as u128,
             NodePlan::Digit(Digit::new(63, 1)),
@@ -162,7 +162,7 @@ fn equality_band_satisfies_rank_without_analysis() {
         );
         record.0
     });
-    Sorter(&mut Workspace::new(), &mut extractor, 2).execute_node(
+    Sorter(&mut Workspace::new(), &mut extractor, 2, &mut ()).execute_node(
         &mut records,
         u64::MAX as u128,
         NodePlan::Equal(equal),
@@ -196,7 +196,7 @@ fn rotated_runs_project_post_rotation_coordinates() {
             );
             record.0
         });
-        Sorter(&mut Workspace::new(), &mut extractor, 2).execute_node(
+        Sorter(&mut Workspace::new(), &mut extractor, 2, &mut ()).execute_node(
             &mut records,
             u64::MAX as u128,
             NodePlan::Runs {
@@ -244,7 +244,7 @@ fn partial_child_failure_restores_records_and_releases_workspace() {
                     }
                     record.value.0
                 });
-                Sorter(&mut workspace, &mut extractor, tile_len).execute_node(
+                Sorter(&mut workspace, &mut extractor, tile_len, &mut ()).execute_node(
                     &mut records,
                     u64::MAX as u128,
                     NodePlan::Digit(Digit::new(63, 1)),
@@ -264,6 +264,7 @@ fn partial_child_failure_restores_records_and_releases_workspace() {
                 &mut workspace,
                 &mut ByKey(|record: &Tracked<(u64, Cell<bool>)>| record.value.0),
                 tile_len,
+                &mut (),
             )
             .sort_child(&mut records, u64::MAX as u128, ALL);
             assert_eq!(

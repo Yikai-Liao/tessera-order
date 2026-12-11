@@ -253,3 +253,94 @@ fn large_inputs_scale_within_sqrt_n_auxiliary_memory_bound() {
         "expected O(sqrt(n)) peak growth across 1M..16M, got {peaks:?}"
     );
 }
+
+#[test]
+fn ordered_byte_inputs_do_not_allocate() {
+    // Deep shared-prefix staircase (> 16 passes, > 64-entry deepest band) in sorted order:
+    // traverses all recursive levels into `run_work_stack` without allocating.
+    let mut deep_sorted: Vec<Vec<u8>> = Vec::new();
+    for level in 1..=20usize {
+        let mut s = vec![b'm'; level * 16];
+        s.push(b'0');
+        deep_sorted.push(s);
+    }
+    for tail in 0..80u8 {
+        let mut s = vec![b'm'; 21 * 16];
+        s.extend_from_slice(&[b'a' + (tail / 26), b'a' + (tail % 26)]);
+        deep_sorted.push(s);
+    }
+    assert!(deep_sorted.is_sorted());
+    let snapshot = deep_sorted.clone();
+    assert_eq!(
+        measure(|| tessera_order::sort_bytes(&mut deep_sorted)),
+        (0, 0)
+    );
+    assert_eq!(deep_sorted, snapshot);
+
+    #[cfg(feature = "rayon")]
+    {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {});
+        pool.broadcast(|_| {});
+
+        let measure_pool = |f: &mut (dyn FnMut() + Send)| -> usize {
+            pool.broadcast(|_| {
+                ALLOCS.with(|x| x.set(0));
+                ENABLED.with(|x| x.set(true));
+            });
+            let (caller_allocs, _) = measure(|| pool.install(f));
+            let worker_allocs: usize = pool
+                .broadcast(|_| {
+                    ENABLED.with(|x| x.set(false));
+                    ALLOCS.with(Cell::get)
+                })
+                .into_iter()
+                .sum();
+            caller_allocs + worker_allocs
+        };
+
+        // 65,536 * 32 B = 2 MiB (> 1 MiB parallel cutoff), distinct prefixes, already ascending.
+        let mut distinct: Vec<[u8; 32]> = (0..65_536u64)
+            .map(|i| {
+                let mut b = [0u8; 32];
+                b[..8].copy_from_slice(&i.to_be_bytes());
+                b
+            })
+            .collect();
+        assert_eq!(
+            measure_pool(&mut || tessera_order::par_sort_bytes(&mut distinct)),
+            0
+        );
+
+        // 65,536 * 32 B = 2 MiB, ascending 16-byte prefix ties that are already ordered in tails.
+        let mut shared_sorted: Vec<[u8; 32]> = (0..65_536u64)
+            .map(|i| {
+                let mut b = [b'p'; 32];
+                b[..8].copy_from_slice(&(i / 32).to_be_bytes());
+                b[24..32].copy_from_slice(&(i % 32).to_be_bytes());
+                b
+            })
+            .collect();
+        assert_eq!(
+            measure_pool(&mut || tessera_order::par_sort_bytes(&mut shared_sorted)),
+            0
+        );
+
+        // Genuine unsorted ties inside ascending 16-byte prefixes still finish stably.
+        let mut with_ties: Vec<(usize, [u8; 32])> = (0..65_536usize)
+            .map(|i| {
+                let mut b = [b'p'; 32];
+                b[..8].copy_from_slice(&((i / 8) as u64).to_be_bytes());
+                b[31] = (7 - (i % 8)) as u8 & !1;
+                (i, b)
+            })
+            .collect();
+        let mut expected = with_ties.clone();
+        expected.sort_by_key(|a| a.1);
+        pool.install(|| tessera_order::par_sort_by_bytes(&mut with_ties, |r| &r.1));
+        assert_eq!(with_ties, expected);
+    }
+}

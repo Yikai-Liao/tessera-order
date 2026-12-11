@@ -9,18 +9,49 @@ use rayon::prelude::*;
 const MIN_PARALLEL_BYTES: usize = 1 << 20;
 const MIN_TASK_BYTES: usize = 256 * 1024;
 
-pub(crate) fn sort<T: Send, E: Extract<T> + Clone + Send + Sync>(records: &mut [T], mut ext: E) {
-    if records.len() < 2 || size_of::<T>() == 0 {
+pub(crate) struct ParTie<'a, F>(pub(crate) &'a F);
+
+impl<F> Clone for ParTie<'_, F> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<F> Copy for ParTie<'_, F> {}
+
+impl<T, F: Fn(&mut [T]) + Sync> TieSink<T> for ParTie<'_, F> {
+    const ACTIVE: bool = true;
+    #[inline]
+    fn finish_band(&mut self, band: &mut [T]) {
+        (self.0)(band);
+    }
+}
+
+pub(crate) fn sort<T: Send, E: Extract<T> + Clone + Send + Sync>(records: &mut [T], ext: E) {
+    sort_with_ties(records, ext, ());
+}
+
+pub(crate) fn sort_with_ties<T, E, S>(records: &mut [T], mut ext: E, mut ties: S)
+where
+    T: Send,
+    E: Extract<T> + Clone + Send + Sync,
+    S: TieSink<T> + Clone + Send + Sync,
+{
+    if records.len() < 2 {
         return;
     }
-    if records.len().saturating_mul(size_of::<T>()) < MIN_PARALLEL_BYTES
+    if size_of::<T>() == 0
+        || records.len().saturating_mul(size_of::<T>()) < MIN_PARALLEL_BYTES
         || rayon::current_num_threads() == 1
     {
-        return super::sort::<T, E>(records, ext);
+        return super::sort_with_ties::<T, E, S>(records, ext, ties);
     }
     let tile_len = tile_capacity::<T>(TILE_BYTES);
-    if let Some(v) = prepare_parallel::<true, _, _>(records, E::KEY_MASK, &mut ext, tile_len) {
-        run_narrowed!(ext, v, tile_len, sort_root(records, ALL));
+    if let Some(v) =
+        prepare_parallel::<true, _, _, _>(records, E::KEY_MASK, &mut ext, tile_len, &mut ties)
+    {
+        run_narrowed!(ext, &mut ties, v, tile_len, sort_root(records, ALL));
     }
 }
 
@@ -38,15 +69,24 @@ macro_rules! par_waves {
 
 pub(crate) fn argsort<T: Sync, E: Extract<T> + Clone + Send + Sync>(
     values: &[T],
-    mut ext: E,
+    ext: E,
 ) -> Vec<usize> {
+    argsort_with_ties(values, ext, ())
+}
+
+pub(crate) fn argsort_with_ties<T, E, S>(values: &[T], mut ext: E, mut ties: S) -> Vec<usize>
+where
+    T: Sync,
+    E: Extract<T> + Clone + Send + Sync,
+    S: TieSink<usize> + Clone + Send + Sync,
+{
     let (tile_len, len) = (tile_capacity::<usize>(TILE_BYTES), values.len());
     assert!(len <= isize::MAX as usize / size_of::<usize>());
     if len < 4 * tile_len
         || len.saturating_mul(size_of::<T>().max(size_of::<usize>())) < MIN_PARALLEL_BYTES
         || rayon::current_num_threads() == 1
     {
-        return super::argsort(values, ext);
+        return super::argsort_with_ties(values, ext, ties);
     }
     let leaf = (MIN_TASK_BYTES / size_of::<T>().max(1)).max(2);
     let confirm_ro = |e: &mut E| {
@@ -62,14 +102,18 @@ pub(crate) fn argsort<T: Sync, E: Extract<T> + Clone + Send + Sync>(
         let (head, mut rest) = values.split_at(64.min(len));
         varying = par_waves!(head, rest, T, E::KEY_MASK, ext, split_at, par_chunks).0;
         if varying == 0 {
-            ord = Order::Ascending;
+            ord = Order::Equal;
         } else if ord == Order::Flat {
             ord = confirm_ro(&mut ext);
         }
     }
     if ord <= Order::DescendingTies {
         let mut out: Vec<usize> = (0..len).into_par_iter().collect();
-        finish_ordered(&mut out, ord, &mut Indexed(values, ext));
+        if ord == Order::Ascending {
+            finish_ascending_parallel(&mut out, &Indexed(values, ext), &mut ties);
+        } else {
+            finish_ordered(&mut out, ord, &mut Indexed(values, ext), &mut ties);
+        }
         return out;
     }
     let p = Prefix::new(len, varying, true);
@@ -79,35 +123,37 @@ pub(crate) fn argsort<T: Sync, E: Extract<T> + Clone + Send + Sync>(
         .enumerate()
         .map_init(|| ext.clone(), |e, (i, r)| p.pack(e.key(r).to_u128(), i))
         .collect();
-    Sorter(&mut Workspace::new(), &mut PrefixWords(p.bits), tile_len)
-        .sort_root(&mut words, p.top, ALL);
-    if p.rem == 0 {
+    Sorter(
+        &mut Workspace::new(),
+        &mut PrefixWords(p.bits),
+        tile_len,
+        &mut (),
+    )
+    .sort_root(&mut words, p.top, ALL);
+    if const { !S::ACTIVE } && p.rem == 0 {
         words.par_iter_mut().for_each(|w| *w &= mask);
         return words;
     }
     let chunk = len.div_ceil(rayon::current_num_threads()).max(1);
-    let (mut bands, mut huge, mut rest) = (Vec::new(), Vec::new(), words.as_mut_slice());
-    while rest.len() > chunk {
-        let pref = rest[chunk - 1] >> p.bits;
-        let end = chunk + rest[chunk..].partition_point(|w| *w >> p.bits == pref);
-        let start = rest[..chunk].partition_point(|w| *w >> p.bits < pref);
-        let (head, tail) = rest.split_at_mut(end);
-        let (before, tie) = head.split_at_mut(if end - start >= chunk { start } else { end });
-        bands.push(before);
-        if !tie.is_empty() {
-            huge.push(tie);
-        }
-        rest = tail;
-    }
-    bands.push(rest);
+    let (bands, huge) = split_runs(words.as_mut_slice(), chunk, |w| *w >> p.bits);
     let idx = Indexed(values, ext);
     bands.into_par_iter().for_each_init(
-        || (Workspace::new(), idx.clone()),
-        |(ws, e), band| Sorter(ws, e, tile_len).refine_ties(band, p.bits, p.rem),
+        || (Workspace::new(), idx.clone(), ties.clone()),
+        |(ws, e, t), band| Sorter(ws, e, tile_len, t).refine_ties(band, p.bits, p.rem),
     );
+    if p.rem == 0 {
+        huge.into_par_iter().for_each_init(
+            || ties.clone(),
+            |t, ties_band| {
+                ties_band.par_iter_mut().for_each(|w| *w &= mask);
+                t.finish_equal(ties_band);
+            },
+        );
+        return words;
+    }
     let (mut ws, mut e) = (Workspace::new(), idx);
-    for ties in huge {
-        let (head, mut tail) = ties.split_at_mut(64.min(ties.len()));
+    for ties_band in huge {
+        let (head, mut tail) = ties_band.split_at_mut(64.min(ties_band.len()));
         head.iter_mut().for_each(|w| *w &= mask);
         let clear = |c: &mut [usize]| c.iter_mut().for_each(|x| *x &= mask);
         let (sub, done) = par_waves!(
@@ -120,11 +166,13 @@ pub(crate) fn argsort<T: Sync, E: Extract<T> + Clone + Send + Sync>(
             par_chunks_mut,
             clear
         );
-        if done < ties.len() {
-            ties[done..].par_iter_mut().for_each(|w| *w &= mask);
+        if done < ties_band.len() {
+            ties_band[done..].par_iter_mut().for_each(|w| *w &= mask);
         }
         if sub != 0 {
-            Sorter(&mut ws, &mut e, tile_len).sort_root(ties, sub, ALL);
+            Sorter(&mut ws, &mut e, tile_len, &mut ties).sort_root(ties_band, sub, ALL);
+        } else {
+            ties.finish_equal(ties_band);
         }
     }
     words
@@ -226,20 +274,103 @@ fn reverse_pair<T: Send>(a: &mut [T], b: &mut [T], leaf: usize) {
     }
 }
 
-fn prepare_parallel<const ROOT: bool, T: Send, E: Extract<T> + Clone + Send + Sync>(
+fn split_runs<T, K: Ord>(
+    mut rest: &mut [T],
+    chunk: usize,
+    mut key: impl FnMut(&T) -> K,
+) -> (Vec<&mut [T]>, Vec<&mut [T]>) {
+    let (mut bands, mut huge) = (Vec::new(), Vec::new());
+    while rest.len() > chunk {
+        let pref = key(&rest[chunk - 1]);
+        let end = chunk + rest[chunk..].partition_point(|x| key(x) == pref);
+        let start = rest[..chunk].partition_point(|x| key(x) < pref);
+        let (head, tail) = rest.split_at_mut(end);
+        let (before, tie) = head.split_at_mut(if end - start >= chunk { start } else { end });
+        if !before.is_empty() {
+            bands.push(before);
+        }
+        if !tie.is_empty() {
+            huge.push(tie);
+        }
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        bands.push(rest);
+    }
+    (bands, huge)
+}
+
+fn finish_ascending_join<T, E, S>(records: &mut [T], chunk: usize, ext: &E, ties: &S)
+where
+    T: Send,
+    E: Extract<T> + Clone + Sync,
+    S: TieSink<T> + Clone + Send + Sync,
+{
+    if records.len() <= chunk {
+        return finish_sorted_ties(records, &mut ext.clone(), &mut ties.clone());
+    }
+    let mut probe = ext.clone();
+    let mid = records.len() / 2;
+    let pref = probe.key(&records[mid]);
+    let end = mid + 1 + records[mid + 1..].partition_point(|x| probe.key(x) == pref);
+    if end < records.len() {
+        let (left, right) = records.split_at_mut(end);
+        rayon::join(
+            || finish_ascending_join(left, chunk, ext, ties),
+            || finish_ascending_join(right, chunk, ext, ties),
+        );
+        return;
+    }
+    let start = records[..mid].partition_point(|x| probe.key(x) < pref);
+    if start == 0 {
+        return ties.clone().finish_equal(records);
+    }
+    let (left, right) = records.split_at_mut(start);
+    rayon::join(
+        || finish_ascending_join(left, chunk, ext, ties),
+        || ties.clone().finish_equal(right),
+    );
+}
+
+fn finish_ascending_parallel<T, E, S>(records: &mut [T], ext: &E, ties: &mut S)
+where
+    T: Send,
+    E: Extract<T> + Clone + Sync,
+    S: TieSink<T> + Clone + Send + Sync,
+{
+    if const { !S::ACTIVE } || records.len() < 2 {
+        return;
+    }
+    let threads = rayon::current_num_threads().max(1);
+    if threads == 1 || records.len() < 4 * tile_capacity::<T>(TILE_BYTES) {
+        return finish_sorted_ties(records, &mut ext.clone(), ties);
+    }
+    let chunk = records.len().div_ceil(threads).max(2);
+    finish_ascending_join(records, chunk, ext, ties);
+}
+
+fn prepare_parallel<const ROOT: bool, T, E, S>(
     records: &mut [T],
     cand: u128,
     ext: &mut E,
     tile_len: usize,
-) -> Option<u128> {
+    ties: &mut S,
+) -> Option<u128>
+where
+    T: Send,
+    E: Extract<T> + Clone + Send + Sync,
+    S: TieSink<T> + Clone + Send + Sync,
+{
     let mut ord =
         sample_order_pairs(records, ext).unwrap_or_else(|| confirm_order_parallel(records, ext));
     if ROOT && ord == Order::Unsorted && insertion_probe(records, ext, tile_len) {
+        finish_ascending_parallel(records, ext, ties);
         return None;
     }
     if ord >= Order::Flat {
         let (varying, _) = scan_varying_waves(records, cand, ext.clone());
         if varying == 0 {
+            ties.finish_equal(records);
             return None;
         }
         if ord == Order::Flat {
@@ -254,18 +385,26 @@ fn prepare_parallel<const ROOT: bool, T: Send, E: Extract<T> + Clone + Send + Sy
         let (left, right) = records.split_at_mut(half);
         let skip = right.len() - half;
         reverse_pair(left, &mut right[skip..], tile_len);
+    } else if ord == Order::Ascending {
+        finish_ascending_parallel(records, ext, ties);
     } else {
-        finish_ordered(records, ord, ext);
+        finish_ordered(records, ord, ext, ties);
     }
     None
 }
 
-impl<T: Send, E: Extract<T> + Clone + Send + Sync> Sorter<'_, T, E> {
+impl<T, E, S> Sorter<'_, T, E, S>
+where
+    T: Send,
+    E: Extract<T> + Clone + Send + Sync,
+    S: TieSink<T> + Clone + Send + Sync,
+{
     pub(super) fn sort_root(&mut self, records: &mut [T], varying: u128, req: usize) {
         if records.len() < 4 * self.2 {
             return self.sort_node(records, varying, req);
         }
-        if (req == ALL || bit_len(varying) - varying.trailing_zeros() as usize <= SPLIT_BITS)
+        if const { !S::ACTIVE }
+            && (req == ALL || bit_len(varying) - varying.trailing_zeros() as usize <= SPLIT_BITS)
             && key::try_count_window::<T, E>(records, varying, true)
         {
             return;
@@ -292,22 +431,37 @@ impl<T: Send, E: Extract<T> + Clone + Send + Sync> Sorter<'_, T, E> {
         } else {
             usize::MAX
         };
-        let (pool, ext, tile_len) = (std::sync::Mutex::new(Vec::new()), &*self.1, self.2);
+        let (pool, ext, tile_len, ties_ref) = (
+            std::sync::Mutex::new(Vec::new()),
+            &*self.1,
+            self.2,
+            self.3.clone(),
+        );
         let lock = || pool.lock().unwrap_or_else(|e| e.into_inner());
         let visit = |bucket: usize, range: Range<usize>, child: &mut [T]| {
-            if split.1 == 0 || split.2 == Some(bucket) || child.len() > defer {
+            if child.len() < 2 || child.len() > defer {
                 return;
             }
             let Some(sub) = project(req, range) else {
                 return;
             };
+            let mut local_ties = ties_ref.clone();
+            if split.1 == 0 || split.2 == Some(bucket) {
+                return local_ties.finish_equal(child);
+            }
             let mut key = ext.clone();
-            let Some(v) = prepare_slice::<false, _, _>(child, split.1, &mut key, tile_len) else {
+            let Some(v) = prepare_slice::<false, _, _, _>(
+                child,
+                split.1,
+                &mut key,
+                tile_len,
+                &mut local_ties,
+            ) else {
                 return;
             };
             let mut ws = lock().pop().unwrap_or_else(Workspace::new);
             let cap = tile::finishing_capacity::<T>(child.len(), v, tile_len);
-            Sorter(&mut ws, &mut key, cap).sort_node(child, v, sub);
+            Sorter(&mut ws, &mut key, cap, &mut local_ties).sort_node(child, v, sub);
             lock().push(ws);
         };
         let (e, blk) = (self.1.clone(), &mut self.0.block);
@@ -326,11 +480,14 @@ impl<T: Send, E: Extract<T> + Clone + Send + Sync> Sorter<'_, T, E> {
         for (b, &end) in ends.iter().enumerate() {
             let band = core::mem::replace(&mut start, end)..end;
             if band.len() > defer
-                && split.2 != Some(b)
                 && let Some(sub) = project(req, band.clone())
             {
                 let sl = &mut records[band];
-                if let Some(v) = prepare_parallel::<false, _, _>(sl, split.1, self.1, self.2) {
+                if split.1 == 0 || split.2 == Some(b) {
+                    self.3.finish_equal(sl);
+                } else if let Some(v) =
+                    prepare_parallel::<false, _, _, _>(sl, split.1, self.1, self.2, self.3)
+                {
                     self.sort_root(sl, v, sub);
                 }
             }

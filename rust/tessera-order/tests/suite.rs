@@ -8,5 +8,6 @@ mod suite {
     mod conformance;
     #[cfg(feature = "rayon")]
     mod parallel;
+    mod prefix;
     mod recovery;
 }

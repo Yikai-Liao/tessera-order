@@ -1,6 +1,6 @@
 # 7. Beyond sorting
 
-Argsort, selection and cached-key sorting each ask for less than a sorted slice. They run on the same engine and skip exactly the work their answer does not need.
+Argsort, selection, cached-key sorting and prefix-tie continuation each ask for a different view of the order. They run on the same engine and skip the work their answer does not need.
 
 ## Argsort
 
@@ -43,3 +43,15 @@ With one dominant key, a rank inside the dominant key's band needs only that pos
 - **Otherwise:** argsort the cached keys, with the packing above, and release them. Then move the records along the permutation: run by run if the order was sparse, otherwise by following its cycles, in linear time.
 
 The cache costs one key per record, the same O(n) as the standard library's cached-key sort.
+
+## Prefix ties and byte slices
+
+**Problem.** Wide composite keys (> 128 bits) and variable-length byte or UTF-8 string slices do not fit into a single fixed-width `RadixKey`, yet a leading prefix already separates most records.
+
+**Idea: finish only equal-prefix bands, 15 bytes plus a clamped length at a time.** `sort_by_prefix` and `argsort_by_prefix` sort once by a fixed-width prefix key and pass each contiguous equal-prefix run of length at least two — already in stable input or ascending source-index order — to a tie callback. Fixed-width calls specialize that sink to `()`, adding no branches to ordinary sorts. On already ascending inputs in Rayon, recursive binary splitting at key boundaries (`rayon::join`) finishes any tie bands across workers without allocating a band vector.
+
+`sort_bytes`, `sort_by_bytes`, `argsort_bytes` and `argsort_by_bytes` layer one shared continuation planner over prefix sorting:
+
+- **15-byte + clamped-length `u128` prefix.** At byte `offset`, each pass packs up to 15 payload bytes in big-endian order into bits `8..128` and stores `min(tail.len(), 16)` in bits `0..8`. Two tails of length at most 15 produce equal `u128` prefixes if and only if every remaining byte and their lengths match, so short tie bands finish immediately without comparisons.
+- **Common-prefix skip and leaf cutoff.** When a tie band has tails of at least 16 bytes, bands up to 64 entries finish directly on the remaining tail bytes (or return without allocating if already ordered, and sort index bands in place with `(tail, index)` tie-breaking). Larger bands scan their longest shared common prefix in 8-byte word strides: if all tails are identical the band is done; otherwise the next pass jumps straight to the first differing byte offset.
+- **Bounded recursion with an O(√n) work stack.** After 16 recursive passes, any still-unresolved band of `m` entries checks whether it is already ordered and, if not, switches to an iterative work stack that fixes one leaf cutoff `max(64, ⌊√m⌋)` from `m` and applies that same cutoff to every descendant sub-band. Every queued range must exceed `√m` entries and pending ranges are pairwise disjoint within `m`, so the work stack holds at most O(√m) ≤ O(√n) ranges and keeps call-stack depth O(1).

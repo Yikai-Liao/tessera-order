@@ -5,11 +5,12 @@
 //! These entry points choose the extractor or build the operation's index or
 //! key buffer. Engine operations own their workspace and record recovery.
 
+pub(super) mod bytes;
 pub(super) mod cached;
 #[cfg(feature = "rayon")]
 pub(super) mod parallel;
 
-use crate::engine::{self, ByKey, Direct, RadixKey};
+use crate::engine::{self, ByKey, Direct, RadixKey, TieFn};
 use alloc::vec::Vec;
 
 /// Sorts keys in ascending order, keeping equal keys in input order.
@@ -84,6 +85,94 @@ where
     F: FnMut(&T) -> K,
 {
     engine::sort::<T, _>(values, ByKey(key));
+}
+
+/// Sorts records stably by a fixed-width prefix key, then invokes `tie` on
+/// each contiguous equal-prefix run of at least two records.
+///
+/// Records in every `tie` band are already in stable input order. `tie` is not
+/// called on singleton or empty groups, so unique prefixes finish in pure radix
+/// time without invoking `tie`. Chain `sort_by_prefix`, [`sort_by_key`] or
+/// [`crate::sort_by_bytes`] inside `tie` to sort arbitrarily wide multi-column
+/// schemas, or call [`slice::sort_by`] as a fallback comparator on rare ties.
+///
+/// # Key and tie functions
+///
+/// `prefix` follows the repeatability and inconsistent-key rules of
+/// [`sort_by_key`]. Under an inconsistent `prefix`, `tie` may receive arbitrary
+/// disjoint sub-slices of length at least two.
+///
+/// # Panics
+///
+/// If either `prefix` or `tie` unwinds, every original record remains in
+/// `values` exactly once (provided `tie` itself preserves slice elements on
+/// unwind, as Tessera and standard library slice sorts do).
+///
+/// # Memory
+///
+/// Uses the workspace of [`sort_by_key`], plus any workspace `tie` allocates
+/// for an equal-prefix band.
+///
+/// # Examples
+///
+/// ```
+/// let mut events = [
+///     (2u128, 30u64, "b"),
+///     (1, 40, "x"),
+///     (2, 10, "a"),
+///     (2, 30, "c"),
+/// ];
+/// tessera_order::sort_by_prefix(
+///     &mut events,
+///     |e| e.0,
+///     |ties| tessera_order::sort_by_key(ties, |e| e.1),
+/// );
+/// assert_eq!(
+///     events,
+///     [(1, 40, "x"), (2, 10, "a"), (2, 30, "b"), (2, 30, "c")]
+/// );
+/// ```
+pub fn sort_by_prefix<T, K, P, F>(values: &mut [T], prefix: P, tie: F)
+where
+    K: RadixKey,
+    P: FnMut(&T) -> K,
+    F: FnMut(&mut [T]),
+{
+    engine::sort_with_ties::<T, _, _>(values, ByKey(prefix), TieFn(tie));
+}
+
+/// Returns the indices that would sort `values` by a fixed-width prefix key,
+/// invoking `tie` on each contiguous equal-prefix index run of length at least
+/// two without moving `values`.
+///
+/// Indices passed to `tie` lie in `0..values.len()` and enter in ascending
+/// source-index order. Chain [`sort_by_key`], `sort_by_prefix` or
+/// [`slice::sort_by`] on `ties: &mut [usize]` to order remaining fields stably.
+///
+/// # Panics
+///
+/// If `prefix` or `tie` unwinds, the partial index output is discarded and
+/// `values` remains untouched.
+///
+/// # Examples
+///
+/// ```
+/// let events = [(2u128, 30u64), (1, 40), (2, 10), (2, 30)];
+/// let idx = tessera_order::argsort_by_prefix(
+///     &events,
+///     |e| e.0,
+///     |ties| tessera_order::sort_by_key(ties, |&i| events[i].1),
+/// );
+/// assert_eq!(idx, [1, 2, 0, 3]);
+/// ```
+#[must_use]
+pub fn argsort_by_prefix<T, K, P, F>(values: &[T], prefix: P, tie: F) -> Vec<usize>
+where
+    K: RadixKey,
+    P: FnMut(&T) -> K,
+    F: FnMut(&mut [usize]),
+{
+    engine::argsort_with_ties(values, ByKey(prefix), TieFn(tie))
 }
 
 /// Renamed to [`sort`]; the contract is unchanged.

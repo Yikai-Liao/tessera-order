@@ -3,8 +3,8 @@
 //! Stable permutations for index output and cached-key record movement.
 
 use super::{
-    ALL, Order, Sorter, Workspace, bit_len, finish_ordered, insertion_probe, probe_order,
-    resolve_varying, spans::SourceOrder, tile_capacity,
+    ALL, Order, Sorter, TieSink, Workspace, bit_len, finish_ordered, finish_sorted_ties,
+    insertion_probe, probe_order, resolve_varying, spans::SourceOrder, tile_capacity,
 };
 use crate::engine::{
     key::{Direct, Extract, Indexed, PrefixWords, Unsigned},
@@ -15,8 +15,22 @@ use alloc::vec::Vec;
 const BANDS: usize = 1 << u8::BITS;
 
 pub(crate) fn argsort<T, E: Extract<T>>(values: &[T], extractor: E) -> Vec<usize> {
+    argsort_with_ties(values, extractor, ())
+}
+
+pub(crate) fn argsort_with_ties<T, E: Extract<T>, S: TieSink<usize>>(
+    values: &[T],
+    extractor: E,
+    mut ties: S,
+) -> Vec<usize> {
     let mut indices = Vec::new();
-    if let Some(order) = order_indices(values, extractor, size_of::<usize>(), &mut indices) {
+    if let Some(order) = order_indices(
+        values,
+        extractor,
+        size_of::<usize>(),
+        &mut indices,
+        &mut ties,
+    ) {
         order.write_indices(&mut indices);
     }
     indices
@@ -24,7 +38,7 @@ pub(crate) fn argsort<T, E: Extract<T>>(values: &[T], extractor: E) -> Vec<usize
 
 pub(crate) fn order_by_cached_indices<T, V: Unsigned>(values: &mut [T], keys: Vec<V>) {
     let mut indices = Vec::new();
-    let spans = order_indices(&keys, Direct, size_of::<T>(), &mut indices);
+    let spans = order_indices(&keys, Direct, size_of::<T>(), &mut indices, &mut ());
     drop(keys);
     match spans {
         Some(o) => o.apply(values),
@@ -65,11 +79,12 @@ impl Prefix {
     }
 }
 
-fn order_indices<T, E: Extract<T>>(
+fn order_indices<T, E: Extract<T>, S: TieSink<usize>>(
     values: &[T],
     mut ext: E,
     rec_bytes: usize,
     indices: &mut Vec<usize>,
+    ties: &mut S,
 ) -> Option<SourceOrder> {
     let len = values.len();
     indices.clear();
@@ -83,19 +98,26 @@ fn order_indices<T, E: Extract<T>>(
         Ok(v) => v,
         Err(ord) => {
             indices.extend(0..len);
-            finish_ordered(indices, ord, &mut Indexed(values, ext));
+            finish_ordered(indices, ord, &mut Indexed(values, ext), ties);
             return None;
         }
     };
     if len <= tile_len {
         indices.extend(0..len);
         let mut idx = Indexed(values, ext);
-        if sampled != Order::Unsorted || !insertion_probe(indices, &mut idx, tile_len) {
-            Workspace::new().tile.sort(indices, varying, &mut idx);
+        if sampled == Order::Unsorted && insertion_probe(indices, &mut idx, tile_len) {
+            finish_sorted_ties(indices, &mut idx, ties);
+        } else {
+            Workspace::new().tile.sort(indices, varying, &mut idx, ties);
         }
         return None;
     }
     if let Some(order) = SourceOrder::for_node(values, varying, ALL, &mut ext, rec_bytes) {
+        if const { S::ACTIVE } {
+            order.write_indices(indices);
+            finish_sorted_ties(indices, &mut Indexed(values, ext), ties);
+            return None;
+        }
         return Some(order);
     }
     let shift = bit_len(varying)
@@ -106,6 +128,12 @@ fn order_indices<T, E: Extract<T>>(
     let mut kf = |r: &T| ext.key(r).to_u128();
     let ends = scatter_indices(values, indices, &mut kf, shift, |k, s| p.pack(k, s));
     if lower == 0 {
+        if const { S::ACTIVE } {
+            let mut s = 0;
+            for end in ends {
+                ties.finish_equal(&mut indices[core::mem::replace(&mut s, end)..end]);
+            }
+        }
         return None;
     }
     let mut ws = Workspace::new();
@@ -114,10 +142,10 @@ fn order_indices<T, E: Extract<T>>(
         if end > start {
             let band = &mut indices[start..end];
             if p.top != 0 {
-                Sorter(&mut ws, &mut pext, tile_len).sort_child(band, p.top, ALL);
-                Sorter(&mut ws, &mut idx, tile_len).refine_ties(band, p.bits, p.rem);
+                Sorter(&mut ws, &mut pext, tile_len, &mut ()).sort_child(band, p.top, ALL);
+                Sorter(&mut ws, &mut idx, tile_len, ties).refine_ties(band, p.bits, p.rem);
             } else {
-                Sorter(&mut ws, &mut idx, tile_len).sort_child(band, p.rem, ALL);
+                Sorter(&mut ws, &mut idx, tile_len, ties).sort_child(band, p.rem, ALL);
             }
             start = end;
         }

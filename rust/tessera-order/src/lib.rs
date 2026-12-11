@@ -9,8 +9,10 @@
 //!
 //! [`argsort`] returns indices in stable sorted order. [`select_nth`] places
 //! the same record as a stable sort would at a given position and leaves the
-//! order within either outer region unspecified. There are no `_by`
-//! comparator variants, because the radix engine needs keys, not comparisons.
+//! order within either outer region unspecified. Keys wider than 128 bits and
+//! variable-length byte or UTF-8 string slices sort through [`sort_by_prefix`]
+//! and [`sort_bytes`], running a tie finisher or continuing radix passes only
+//! on equal-prefix runs.
 //!
 //! # Examples
 //!
@@ -76,7 +78,9 @@
 //! feature switch; `--no-default-features` uses this same implementation.
 //!
 //! `rayon` is off by default and enables `par_sort`, `par_sort_by_key`,
-//! `par_argsort` and `par_argsort_by_key`. Large inputs partition the root
+//! `par_sort_by_prefix`, `par_sort_bytes`, `par_sort_by_bytes`, `par_argsort`,
+//! `par_argsort_by_key`, `par_argsort_by_prefix`, `par_argsort_bytes` and
+//! `par_argsort_by_bytes`. Large inputs partition the root
 //! across disjoint shards and order each bucket's records by shard. Buckets
 //! transfer directly to exclusive final bands and sort there while peers
 //! continue moving their records. Small inputs and one-thread pools use the
@@ -89,14 +93,22 @@ extern crate alloc;
 mod algorithms;
 mod engine;
 
+pub use algorithms::bytes::{argsort_by_bytes, argsort_bytes, sort_by_bytes, sort_bytes};
+#[cfg(feature = "rayon")]
+pub use algorithms::bytes::{
+    par_argsort_by_bytes, par_argsort_bytes, par_sort_by_bytes, par_sort_bytes,
+};
 pub use algorithms::cached::sort_by_cached_key;
 #[cfg(feature = "rayon")]
 #[allow(deprecated)]
 pub use algorithms::parallel::{
-    par_argsort, par_argsort_by_key, par_sort, par_sort_by_key, par_stable_sort,
-    par_stable_sort_by_key,
+    par_argsort, par_argsort_by_key, par_argsort_by_prefix, par_sort, par_sort_by_key,
+    par_sort_by_prefix, par_stable_sort, par_stable_sort_by_key,
 };
-pub use algorithms::{argsort, argsort_by_key, select_nth, select_nth_by_key, sort, sort_by_key};
+pub use algorithms::{
+    argsort, argsort_by_key, argsort_by_prefix, select_nth, select_nth_by_key, sort, sort_by_key,
+    sort_by_prefix,
+};
 #[allow(deprecated)]
 pub use algorithms::{stable_sort, stable_sort_by_key};
 pub use engine::{RadixKey, RadixOrder};

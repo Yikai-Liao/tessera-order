@@ -19,6 +19,7 @@ fn sort_group<T: Send, E: Extract<T> + Clone + Send>(records: &mut [T], extracto
             &mut child_scratch,
             &mut digit.0,
             tile_capacity::<T>(TILE_BYTES),
+            &mut (),
         )
         .sort_child(bucket, 3, ALL);
     };
@@ -58,7 +59,7 @@ fn streamed_child_can_reenter_and_panic() {
                     }
                     row.0
                 });
-                Sorter(&mut Workspace::new(), &mut extractor, 8).sort_root(
+                Sorter(&mut Workspace::new(), &mut extractor, 8, &mut ()).sort_root(
                     &mut records,
                     u128::from(u64::MAX),
                     ALL,
@@ -112,14 +113,14 @@ fn equality_roots_match_serial_policy() {
         assert!(
             matches!(plan_node(&records, u128::MAX, 1, 1, &mut extractor), NodePlan::Equal(pivot) if pivot == equal)
         );
-        Sorter(&mut Workspace::new(), &mut extractor, 1).execute_node(
+        Sorter(&mut Workspace::new(), &mut extractor, 1, &mut ()).execute_node(
             &mut serial,
             u128::MAX,
             NodePlan::Equal(equal),
             ALL,
         );
         pool.install(|| {
-            Sorter(&mut Workspace::new(), &mut extractor, 1).sort_root(
+            Sorter(&mut Workspace::new(), &mut extractor, 1, &mut ()).sort_root(
                 &mut records,
                 u128::MAX,
                 ALL,
@@ -164,6 +165,7 @@ fn descending_children_keep_equal_key_order() {
             &mut Workspace::new(),
             &mut ByKey(|row: &(u64, usize)| row.0),
             cap,
+            &mut (),
         )
         .sort_child(&mut records, 3, ALL);
         assert_eq!(records, expected);
@@ -213,7 +215,7 @@ fn partial_root_bands_keep_exclusive_records_and_recover() {
             let result = catch_unwind(AssertUnwindSafe(|| {
                 pool.install(|| {
                     let mut extractor = ByKey(&key);
-                    Sorter(&mut Workspace::new(), &mut extractor, 4).partition_root(
+                    Sorter(&mut Workspace::new(), &mut extractor, 4, &mut ()).partition_root(
                         &mut records,
                         Split(1, u64::MAX as u128 >> 1, None, SplitKind::Digit(63)),
                         3,
@@ -303,11 +305,12 @@ fn parallel_preparation_preserves_order_ties_and_send_only() {
             Order::DescendingStrict
         ));
         assert_eq!(
-            prepare_parallel::<true, _, _>(
+            prepare_parallel::<true, _, _, _>(
                 &mut strict_desc,
                 u128::from(u64::MAX),
                 &mut ext,
                 tile_len,
+                &mut (),
             ),
             None
         );
@@ -334,11 +337,12 @@ fn parallel_preparation_preserves_order_ties_and_send_only() {
             Order::DescendingTies
         ));
         assert_eq!(
-            prepare_parallel::<true, _, _>(
+            prepare_parallel::<true, _, _, _>(
                 &mut seam_tie,
                 u128::from(u64::MAX),
                 &mut ext,
                 tile_len,
+                &mut (),
             ),
             None
         );
@@ -359,11 +363,12 @@ fn parallel_preparation_preserves_order_ties_and_send_only() {
         let mut flat_asc = mk(&|i| u64::from(i >= 50));
         assert!(sample_order_pairs(&flat_asc, &mut ext) == Some(Order::Flat));
         assert_eq!(
-            prepare_parallel::<true, _, _>(
+            prepare_parallel::<true, _, _, _>(
                 &mut flat_asc,
                 u128::from(u64::MAX),
                 &mut ext,
                 tile_len,
+                &mut (),
             ),
             None
         );
@@ -372,11 +377,12 @@ fn parallel_preparation_preserves_order_ties_and_send_only() {
         let mut flat_desc = mk(&|i| u64::from(i < 50));
         assert!(sample_order_pairs(&flat_desc, &mut ext) == Some(Order::Flat));
         assert_eq!(
-            prepare_parallel::<true, _, _>(
+            prepare_parallel::<true, _, _, _>(
                 &mut flat_desc,
                 u128::from(u64::MAX),
                 &mut ext,
                 tile_len,
+                &mut (),
             ),
             None
         );
@@ -528,13 +534,14 @@ fn deferred_parallel_children_sort_and_recover() {
                     row.0
                 });
                 let tile_len = tile_capacity::<(u64, usize, &mut Cell<usize>)>(TILE_BYTES);
-                if let Some(varying) = prepare_parallel::<true, _, _>(
+                if let Some(varying) = prepare_parallel::<true, _, _, _>(
                     &mut records,
                     u128::from(u64::MAX),
                     &mut ext,
                     tile_len,
+                    &mut (),
                 ) {
-                    Sorter(&mut Workspace::new(), &mut ext, tile_len).sort_root(
+                    Sorter(&mut Workspace::new(), &mut ext, tile_len, &mut ()).sort_root(
                         &mut records,
                         varying,
                         ALL,

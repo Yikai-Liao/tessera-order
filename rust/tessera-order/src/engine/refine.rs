@@ -8,7 +8,7 @@ pub(crate) mod parallel;
 #[cfg(test)]
 mod distribution_tests;
 mod indices;
-pub(crate) use indices::{argsort, order_by_cached_indices};
+pub(crate) use indices::{argsort, argsort_with_ties, order_by_cached_indices};
 #[cfg(test)]
 mod plan_tests;
 #[cfg(test)]
@@ -244,25 +244,95 @@ impl<V: Unsigned> NodePlan<V> {
     }
 }
 
+pub(crate) trait TieSink<T> {
+    const ACTIVE: bool;
+    fn finish_band(&mut self, band: &mut [T]);
+    #[inline(always)]
+    fn finish_equal(&mut self, band: &mut [T]) {
+        if const { Self::ACTIVE } && band.len() >= 2 {
+            self.finish_band(band);
+        }
+    }
+}
+
+impl<T> TieSink<T> for () {
+    const ACTIVE: bool = false;
+    #[inline(always)]
+    fn finish_band(&mut self, _: &mut [T]) {}
+}
+
+pub(crate) struct TieFn<F>(pub(crate) F);
+
+impl<T, F: FnMut(&mut [T])> TieSink<T> for TieFn<F> {
+    const ACTIVE: bool = true;
+    #[inline]
+    fn finish_band(&mut self, band: &mut [T]) {
+        (self.0)(band);
+    }
+}
+
+#[inline(always)]
+pub(in crate::engine) fn finish_sorted_ties<T, E: Extract<T>, S: TieSink<T>>(
+    records: &mut [T],
+    ext: &mut E,
+    ties: &mut S,
+) {
+    if const { !S::ACTIVE } || records.len() < 2 {
+        return;
+    }
+    let (mut start, mut prev) = (0, ext.key(&records[0]));
+    for i in 1..records.len() {
+        let k = ext.key(&records[i]);
+        if k != prev {
+            if i - start >= 2 {
+                ties.finish_band(&mut records[start..i]);
+            }
+            (start, prev) = (i, k);
+        }
+    }
+    if records.len() - start >= 2 {
+        ties.finish_band(&mut records[start..]);
+    }
+}
+
 macro_rules! run_narrowed {
-    ($ext:ident, $v:expr, $tile:expr, $m:ident($rec:expr, $req:expr)) => {{
+    ($ext:ident, $ties:expr, $v:expr, $tile:expr, $m:ident($rec:expr, $req:expr)) => {{
         let ws = &mut Workspace::new();
         if const { E::Value::BITS > 64 } && $v >> 64 == 0 {
-            Sorter(ws, &mut key::KeyHalf::<_, 0>($ext), $tile).$m($rec, $v, $req);
+            Sorter(ws, &mut key::KeyHalf::<_, 0>($ext), $tile, $ties).$m($rec, $v, $req);
         } else if const { E::Value::BITS > 64 } && $v as u64 == 0 {
-            Sorter(ws, &mut key::KeyHalf::<_, 64>($ext), $tile).$m($rec, $v >> 64, $req);
+            Sorter(ws, &mut key::KeyHalf::<_, 64>($ext), $tile, $ties).$m($rec, $v >> 64, $req);
         } else {
-            Sorter(ws, &mut $ext, $tile).$m($rec, $v, $req);
+            Sorter(ws, &mut $ext, $tile, $ties).$m($rec, $v, $req);
         }
     }};
 }
 #[cfg(feature = "rayon")]
 pub(super) use run_narrowed;
 
-struct Sorter<'a, T, E>(&'a mut Workspace<T>, &'a mut E, usize);
+struct Sorter<'a, T, E, S>(&'a mut Workspace<T>, &'a mut E, usize, &'a mut S);
 
 pub(crate) fn sort<T, E: Extract<T>>(records: &mut [T], extractor: E) {
     refine_with_tile_bytes(records, extractor, ALL, TILE_BYTES);
+}
+
+pub(crate) fn sort_with_ties<T, E: Extract<T>, S: TieSink<T>>(
+    records: &mut [T],
+    mut ext: E,
+    mut ties: S,
+) {
+    if records.len() < 2 {
+        return;
+    }
+    if size_of::<T>() == 0 {
+        return finish_sorted_ties(records, &mut ext, &mut ties);
+    }
+    let tile_len = tile_capacity::<T>(TILE_BYTES);
+    if let Some(v) =
+        prepare_slice::<true, _, _, _>(records, E::KEY_MASK, &mut ext, tile_len, &mut ties)
+    {
+        run_narrowed!(ext, &mut ties, v, tile_len, sort_node(records, ALL));
+    }
 }
 
 pub(crate) fn select_nth<T, E: Extract<T>>(
@@ -293,8 +363,10 @@ fn refine_with_tile_bytes<T, E: Extract<T>>(
     {
         return;
     }
-    if let Some(v) = prepare_slice::<true, _, _>(records, E::KEY_MASK, &mut ext, tile_len) {
-        run_narrowed!(ext, v, tile_len, sort_node(records, req));
+    if let Some(v) =
+        prepare_slice::<true, _, _, _>(records, E::KEY_MASK, &mut ext, tile_len, &mut ())
+    {
+        run_narrowed!(ext, &mut (), v, tile_len, sort_node(records, req));
     }
 }
 
@@ -304,20 +376,22 @@ fn sort_with_tile_bytes<T, E: Extract<T>>(records: &mut [T], extractor: E, tile_
 }
 
 #[inline(always)]
-fn prepare_slice<const PROBE: bool, T, E: Extract<T>>(
+fn prepare_slice<const PROBE: bool, T, E: Extract<T>, S: TieSink<T>>(
     records: &mut [T],
     cand: u128,
     ext: &mut E,
     tile_len: usize,
+    ties: &mut S,
 ) -> Option<u128> {
     let sampled = probe_order(records, ext);
     if PROBE && sampled == Order::Unsorted && insertion_probe(records, ext, tile_len) {
+        finish_sorted_ties(records, ext, ties);
         return None;
     }
     match resolve_varying(records, sampled, cand, ext) {
         Ok(v) => Some(v),
         Err(ord) => {
-            finish_ordered(records, ord, ext);
+            finish_ordered(records, ord, ext, ties);
             None
         }
     }
@@ -335,7 +409,7 @@ fn resolve_varying<T, E: Extract<T>>(
     }
     let varying = order::scan_varying_bits(records, cand, ext);
     if varying == 0 {
-        return Err(Order::Ascending);
+        return Err(Order::Equal);
     }
     if sampled == Order::Flat {
         let ord = confirm_order(records, ext);
@@ -385,6 +459,7 @@ fn insertion_probe<T, E: Extract<T>>(records: &mut [T], ext: &mut E, tile_len: u
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Order {
+    Equal,
     Ascending,
     DescendingStrict,
     DescendingTies,
@@ -392,15 +467,29 @@ enum Order {
     Unsorted,
 }
 
-#[inline]
-fn finish_ordered<T, E: Extract<T>>(records: &mut [T], ord: Order, ext: &mut E) {
-    if ord != Order::Ascending {
-        reverse_ordered(records, ord == Order::DescendingTies, ext);
+#[inline(always)]
+fn finish_ordered<T, E: Extract<T>, S: TieSink<T>>(
+    records: &mut [T],
+    ord: Order,
+    ext: &mut E,
+    ties: &mut S,
+) {
+    if ord >= Order::DescendingStrict {
+        reverse_ordered(records, ord == Order::DescendingTies, ext, ties);
+    } else if ord == Order::Equal {
+        ties.finish_equal(records);
+    } else {
+        finish_sorted_ties(records, ext, ties);
     }
 }
 
 #[inline(never)]
-fn reverse_ordered<T, E: Extract<T>>(records: &mut [T], ties: bool, ext: &mut E) {
+fn reverse_ordered<T, E: Extract<T>, S: TieSink<T>>(
+    records: &mut [T],
+    ties: bool,
+    ext: &mut E,
+    sink: &mut S,
+) {
     records.reverse();
     if ties {
         let mut s = 0;
@@ -410,6 +499,7 @@ fn reverse_ordered<T, E: Extract<T>>(records: &mut [T], ties: bool, ext: &mut E)
                 e += 1;
             }
             records[s..e].reverse();
+            sink.finish_equal(&mut records[s..e]);
             s = e;
         }
     }
@@ -484,24 +574,31 @@ fn confirm_order<T, E: Extract<T>>(records: &[T], ext: &mut E) -> Order {
     }
 }
 
-impl<T, E: Extract<T>> Sorter<'_, T, E> {
+impl<T, E: Extract<T>, S: TieSink<T>> Sorter<'_, T, E, S> {
     fn sort_child(&mut self, records: &mut [T], cand: u128, req: usize) {
-        if records.len() >= 2
-            && cand != 0
-            && let Some(v) = prepare_slice::<false, _, _>(records, cand, self.1, self.2)
-        {
+        if records.len() < 2 {
+            return;
+        }
+        if cand == 0 {
+            return self.3.finish_equal(records);
+        }
+        if let Some(v) = prepare_slice::<false, _, _, _>(records, cand, self.1, self.2, self.3) {
             self.sort_node(records, v, req);
         }
     }
 
     fn sort_node(&mut self, records: &mut [T], varying: u128, req: usize) {
-        if records.len() < 2 || varying == 0 {
+        if records.len() < 2 {
             return;
         }
-        if records.len() <= self.2 {
-            return self.0.tile.sort::<E>(records, varying, self.1);
+        if varying == 0 {
+            return self.3.finish_equal(records);
         }
-        if (req == ALL || bit_len(varying) - varying.trailing_zeros() as usize <= SPLIT_BITS)
+        if records.len() <= self.2 {
+            return self.0.tile.sort::<E, S>(records, varying, self.1, self.3);
+        }
+        if const { !S::ACTIVE }
+            && (req == ALL || bit_len(varying) - varying.trailing_zeros() as usize <= SPLIT_BITS)
             && key::try_count_window::<T, E>(records, varying, false)
         {
             return;
@@ -509,7 +606,8 @@ impl<T, E: Extract<T>> Sorter<'_, T, E> {
         if let Some(ord) =
             spans::SourceOrder::for_node(records, varying, req, self.1, size_of::<T>())
         {
-            return ord.apply(records);
+            ord.apply(records);
+            return finish_sorted_ties(records, self.1, self.3);
         }
         let plan = plan_node(records, varying, self.2, 1, self.1);
         self.execute_node(records, varying, plan, req);
@@ -538,10 +636,15 @@ impl<T, E: Extract<T>> Sorter<'_, T, E> {
             }
             Ok(s) => s,
         };
-        let (tile, blk, tile_len) = (&mut self.0.tile, &mut self.0.block, self.2);
+        let (tile, blk, tile_len, ties) =
+            (&mut self.0.tile, &mut self.0.block, self.2, &mut *self.3);
         let mut fin = |b, r, ch: &mut [T], e: &mut E| {
-            if ch.len() <= tile_len && split.2 != Some(b) && project(req, r).is_some() {
-                tile.finish_child(ch, split.1, e);
+            if ch.len() <= tile_len && project(req, r).is_some() {
+                if split.2 == Some(b) || split.1 == 0 {
+                    ties.finish_equal(ch);
+                } else {
+                    tile.finish_child(ch, split.1, e, ties);
+                }
             }
         };
         macro_rules! run {
@@ -560,24 +663,29 @@ impl<T, E: Extract<T>> Sorter<'_, T, E> {
         for (b, &end) in ends.iter().enumerate() {
             let band = core::mem::replace(&mut start, end)..end;
             if band.len() > self.2
-                && split.2 != Some(b)
                 && let Some(c) = project(req, band.clone())
             {
-                self.sort_child(&mut records[band], split.1, c);
+                if split.2 == Some(b) || split.1 == 0 {
+                    self.3.finish_equal(&mut records[band]);
+                } else {
+                    self.sort_child(&mut records[band], split.1, c);
+                }
             }
         }
     }
 }
 
-impl<E: Extract<usize>> Sorter<'_, usize, E> {
+impl<E: Extract<usize>, S: TieSink<usize>> Sorter<'_, usize, E, S> {
     pub(super) fn refine_ties(&mut self, words: &mut [usize], bits: usize, rem: u128) {
         let mask = (1usize << bits) - 1;
-        if rem == 0 {
+        if const { !S::ACTIVE } && rem == 0 {
             return words.iter_mut().for_each(|w| *w &= mask);
         }
         for ties in words.chunk_by_mut(|a, b| (*a >> bits) == (*b >> bits)) {
             ties.iter_mut().for_each(|w| *w &= mask);
-            if ties.len() >= 2 {
+            if rem == 0 {
+                self.3.finish_equal(ties);
+            } else if ties.len() >= 2 {
                 self.sort_child(ties, rem, ALL);
             }
         }
@@ -697,11 +805,13 @@ mod tests {
         let mut expected = records.clone();
         expected.sort();
         let mut scratch = Workspace::new();
-        Sorter(&mut scratch, &mut Direct, tile_capacity::<u64>(TILE_BYTES)).sort_child(
-            &mut records,
-            u64::MAX as u128,
-            ALL,
-        );
+        Sorter(
+            &mut scratch,
+            &mut Direct,
+            tile_capacity::<u64>(TILE_BYTES),
+            &mut (),
+        )
+        .sort_child(&mut records, u64::MAX as u128, ALL);
         assert_eq!(records, expected);
     }
 
@@ -852,7 +962,7 @@ mod tests {
             let plan = plan_node(&records, 0x1ff, tile_len, 1, &mut extractor);
             assert!(matches!(plan, NodePlan::Equal(equal) if equal == pivot));
             planning.set(false);
-            Sorter(&mut scratch, &mut extractor, tile_len).execute_node(
+            Sorter(&mut scratch, &mut extractor, tile_len, &mut ()).execute_node(
                 &mut records,
                 0x1ff,
                 plan,

@@ -455,10 +455,8 @@ fn finish_ordered_prefix<T, E: Extract<T>>(
     let tail = &mut records[cut..];
     if tail.len() <= insertion_limit::<T>().min(tile_len) {
         order::finish_insertion(tail, ext);
-    } else if let Some(v) =
-        prepare_slice::<false, _, _, _>(tail, E::KEY_MASK, ext, tile_len, &mut ())
-    {
-        Sorter(&mut Workspace::new(), ext, tile_len, &mut ()).sort_node(tail, v, ALL);
+    } else {
+        Sorter(&mut Workspace::new(), ext, tile_len, &mut ()).sort_child(tail, E::KEY_MASK, ALL);
     }
     let first_tail = ext.key(&records[cut]);
     let last_left = ext.key(&records[cut - 1]);

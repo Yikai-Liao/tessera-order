@@ -20,7 +20,7 @@ fn direct_pair<T, E: Extract<T>>(r: &[T]) -> Option<DirectKeys<T>> {
 
 #[inline]
 pub(crate) fn by_key<T, E: Extract<T>>(records: &[T], extractor: &mut E) -> Option<usize> {
-    if const { size_of::<T>() > 32 } {
+    if const { size_of::<T>() > 32 } || records.len() < 32 {
         let mut prev = extractor.key(records.first()?);
         return records.windows(2).position(|p| {
             let cur = extractor.key(&p[1]);
@@ -29,15 +29,15 @@ pub(crate) fn by_key<T, E: Extract<T>>(records: &[T], extractor: &mut E) -> Opti
             inv
         });
     }
-    let [first, second, rest @ ..] = records else {
-        return None;
-    };
-    let prev = extractor.key(first);
-    let mut cur = extractor.key(second);
-    if prev > cur {
-        return Some(0);
+    let mut cur = extractor.key(&records[0]);
+    for (i, rec) in records[1..4].iter().enumerate() {
+        let next = extractor.key(rec);
+        if cur > next {
+            return Some(i);
+        }
+        cur = next;
     }
-    let (chunks, tail) = rest.as_chunks::<4>();
+    let (chunks, tail) = records[4..].as_chunks::<4>();
     for (ci, c) in chunks.iter().enumerate() {
         let (k0, k1, k2, k3) = (
             extractor.key(&c[0]),
@@ -46,7 +46,7 @@ pub(crate) fn by_key<T, E: Extract<T>>(records: &[T], extractor: &mut E) -> Opti
             extractor.key(&c[3]),
         );
         if (cur > k0) | (k0 > k1) | (k1 > k2) | (k2 > k3) {
-            let base = 1 + ci * 4;
+            let base = 3 + ci * 4;
             return Some(if cur > k0 {
                 base
             } else if k0 > k1 {
@@ -59,7 +59,7 @@ pub(crate) fn by_key<T, E: Extract<T>>(records: &[T], extractor: &mut E) -> Opti
         }
         cur = k3;
     }
-    let base = 1 + chunks.len() * 4;
+    let base = 3 + chunks.len() * 4;
     tail.iter()
         .position(|rec| {
             let next = extractor.key(rec);

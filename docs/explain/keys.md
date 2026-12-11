@@ -8,13 +8,16 @@ Each rule in the [key-encoding contract](../../conformance/semantics.md#key-enco
 
 | Key | Why it works |
 |---|---|
-| `bool`, `char`, `NonZero<T>` | Each already orders like an unsigned or underlying integer (`false < true`, Unicode scalar values, and integer order with zero absent). |
-| `u8` … `u128`, `usize` | Unsigned bit patterns already sort by value. |
+| `bool`, `char`, `NonZero<T>`, `Wrapping<K>`, `Saturating<K>` | Each already orders like an unsigned or underlying key (`false < true`, Unicode scalar values, integer order with zero absent, and transparent arithmetic wrappers). |
+| `u8` … `u128`, `usize`, `Ipv4Addr`, `Ipv6Addr` | Unsigned and network-order address bit patterns already sort by value. |
 | `i8` … `i128`, `isize` | Two's complement puts negative numbers above positive ones when read as unsigned; flipping the sign bit moves negative values below positive ones while keeping order within each sign. |
 | `f32`, `f64` | Positive IEEE 754 floats sort like unsigned integers while negative ones sort backwards; inverting negative bits and flipping positive sign bits produces `total_cmp` order. |
+| `Duration` | Packing whole seconds above subsecond nanoseconds orders durations lexicographically; see [key encoding](../../conformance/semantics.md#key-encoding) for the bit layout. |
 | Byte arrays | Big-endian byte order aligns unsigned integer order with lexicographical byte order, while zeroed unused high bits keep `Reverse` and tuple packing exact. |
+| `Option<K>` | A leading byte-aligned presence bit (`0` for `None`, `1` above `encode(k)` for `Some(k)`) orders `None` before every `Some(k)` while keeping tuple shifts byte-aligned. |
 | `Reverse<K>` | Inverting the effective bits reverses unsigned order while keeping equal keys equal, preserving stability. |
-| Tuples | Placing earlier fields in higher bits aligns unsigned integer order with lexicographical tuple order while preserving each field's encoding, including floats and `Reverse`. |
+| Tuples | Placing earlier fields in higher bits aligns unsigned integer order with lexicographical tuple order while preserving each field's encoding, including floats, `Option` and `Reverse`. |
+| `RadixOrder` types | Projecting a fixed-width value to its `Self::Key` orders the whole record by that key's encoding without reconstructing the value from bits. |
 
 Try it: type keys, switch the type, and read the encoded integers. Sorting by them gives the order Tessera produces.
 

@@ -30,12 +30,18 @@
 //!
 //! # Ordering
 //!
-//! Integers sort in their usual order. Floats follow [`f64::total_cmp`]:
-//! `-0.0` sorts before `+0.0`, and NaNs sort by sign and payload, negative NaNs
-//! first and positive NaNs last. To treat every NaN or both zeros as equal,
-//! normalize the key in the key function. For descending order, wrap the key in
-//! `Reverse` rather than reversing an ascending result, which would also
-//! reverse the order of equal keys.
+//! Integers, `bool`, `char`, `NonZero`, `Duration`, `Ipv4Addr`, `Ipv6Addr` and
+//! `[u8; 1..=16]` sort in their standard [`Ord`] order, while `Wrapping<K>` and
+//! `Saturating<K>` preserve `K`'s Tessera key order (matching [`Ord`] for
+//! built-in keys and `K::radix_key()` for [`RadixOrder`] projections).
+//! `Option<K>` places `None` before `Some(k)` within the key-width limit.
+//! Floats follow [`f64::total_cmp`]: `-0.0` sorts before `+0.0`, and NaNs sort
+//! by sign and payload, negative NaNs first and positive NaNs last. To treat
+//! every NaN or both zeros as equal, normalize the key in the key function. For
+//! descending order, wrap the key in `Reverse` rather than reversing an
+//! ascending result, which would also reverse the order of equal keys. Custom
+//! fixed-width domain types can implement [`RadixOrder`] to project into any
+//! supported key without `unsafe` code.
 //!
 //! # Panics and unwinding
 //!
@@ -52,7 +58,8 @@
 //! that needs O(√n) records of scratch for a fixed record size and key width.
 //! Each tile is then sorted in a scratch buffer of at most 64 KiB of records,
 //! plus up to two bytes per record of cached bucket IDs for
-//! [`sort_by_key`]. Each tile-local MSD level also keeps a cursor table
+//! [`sort_by_key`] and for [`sort`] on keys using a [`RadixOrder`] projection.
+//! Each tile-local MSD level also keeps a cursor table
 //! of up to 32 KiB on the stack, with at most 22 levels for 128-bit keys.
 //!
 //! Each call allocates scratch as needed and frees it on return or unwind.
@@ -92,7 +99,7 @@ pub use algorithms::parallel::{
 pub use algorithms::{argsort, argsort_by_key, select_nth, select_nth_by_key, sort, sort_by_key};
 #[allow(deprecated)]
 pub use algorithms::{stable_sort, stable_sort_by_key};
-pub use engine::RadixKey;
+pub use engine::{RadixKey, RadixOrder};
 
 /// Internal thresholds, exported for benchmarks that probe boundary sizes.
 ///

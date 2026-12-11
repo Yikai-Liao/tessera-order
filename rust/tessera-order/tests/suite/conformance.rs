@@ -518,3 +518,354 @@ fn deprecated_stable_names_forward_to_the_new_names() {
         assert_eq!(keys, expected);
     }
 }
+
+#[test]
+fn standard_fixed_width_and_radix_order_keys() {
+    use core::{
+        net::{Ipv4Addr, Ipv6Addr},
+        num::{Saturating, Wrapping},
+        sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+        time::Duration,
+    };
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use tessera_order::{RadixOrder, argsort, select_nth};
+
+    let len = if cfg!(miri) { 81 } else { 8_209 };
+    let mut state = 2026;
+
+    // `Ipv4Addr`, `Ipv6Addr`, `Duration`, `Wrapping`, and `Saturating`.
+    let v4: Vec<Ipv4Addr> = (0..len)
+        .map(|_| Ipv4Addr::from_bits(next(&mut state) as u32))
+        .collect();
+    check_sort(&v4);
+
+    let v6: Vec<Ipv6Addr> = (0..len)
+        .map(|_| {
+            Ipv6Addr::from_bits((u128::from(next(&mut state)) << 64) | u128::from(next(&mut state)))
+        })
+        .collect();
+    check_sort(&v6);
+
+    let mut durations: Vec<Duration> = (0..len)
+        .map(|_| {
+            Duration::new(
+                next(&mut state) % 8,
+                (next(&mut state) % 1_000_000_000) as u32,
+            )
+        })
+        .collect();
+    durations.extend([Duration::ZERO, Duration::new(0, 999_999_999), Duration::MAX]);
+    check_sort(&durations);
+
+    let wrapping: Vec<Wrapping<i64>> = (0..len)
+        .map(|_| Wrapping(next(&mut state) as i64))
+        .collect();
+    check_sort(&wrapping);
+
+    let saturating: Vec<Saturating<u32>> = (0..len)
+        .map(|_| Saturating(next(&mut state) as u32))
+        .collect();
+    check_sort(&saturating);
+
+    // `Option<K>` across all four null-ordering combinations (`Reverse` + `Option`),
+    // niche-bearing `NonZero`, 104-bit `Option<Duration>`, 128-bit `Option<[u8; 15]>`,
+    // and narrow single-window multi-tile slices spanning `None` and `Some(NonZero)`.
+    let nullable_nz: Vec<Option<NonZero<i32>>> = (0..len)
+        .map(|_| {
+            let r = next(&mut state);
+            if r.is_multiple_of(5) {
+                None
+            } else {
+                NonZero::new(((r % 19) as i32 - 9).max(1) * if r & 1 == 0 { 1 } else { -1 })
+            }
+        })
+        .collect();
+    check_sort(&nullable_nz);
+    let asc_nulls_last: Vec<_> = nullable_nz
+        .iter()
+        .copied()
+        .map(|o| Reverse(o.map(Reverse)))
+        .collect();
+    check_sort(&asc_nulls_last);
+    let desc_nulls_first: Vec<_> = nullable_nz
+        .iter()
+        .copied()
+        .map(|o| o.map(Reverse))
+        .collect();
+    check_sort(&desc_nulls_first);
+
+    let narrow_opt_nz: Vec<Option<NonZero<u8>>> = (0..len)
+        .map(|i| match i % 3 {
+            0 => None,
+            1 => Some(NonZero::new(0x80).unwrap()),
+            _ => Some(NonZero::new(0xc0).unwrap()),
+        })
+        .collect();
+    check_sort(&narrow_opt_nz);
+
+    let opt_dur: Vec<(u16, Option<Duration>)> = (0..len)
+        .map(|_| {
+            let tag = (next(&mut state) % 4) as u16;
+            let d = (!next(&mut state).is_multiple_of(4))
+                .then(|| Duration::new(next(&mut state) % 3, (next(&mut state) % 1000) as u32));
+            (tag, d)
+        })
+        .collect();
+    check_sort(&opt_dur);
+
+    // `Option<Reverse<Inner>>` where `Inner` has unused constant-0 bits (`bool`,
+    // `Option<u8>`, `Duration`), plus `Option<f64>` bit-exact NaN / signed-zero fill.
+    let opt_rev_bool: Vec<Option<Reverse<bool>>> = (0..len)
+        .map(|i| match i % 3 {
+            0 => None,
+            _ => Some(Reverse(true)),
+        })
+        .collect();
+    check_sort(&opt_rev_bool);
+
+    let opt_rev_opt_u8: Vec<Option<Reverse<Option<u8>>>> = (0..len)
+        .map(|i| match i % 3 {
+            0 => None,
+            _ => Some(Reverse(Some(255u8))),
+        })
+        .collect();
+    check_sort(&opt_rev_opt_u8);
+
+    let opt_rev_dur: Vec<Option<Reverse<Duration>>> = (0..len)
+        .map(|i| match i % 4 {
+            0 => None,
+            1 => Some(Reverse(Duration::ZERO)),
+            2 => Some(Reverse(Duration::new(u64::MAX, 0x1fff_ffff))),
+            _ => Some(Reverse(Duration::MAX)),
+        })
+        .collect();
+    check_sort(&opt_rev_dur);
+
+    let special_f64: [Option<u64>; 6] = [
+        None,
+        Some((-0.0f64).to_bits()),
+        Some(0.0f64.to_bits()),
+        Some(0x7ff8_0000_0000_0001),
+        Some(0x7ff8_0000_0000_0002),
+        Some(0xfff8_0000_0000_0001),
+    ];
+    let mut opt_floats: Vec<Option<f64>> = (0..len)
+        .map(|i| special_f64[i % special_f64.len()].map(f64::from_bits))
+        .collect();
+    let mut expected_opt_floats = opt_floats.clone();
+    expected_opt_floats.sort_by(|a, b| match (a, b) {
+        (None, None) => core::cmp::Ordering::Equal,
+        (None, Some(_)) => core::cmp::Ordering::Less,
+        (Some(_), None) => core::cmp::Ordering::Greater,
+        (Some(x), Some(y)) => x.total_cmp(y),
+    });
+    sort(&mut opt_floats);
+    assert_eq!(
+        opt_floats
+            .iter()
+            .map(|o| o.map(f64::to_bits))
+            .collect::<Vec<_>>(),
+        expected_opt_floats
+            .iter()
+            .map(|o| o.map(f64::to_bits))
+            .collect::<Vec<_>>()
+    );
+
+    // Safe `RadixOrder` on a padded multi-field struct with an unprojected payload
+    // field (`seq`), verifying whole-record preservation even on narrow 1-byte ranges.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct EventKey {
+        tenant: u32,
+        timestamp: i64,
+        seq: u32,
+    }
+
+    impl RadixOrder for EventKey {
+        type Key = (u32, i64);
+
+        #[inline]
+        fn radix_key(self) -> Self::Key {
+            (self.tenant, self.timestamp)
+        }
+    }
+
+    let mut narrow_events: Vec<EventKey> = (0..len)
+        .map(|seq| EventKey {
+            tenant: 7,
+            timestamp: 1_000 + (next(&mut state) % 16) as i64,
+            seq: seq as u32,
+        })
+        .collect();
+    let mut expected_events = narrow_events.clone();
+    expected_events.sort_by_key(|e| (e.tenant, e.timestamp));
+
+    let idx = argsort(&narrow_events);
+    assert_eq!(
+        idx.iter().map(|&i| narrow_events[i]).collect::<Vec<_>>(),
+        expected_events
+    );
+
+    let mut sel = narrow_events.clone();
+    let mid = len / 2;
+    let (before, chosen, after) = select_nth(&mut sel, mid);
+    assert_eq!(*chosen, expected_events[mid]);
+    before.sort_by_key(|e| (e.tenant, e.timestamp));
+    after.sort_by_key(|e| (e.tenant, e.timestamp));
+    assert_eq!(before, &expected_events[..mid]);
+    assert_eq!(after, &expected_events[mid + 1..]);
+
+    let mut cached_events = narrow_events.clone();
+    sort_by_cached_key(&mut cached_events, |&e| Option::Some(Reverse(e)));
+    let mut expected_rev_opt = narrow_events.clone();
+    expected_rev_opt.sort_by_key(|e| Reverse((e.tenant, e.timestamp)));
+    assert_eq!(cached_events, expected_rev_opt);
+
+    sort(&mut narrow_events);
+    assert_eq!(narrow_events, expected_events);
+
+    #[cfg(feature = "rayon")]
+    {
+        let par_len = if cfg!(miri) { len } else { 66_000 };
+        fn run_in_pool(f: impl FnOnce() + Send) {
+            if cfg!(miri) {
+                f();
+            } else {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(2)
+                    .build()
+                    .unwrap()
+                    .install(f);
+            }
+        }
+
+        // Narrow 4-bit window above the 1 MiB parallel root cutoff: verifies
+        // `sort_root` never admits `RadixOrder` projections to `try_count_window`.
+        let mut par_narrow: Vec<EventKey> = (0..par_len)
+            .map(|seq| EventKey {
+                tenant: 7,
+                timestamp: 1_000 + (next(&mut state) % 16) as i64,
+                seq: seq as u32,
+            })
+            .collect();
+        let mut expected_narrow_idx: Vec<usize> = (0..par_len).collect();
+        expected_narrow_idx.sort_by_key(|&i| (par_narrow[i].tenant, par_narrow[i].timestamp));
+        let expected_narrow: Vec<EventKey> =
+            expected_narrow_idx.iter().map(|&i| par_narrow[i]).collect();
+        run_in_pool(|| {
+            assert_eq!(tessera_order::par_argsort(&par_narrow), expected_narrow_idx);
+            tessera_order::par_sort(&mut par_narrow);
+        });
+        assert_eq!(par_narrow, expected_narrow);
+
+        let mut par_events: Vec<Option<EventKey>> = (0..par_len)
+            .map(|seq| {
+                (!seq.is_multiple_of(7)).then(|| EventKey {
+                    tenant: (next(&mut state) % 5) as u32,
+                    timestamp: (next(&mut state) % 32) as i64 - 16,
+                    seq: seq as u32,
+                })
+            })
+            .collect();
+        let mut expected_par_idx: Vec<usize> = (0..par_len).collect();
+        expected_par_idx.sort_by_key(|&i| par_events[i].map(|e| (e.tenant, e.timestamp)));
+        let expected_par: Vec<Option<EventKey>> =
+            expected_par_idx.iter().map(|&i| par_events[i]).collect();
+        run_in_pool(|| {
+            assert_eq!(tessera_order::par_argsort(&par_events), expected_par_idx);
+            tessera_order::par_sort(&mut par_events);
+        });
+        assert_eq!(par_events, expected_par);
+    }
+
+    // Adversarial non-deterministic and panicking `RadixOrder`: memory-safe and
+    // preserves all input records on unwind.
+    #[derive(Clone, Copy, Debug)]
+    struct ChaoticKey<'a> {
+        id: usize,
+        tick: &'a AtomicU64,
+        panic_at: Option<usize>,
+        calls: &'a AtomicUsize,
+    }
+
+    impl RadixOrder for ChaoticKey<'_> {
+        type Key = u64;
+
+        fn radix_key(self) -> u64 {
+            let n = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if self.panic_at == Some(n) {
+                panic!("chaotic radix_key unwind");
+            }
+            self.tick
+                .fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)
+        }
+    }
+
+    let adv_len = if cfg!(miri) { 65 } else { 4_097 };
+    let tick = AtomicU64::new(1);
+    let calls = AtomicUsize::new(0);
+    let mut chaotic: Vec<_> = (0..adv_len)
+        .map(|id| ChaoticKey {
+            id,
+            tick: &tick,
+            panic_at: None,
+            calls: &calls,
+        })
+        .collect();
+    let _ = catch_unwind(AssertUnwindSafe(|| sort(&mut chaotic)));
+    let mut ids: Vec<_> = chaotic.iter().map(|c| c.id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (0..adv_len).collect::<Vec<_>>());
+
+    for panic_step in [1usize, 17, adv_len / 2 + 3] {
+        let tick = AtomicU64::new(7);
+        let calls = AtomicUsize::new(0);
+        let mut unwinding: Vec<_> = (0..adv_len)
+            .map(|id| ChaoticKey {
+                id,
+                tick: &tick,
+                panic_at: Some(panic_step),
+                calls: &calls,
+            })
+            .collect();
+        assert!(catch_unwind(AssertUnwindSafe(|| sort(&mut unwinding))).is_err());
+        let mut ids: Vec<_> = unwinding.iter().map(|c| c.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..adv_len).collect::<Vec<_>>());
+    }
+
+    // ZST `RadixOrder` and `#[fundamental]` shared-reference `impl RadixOrder for &T`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct UnitKey;
+    impl RadixOrder for UnitKey {
+        type Key = bool;
+        fn radix_key(self) -> bool {
+            false
+        }
+    }
+    let mut units = [UnitKey; 65];
+    sort(&mut units);
+    assert_eq!(units, [UnitKey; 65]);
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct NonCopyRecord {
+        key: i32,
+        label: String,
+    }
+    impl RadixOrder for &NonCopyRecord {
+        type Key = i32;
+        fn radix_key(self) -> i32 {
+            self.key
+        }
+    }
+    let backing: Vec<_> = (0..65)
+        .map(|i| NonCopyRecord {
+            key: ((i * 17) % 7) - 3,
+            label: format!("r{i}"),
+        })
+        .collect();
+    let mut refs: Vec<&NonCopyRecord> = backing.iter().collect();
+    let mut expected_refs = refs.clone();
+    expected_refs.sort_by_key(|r| r.key);
+    sort(&mut refs);
+    assert_eq!(refs, expected_refs);
+}

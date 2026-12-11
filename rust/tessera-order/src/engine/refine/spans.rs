@@ -20,8 +20,11 @@ fn push_span(spans: &mut Vec<Span>, r: Range<usize>) {
 
 impl SourceOrder {
     fn limit<V>(len: usize, rec: usize) -> usize {
-        let t = (TILE_BYTES / (size_of::<(V, usize)>() + 4 * size_of::<Span>() + 3 * rec)).max(1);
-        t * len.div_ceil(t).isqrt().min(32)
+        let denom = size_of::<(V, usize)>()
+            .saturating_add(4 * size_of::<Span>())
+            .saturating_add(rec.saturating_mul(3));
+        let t = (TILE_BYTES / denom.max(1)).max(1);
+        t * len.div_ceil(t).isqrt()
     }
 
     pub(super) fn finish_cut<T, E: Extract<T>>(

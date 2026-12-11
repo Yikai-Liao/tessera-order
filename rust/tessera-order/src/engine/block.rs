@@ -39,11 +39,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 pub(crate) const MAX_RADIX_BITS: usize = 12;
-pub(crate) const MAX_PASS_BLOCKS: usize = 32 * 1024;
 const BLOCK_BYTES_FLOOR: usize = 1024;
 const BLOCK_SCALE: usize = 3;
 const BLOCK_RECORDS_FLOOR: usize = 32;
-const MAX_SCRATCH_FLOOR_BLOCKS: usize = 4 * (1 << 8);
 const FREE: u32 = u32::MAX;
 const FINAL: u32 = u32::MAX - 1;
 
@@ -123,37 +121,22 @@ pub(crate) fn block_floors(record_bytes: usize) -> usize {
     (BLOCK_BYTES_FLOOR / record_bytes.max(1)).max(BLOCK_RECORDS_FLOOR)
 }
 
-#[inline]
-pub(crate) fn max_block_size(record_bytes: usize, local_buckets: usize) -> usize {
-    block_floors(record_bytes)
-        .saturating_mul((MAX_SCRATCH_FLOOR_BLOCKS / (2 * local_buckets).max(1)).max(1))
-        .max(1)
-}
-
-#[inline]
-pub(crate) fn max_pass_records(record_bytes: usize, local_buckets: usize, shards: usize) -> usize {
-    max_block_size(record_bytes, local_buckets)
-        .saturating_mul(MAX_PASS_BLOCKS)
-        .saturating_mul(shards.max(1))
-}
-
 fn block_size<M: SyncMode>(
     len: usize,
     record_bytes: usize,
     shards: usize,
     local_buckets: usize,
 ) -> usize {
+    let scratch = 2u128 * (shards as u128) * (local_buckets as u128);
     let num = (descriptor_bytes::<M>() as u128).saturating_mul(len as u128);
-    let den = (2 * shards.saturating_mul(local_buckets) as u128)
-        .saturating_mul(record_bytes.max(1) as u128)
-        .max(1);
+    let den = scratch.saturating_mul(record_bytes.max(1) as u128).max(1);
     let root = (num / den).isqrt();
     let balanced = (root + u128::from(root * root * den < num)) as usize;
-    let pass_floor = len.div_ceil(MAX_PASS_BLOCKS.saturating_mul(shards.max(1)));
+    let max_full = (FINAL as u128 - 1).saturating_sub(scratch).max(1) as usize;
     balanced
         .saturating_mul(BLOCK_SCALE)
-        .max(block_floors(record_bytes).max(pass_floor))
-        .min(max_block_size(record_bytes, local_buckets))
+        .max(block_floors(record_bytes).max(len.div_ceil(max_full)))
+        .min(u32::MAX as usize)
         .max(1)
 }
 
@@ -184,7 +167,7 @@ impl<T, F: FnMut(&T) -> usize> Classify<T> for F {
 pub(crate) fn partition<'r, T, C: Classify<T>>(
     records: &'r mut [T],
     radix: usize,
-    mut cls: C,
+    cls: C,
     buf: &mut Buffers<T>,
     visit: ClassifierVisit<'_, 'r, T, C>,
 ) -> Vec<usize> {
@@ -192,11 +175,7 @@ pub(crate) fn partition<'r, T, C: Classify<T>>(
         return Vec::new();
     }
     assert!((1..=MAX_RADIX_BITS).contains(&radix));
-    let (nb, cap) = (1 << radix, max_pass_records(size_of::<T>(), 1 << radix, 1));
-    if records.len() > cap {
-        return run_oversize(records, cap, nb, 15, &mut cls, buf, Some(visit));
-    }
-    let size = block_size::<Serial>(records.len(), size_of::<T>(), 1, nb);
+    let size = block_size::<Serial>(records.len(), size_of::<T>(), 1, 1 << radix);
     partition_in_blocks(records, radix, size, cls, buf, visit)
 }
 
@@ -210,11 +189,15 @@ pub(crate) fn partition_parallel<'r, T: Send, C: Classify<T> + Clone + Send>(
     visit: BucketVisit<'_, 'r, T>,
 ) -> Vec<usize> {
     assert!((1..=MAX_RADIX_BITS).contains(&radix) && size_of::<T>() != 0 && records.len() >= 2);
-    let (shards, buckets) = (shards.clamp(1, records.len()), 1 << radix);
+    let buckets = 1usize << radix;
+    let ledger_cap = (FINAL as usize - 1).saturating_sub(records.len() / (u32::MAX as usize))
+        / (2 * buckets + 1);
+    let max_shards = (records.len() / block_floors(size_of::<T>()))
+        .min(ledger_cap)
+        .max(1);
+    let shards = shards.clamp(1, max_shards);
     let size = block_size::<Parallel>(records.len(), size_of::<T>(), shards, buckets);
-    if shards.min((records.len() / size).max(1)) == 1
-        || records.len() > max_pass_records(size_of::<T>(), buckets, shards)
-    {
+    if shards.min((records.len() / size).max(1)) == 1 {
         return partition(records, radix, cls, buf, &mut |b, r, c, _| visit(b, r, c));
     }
     partition_sharded::<true, _, _>(records, radix, cls, buf, shards, size, Some(visit))
@@ -268,73 +251,6 @@ pub(crate) fn partition_sharded<
         c.buckets.iter_mut().for_each(finish);
     }
     c.buckets.iter().map(|b| b.band.end).collect()
-}
-
-fn rotate_buckets<T>(slice: &mut [T], a: &[usize], b: &[usize], lo: usize, hi: usize) {
-    if hi - lo <= 1 {
-        return;
-    }
-    let mid = lo + (hi - lo) / 2;
-    let (a0, b0) = lo.checked_sub(1).map_or((0, 0), |i| (a[i], b[i]));
-    let (a_lo, a_hi, b_lo) = (a[mid - 1] - a0, a[hi - 1] - a[mid - 1], b[mid - 1] - b0);
-    if a_hi > 0 && b_lo > 0 {
-        slice[a_lo..a_lo + a_hi + b_lo].rotate_left(a_hi);
-    }
-    let (left, right) = slice.split_at_mut(a_lo + b_lo);
-    rotate_buckets(left, a, b, lo, mid);
-    rotate_buckets(right, a, b, mid, hi);
-}
-
-#[cold]
-#[inline(never)]
-fn run_oversize<'r, T, C: Classify<T>>(
-    records: &'r mut [T],
-    cap: usize,
-    buckets: usize,
-    depth: u32,
-    cls: &mut C,
-    buffers: &mut Buffers<T>,
-    visit: Option<ClassifierVisit<'_, 'r, T, C>>,
-) -> Vec<usize> {
-    let ends = if records.len() <= cap {
-        if records.len() < 2 {
-            let b = cls.bucket(&records[0]) & (buckets - 1);
-            (0..buckets).map(|i| usize::from(i >= b)).collect()
-        } else {
-            let size = block_size::<Serial>(records.len(), size_of::<T>(), 1, buckets);
-            let mut sorter = Partition::new(records, buckets, size, buffers);
-            let _ = sorter.step(|r: &T| cls.bucket(r));
-            complete_serial(&mut sorter, None)
-        }
-    } else {
-        let nd = depth.saturating_sub(1);
-        let mut mid = if depth > 0 { records.len() / 2 } else { cap };
-        let mut ends = run_oversize(&mut records[..mid], cap, buckets, nd, cls, buffers, None);
-        while mid < records.len() {
-            let end = if depth > 0 {
-                records.len()
-            } else {
-                (mid + cap).min(records.len())
-            };
-            let next = run_oversize(&mut records[mid..end], cap, buckets, nd, cls, buffers, None);
-            rotate_buckets(&mut records[..end], &ends, &next, 0, buckets);
-            ends.iter_mut().zip(&next).for_each(|(l, &r)| *l += r);
-            mid = end;
-        }
-        ends
-    };
-    if let Some(visit) = visit {
-        let (mut rest, mut start) = (records, 0);
-        for (bucket, &end) in ends.iter().enumerate() {
-            let (band, tail) = rest.split_at_mut(end - start);
-            rest = tail;
-            if !band.is_empty() {
-                visit(bucket, start..end, band, cls);
-            }
-            start = end;
-        }
-    }
-    ends
 }
 
 pub(crate) fn partition_in_blocks<'r, T, C: Classify<T>>(
@@ -1122,84 +1038,33 @@ mod tests {
     }
 
     #[test]
-    fn chunked_coalescing_preserves_stability_singletons_and_panic_recovery() {
-        use std::rc::Rc;
-        for chunk_cap in [3, 5, 8, 13] {
-            for len in [1, 2, 3, 4, 15, 16, 17, 37] {
-                let mut records: Vec<_> = (0..len)
-                    .map(|id| ((id * 73 + 11) % 8, Rc::new(id)))
-                    .collect();
-                let mut expected = records.clone();
-                expected.sort_by_key(|r| r.0);
-                let mut buffers = Buffers::new();
-                let mut visited = Vec::new();
-                let mut cls = |r: &(usize, Rc<usize>)| r.0;
-                let ends = run_oversize(
-                    &mut records,
-                    chunk_cap,
-                    8,
-                    15,
-                    &mut cls,
-                    &mut buffers,
-                    Some(&mut |bucket, range, band, _| {
-                        assert_eq!(band.len(), range.len());
-                        assert!(band.iter().all(|r| r.0 == bucket));
-                        visited.push((bucket, range));
-                    }),
-                );
-                assert_eq!(records, expected);
-                assert_eq!(ends.last().copied().unwrap_or(0), len);
-                assert!(records.iter().all(|(_, id)| Rc::strong_count(id) == 2));
-                drop(expected);
-                assert!(records.iter().all(|(_, id)| Rc::strong_count(id) == 1));
+    fn block_size_scales_with_sqrt_n_and_keeps_u32_ledger_bounds() {
+        let mut prev = 0;
+        for &len in &[1usize << 20, 1usize << 24, 1usize << 28, 1usize << 30] {
+            let bs = block_size::<Serial>(len, 8, 1, 256);
+            assert!(
+                bs > prev,
+                "expected sqrt(n) growth at len={len}, got {bs} <= {prev}"
+            );
+            prev = bs;
+        }
+        for &record_bytes in &[1usize, 8, 32, 128] {
+            for &buckets in &[2usize, 256, 4096] {
+                for &shards in &[1usize, 8, 64, 262_112] {
+                    for &len in &[1usize << 30, (isize::MAX as usize) / record_bytes] {
+                        let ledger_cap = (FINAL as usize - 1)
+                            .saturating_sub(len / (u32::MAX as usize))
+                            / (2 * buckets + 1);
+                        let s = shards.min(ledger_cap).max(1);
+                        let bs = block_size::<Serial>(len, record_bytes, s, buckets);
+                        assert!(bs <= u32::MAX as usize);
+                        let count = 2 * s * buckets + len / bs;
+                        assert!(count < FINAL as usize);
+                    }
+                }
             }
         }
-
-        for panic_at in [1, 5, 6, 11, 19] {
-            let len = 19;
-            let mut records: Vec<_> = (0..len).map(Rc::new).collect();
-            let mut buffers = Buffers::new();
-            let mut calls = 0;
-            let res = unwind::catch(|| {
-                let mut cls = |r: &Rc<usize>| {
-                    calls += 1;
-                    assert_ne!(calls, panic_at, "chunk panic");
-                    **r % 4
-                };
-                run_oversize(
-                    &mut records,
-                    5,
-                    4,
-                    15,
-                    &mut cls,
-                    &mut buffers,
-                    Some(&mut |_, _, _, _| {}),
-                )
-            });
-            assert!(res.is_err());
-            assert_eq!(calls, panic_at);
-            let mut ids: Vec<_> = records.iter().map(|r| **r).collect();
-            ids.sort_unstable();
-            assert_eq!(ids, (0..len).collect::<Vec<_>>());
-            assert!(records.iter().all(|r| Rc::strong_count(r) == 1));
-        }
-
-        let mut records: Vec<_> = (0..123usize)
-            .map(|id| ((id * 37 + 5) % 8, Rc::new(id)))
-            .collect();
-        let mut expected = records.clone();
-        expected.sort_by_key(|r| r.0);
-        let mut buf = Buffers::new();
-        let ends = run_oversize(
-            &mut records,
-            3,
-            8,
-            2,
-            &mut |r: &(usize, Rc<usize>)| r.0,
-            &mut buf,
-            None,
-        );
-        assert_eq!(ends.last().copied(), Some(123));
-        assert_eq!(records, expected);
+        // Extreme shard counts must not overflow even on 32-bit `usize` widths.
+        let _ = block_size::<Serial>(1_000_000, 8, usize::MAX, 4096);
     }
 }

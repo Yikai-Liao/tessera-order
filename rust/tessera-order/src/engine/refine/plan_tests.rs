@@ -78,3 +78,43 @@ fn bimodal_nodes_pack_two_runs_and_sparse_multirun_keeps_contiguous_width() {
     ));
     assert!(complete_split::<u64>(sparse).is_none());
 }
+
+#[test]
+fn large_nodes_keep_full_radix_width_without_starvation() {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let records: Vec<u64> = (0..128)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        })
+        .collect();
+    let sample = KeySample::collect(&records, &mut Direct);
+    for (bytes, tile_len) in [(8usize, 8192usize), (128, 512)] {
+        assert!(matches!(
+            choose_split(
+                1_000_000_000,
+                bytes,
+                8,
+                64,
+                u64::MAX as u128,
+                tile_len,
+                &sample
+            ),
+            NodePlan::Digit(Digit { width: 8..=12, .. })
+        ));
+        assert!(matches!(
+            choose_split(
+                1_000_000_000,
+                bytes,
+                1,
+                64,
+                u64::MAX as u128,
+                tile_len,
+                &sample
+            ),
+            NodePlan::Digit(Digit { width: 4..=12, .. })
+        ));
+    }
+}

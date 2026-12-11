@@ -43,7 +43,7 @@ Each supported key maps to an unsigned integer that covers its encoded bits. Rec
 | `Ipv4Addr`, `Ipv6Addr` (Rust) | Network-order address bits as `u32` (32 bits) or `u128` (128 bits) |
 | `Duration` (Rust) | 96-bit encoding in `u128`: `(secs as u128) << 32 \| (subsec_nanos as u128)`, with bits 30..32 and 96..128 zeroed |
 | `[u8; 1]` … `[u8; 16]` | Big-endian bytes in the narrowest covering unsigned integer, with any unused high bits zeroed |
-| `Option<K>` (Rust, for `K` up to 120 encoded bits) | Byte-aligned `(K::BITS + 8)`-bit encoding in the narrowest covering unsigned integer: `0` for `None`, and `(1 << K::BITS) \| encode(k)` for `Some(k)`, with all bits above `K::BITS` zeroed |
+| `Option<K>` (Rust, for `K` up to 120 encoded bits) | Byte-aligned `(K::BITS + 8)`-bit encoding in the narrowest covering unsigned integer: `0` for `None`, and `(1 << K::BITS) \| encode(k)` for `Some(k)` (presence bit `K::BITS` set to `1` above the `K::BITS`-bit payload, with all bits strictly above bit `K::BITS` zeroed) |
 | `Reverse<K>` | All effective bits of the encoding of `K` are inverted |
 | Tuples of 2 to 16 fields (up to 128 encoded bits) | Fields are concatenated in order into the narrowest covering unsigned integer, with the first field in the highest bits and any unused high bits zeroed |
 | `RadixOrder` projections (Rust) | Same encoding and width as `Self::Key`, evaluated under the [key-extraction contract](#key-extraction) without counted key reconstruction |

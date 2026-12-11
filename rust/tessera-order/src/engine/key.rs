@@ -26,9 +26,11 @@ use fearless_simd::Simd;
 /// sealed to this crate so unsupported widths fail at compile time; custom
 /// fixed-width domain types implement [`RadixOrder`].
 ///
-/// Integers, `bool`, `char`, [`NonZero<T>`](NonZero), [`Wrapping<K>`](Wrapping),
-/// [`Saturating<K>`](Saturating), [`Duration`], [`Ipv4Addr`], [`Ipv6Addr`] and
-/// byte arrays sort in their standard [`Ord`] order, `f32` and `f64` follow
+/// Integers, `bool`, `char`, [`NonZero<T>`](NonZero), [`Duration`],
+/// [`Ipv4Addr`], [`Ipv6Addr`] and byte arrays sort in their standard [`Ord`]
+/// order, [`Wrapping<K>`](Wrapping) and [`Saturating<K>`](Saturating) preserve
+/// `K`'s Tessera key order (matching [`Ord`] for standard keys and
+/// `K::radix_key()` for [`RadixOrder`] projections), `f32` and `f64` follow
 /// [`f64::total_cmp`], [`Option<K>`] places `None` before `Some(k)` (compose
 /// with [`Reverse`] for `NULLS LAST`), [`Reverse<K>`](Reverse) reverses the
 /// order of `K` while preserving stability for equal keys, and tuples compare
@@ -1024,6 +1026,16 @@ mod tests {
     }
 
     #[test]
+    fn option_encoding_matches_normative_presence_and_payload_bits() {
+        assert_eq!(<Option<u8> as RadixKey>::encode(None), 0x0000u16);
+        assert_eq!(<Option<u8> as RadixKey>::encode(Some(0u8)), 0x0100u16);
+        assert_eq!(<Option<u8> as RadixKey>::encode(Some(255u8)), 0x01ffu16);
+        assert_eq!(<Option<bool> as RadixKey>::encode(None), 0x0000u16);
+        assert_eq!(<Option<bool> as RadixKey>::encode(Some(false)), 0x0002u16);
+        assert_eq!(<Option<bool> as RadixKey>::encode(Some(true)), 0x0003u16);
+    }
+
+    #[test]
     fn radix_order_propagates_untrusted_mode_through_combinators() {
         #[derive(Clone, Copy)]
         struct UserId(u64);
@@ -1045,6 +1057,27 @@ mod tests {
             assert!(<Direct as Extract<(u32, Option<UserId>)>>::DIRECT.is_none());
             assert!(!<Direct as Extract<(u32, Option<UserId>)>>::PURE_KEY);
         }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        struct ByIdThenPrio {
+            id: u32,
+            prio: u32,
+        }
+        impl RadixOrder for ByIdThenPrio {
+            type Key = u32;
+            fn radix_key(self) -> u32 {
+                self.prio
+            }
+        }
+        let mut wrapped = [
+            Wrapping(ByIdThenPrio { id: 1, prio: 30 }),
+            Wrapping(ByIdThenPrio { id: 2, prio: 10 }),
+            Wrapping(ByIdThenPrio { id: 3, prio: 30 }),
+        ];
+        crate::sort(&mut wrapped);
+        assert_eq!(
+            wrapped.map(|w| (w.0.id, w.0.prio)),
+            [(2, 10), (1, 30), (3, 30)]
+        );
     }
 
     #[test]

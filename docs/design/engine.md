@@ -155,10 +155,10 @@ Records move by bitwise copies between the input and `MaybeUninit<T>` scratch. E
 
 A counting pass reads each key twice, for the histogram and for the scatter:
 
-- **User key functions** (`sort_by_key`). The histogram stores a two-byte bucket per record and the scatter reads it back. Bucket ranges are disjoint, so each output slot is written exactly once whatever the key function returns. This keeps `String`, `Box<T>` and `&mut T` records safe on one path.
-- **Library-encoded keys** (`sort`). The records are their own keys, encoded deterministically by Tessera, so the scatter recomputes them and stores nothing.
+- **User key functions and `RadixOrder` projections** (`sort_by_key`, and `sort` when the key type projects through `RadixOrder`). The histogram stores a two-byte bucket per record and the scatter reads it back. Bucket ranges are disjoint, so each output slot is written exactly once whatever the key function or projection returns, and whole records move without key reconstruction. This keeps `String`, `Box<T>`, `&mut T` and payload-carrying `RadixOrder` records safe on one path.
+- **Trusted library-encoded keys** (`sort` on built-in and composite keys with `RadixKey::TRUSTED`). Every record is its own deterministically encoded, bijective key, so the scatter recomputes keys, stores nothing, and narrow windows can count and reconstruct keys directly.
 
-`Extract::DIRECT` owns this distinction, not a mode passed through the executors. It is present only when every record is its own sealed key; its unsafe contract requires deterministic, panic-free extraction, and narrowed extractors inherit it with a translated offset. Tile allocation, histogram, scatter, window counting and SIMD MSD finishing consume this one fact.
+`Extract::DIRECT` (gated by `RadixKey::TRUSTED`, which combinators propagate from their inner keys) owns this distinction, not the public API name or a mode passed through the executors. It is present only when every record is its own trusted library-encoded key; its unsafe contract requires deterministic, panic-free, bijective extraction, and narrowed extractors inherit it with a translated offset. Tile allocation, histogram, scatter, window counting and SIMD MSD finishing consume this one fact.
 
 The research prototype skipped stored buckets for `Copy` records by filling scratch with valid records first. The port stores them for every record type; the [measured cost](evidence.md#port-parity-baseline) is within 3% of the prototype forced onto cached IDs.
 

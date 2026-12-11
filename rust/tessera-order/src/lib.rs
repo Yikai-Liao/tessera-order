@@ -30,9 +30,11 @@
 //!
 //! # Ordering
 //!
-//! Integers, `bool`, `char`, `NonZero`, `Wrapping`, `Saturating`, `Duration`,
-//! `Ipv4Addr`, `Ipv6Addr` and `[u8; 1..=16]` sort in their usual order.
-//! `Option<K>` (for keys up to 120 encoded bits) places `None` before `Some(k)`.
+//! Integers, `bool`, `char`, `NonZero`, `Duration`, `Ipv4Addr`, `Ipv6Addr` and
+//! `[u8; 1..=16]` sort in their standard [`Ord`] order, while `Wrapping<K>` and
+//! `Saturating<K>` preserve `K`'s Tessera key order (matching [`Ord`] for
+//! built-in keys and `K::radix_key()` for [`RadixOrder`] projections).
+//! `Option<K>` places `None` before `Some(k)` within the key-width limit.
 //! Floats follow [`f64::total_cmp`]: `-0.0` sorts before `+0.0`, and NaNs sort
 //! by sign and payload, negative NaNs first and positive NaNs last. To treat
 //! every NaN or both zeros as equal, normalize the key in the key function. For
@@ -56,7 +58,8 @@
 //! that needs O(√n) records of scratch for a fixed record size and key width.
 //! Each tile is then sorted in a scratch buffer of at most 64 KiB of records,
 //! plus up to two bytes per record of cached bucket IDs for
-//! [`sort_by_key`]. Each tile-local MSD level also keeps a cursor table
+//! [`sort_by_key`] and for [`sort`] on keys using a [`RadixOrder`] projection.
+//! Each tile-local MSD level also keeps a cursor table
 //! of up to 32 KiB on the stack, with at most 22 levels for 128-bit keys.
 //!
 //! Each call allocates scratch as needed and frees it on return or unwind.

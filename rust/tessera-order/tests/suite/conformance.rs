@@ -725,7 +725,39 @@ fn standard_fixed_width_and_radix_order_keys() {
 
     #[cfg(feature = "rayon")]
     {
-        let mut par_events: Vec<Option<EventKey>> = (0..len)
+        let par_len = if cfg!(miri) { len } else { 66_000 };
+        let run_in_pool = |f: &mut dyn FnMut()| {
+            if cfg!(miri) {
+                f();
+            } else {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(2)
+                    .build()
+                    .unwrap()
+                    .install(f);
+            }
+        };
+
+        // Narrow 4-bit window above the 1 MiB parallel root cutoff: verifies
+        // `sort_root` never admits `RadixOrder` projections to `try_count_window`.
+        let mut par_narrow: Vec<EventKey> = (0..par_len)
+            .map(|seq| EventKey {
+                tenant: 7,
+                timestamp: 1_000 + (next(&mut state) % 16) as i64,
+                seq: seq as u32,
+            })
+            .collect();
+        let mut expected_narrow_idx: Vec<usize> = (0..par_len).collect();
+        expected_narrow_idx.sort_by_key(|&i| (par_narrow[i].tenant, par_narrow[i].timestamp));
+        let expected_narrow: Vec<EventKey> =
+            expected_narrow_idx.iter().map(|&i| par_narrow[i]).collect();
+        run_in_pool(&mut || {
+            assert_eq!(tessera_order::par_argsort(&par_narrow), expected_narrow_idx);
+            tessera_order::par_sort(&mut par_narrow);
+        });
+        assert_eq!(par_narrow, expected_narrow);
+
+        let mut par_events: Vec<Option<EventKey>> = (0..par_len)
             .map(|seq| {
                 (!seq.is_multiple_of(7)).then(|| EventKey {
                     tenant: (next(&mut state) % 5) as u32,
@@ -734,14 +766,14 @@ fn standard_fixed_width_and_radix_order_keys() {
                 })
             })
             .collect();
-        let mut expected_par = par_events.clone();
-        expected_par.sort_by_key(|o| o.map(|e| (e.tenant, e.timestamp)));
-        let par_idx = tessera_order::par_argsort(&par_events);
-        assert_eq!(
-            par_idx.iter().map(|&i| par_events[i]).collect::<Vec<_>>(),
-            expected_par
-        );
-        tessera_order::par_sort(&mut par_events);
+        let mut expected_par_idx: Vec<usize> = (0..par_len).collect();
+        expected_par_idx.sort_by_key(|&i| par_events[i].map(|e| (e.tenant, e.timestamp)));
+        let expected_par: Vec<Option<EventKey>> =
+            expected_par_idx.iter().map(|&i| par_events[i]).collect();
+        run_in_pool(&mut || {
+            assert_eq!(tessera_order::par_argsort(&par_events), expected_par_idx);
+            tessera_order::par_sort(&mut par_events);
+        });
         assert_eq!(par_events, expected_par);
     }
 

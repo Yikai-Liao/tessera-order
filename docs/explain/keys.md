@@ -12,7 +12,7 @@ Each rule in the [key-encoding contract](../../conformance/semantics.md#key-enco
 | `u8` … `u128`, `usize`, `Ipv4Addr`, `Ipv6Addr` | Unsigned and network-order address bit patterns already sort by value. |
 | `i8` … `i128`, `isize` | Two's complement puts negative numbers above positive ones when read as unsigned; flipping the sign bit moves negative values below positive ones while keeping order within each sign. |
 | `f32`, `f64` | Positive IEEE 754 floats sort like unsigned integers while negative ones sort backwards; inverting negative bits and flipping positive sign bits produces `total_cmp` order. |
-| `Duration` | Packing 64-bit seconds above 32-bit nanoseconds (`< 10^9`) orders durations lexicographically in 96 bits. |
+| `Duration` | Packing whole seconds above subsecond nanoseconds orders durations lexicographically; see [key encoding](../../conformance/semantics.md#key-encoding) for the bit layout. |
 | Byte arrays | Big-endian byte order aligns unsigned integer order with lexicographical byte order, while zeroed unused high bits keep `Reverse` and tuple packing exact. |
 | `Option<K>` | A leading byte-aligned presence bit (`0` for `None`, `1` above `encode(k)` for `Some(k)`) orders `None` before every `Some(k)` while keeping tuple shifts byte-aligned. |
 | `Reverse<K>` | Inverting the effective bits reverses unsigned order while keeping equal keys equal, preserving stability. |

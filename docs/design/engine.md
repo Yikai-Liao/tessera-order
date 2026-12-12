@@ -139,7 +139,7 @@ Every insertion pass, a budgeted probe or the finish of a tile or bucket, runs `
 
 | Pass | Implementation |
 |---|---|
-| Key function (`sort_by_key`) | One record at a time, keeping the previous key, so the key function runs once per scanned record |
+| Key function (`sort_by_key`) | Short slices and wide cache-line-spanning records scan one pair at a time; longer narrow-record slices check an initial scalar prefix of adjacent pairs before scanning four successive keys per step while retaining the earliest inversion |
 | Primitive direct keys, probe and finish | Vector scan, instruction set selected once per pass |
 | Primitive direct keys, directional and bit-variation scans | Four-vector scans in `portable_simd.rs` (`confirm_ascending`, `confirm_descending`, `confirm_equal`, `scan_varying_bits`, `first_inversion_slice`) |
 | `Reverse<K>` direct keys | Encoded-order vector load/store via bitwise complement of `K`'s encoding |
@@ -170,6 +170,7 @@ Key functions are user code and may panic. On a panic:
 - the block partition guard retains bucket cursors and input-block progress; on unwind its destructor derives the unread suffix, appends it to bucket 0 without calling the failed classifier, and completes the chains through the source ledger;
 - a tile keeps a pointer to the complete record set of the last finished pass and copies it back if needed;
 - during insertion, `order::Hole` holds the lifted moving record and tracks the sole vacated slot; on normal exit, budget exhaustion or unwind, its destructor writes that record back into the vacancy without calling the key function;
+- during ordered-prefix tail merging, `order::MergeTail` moves the sorted suffix once into `MaybeUninit<T>` scratch before comparing keys, partitioning the live records across `base[..left_len]` (unmerged prefix), `scratch[..right_len]` (unmerged suffix), and `base[left_len + right_len..]` (merged output) around the sole contiguous vacated hole `base[left_len .. left_len + right_len]`; both key evaluations complete before either length changes or any record moves, and on normal left-side exhaustion or unwind its destructor copies `scratch[..right_len]` back into the vacancy without calling the key function;
 - ordinary unwinding propagates the panic after the guards restore ownership.
 
 The slice then holds every record once, in an unspecified order. Every build uses this recovery; there is no abort-only variant.

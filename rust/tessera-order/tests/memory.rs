@@ -289,9 +289,10 @@ fn ordered_byte_inputs_do_not_allocate() {
             .num_threads(2)
             .build()
             .unwrap();
-        // Force both workers to steal from a peer deque before arming counters,
-        // initializing `crossbeam_epoch`'s lazy thread-local collector handle on
-        // each worker rather than only the first thief.
+        // Force both workers to steal from a peer deque, initialize thread-local
+        // `Thread::current()`, and enter macOS `Condvar::wait` on both the caller
+        // `LockLatch` and idle worker `Sleep` latches before arming counters.
+        let _ = std::thread::current();
         let b1 = std::sync::Barrier::new(2);
         let b2 = std::sync::Barrier::new(2);
         pool.install(|| {
@@ -312,7 +313,10 @@ fn ordered_byte_inputs_do_not_allocate() {
                 },
             );
         });
+        pool.install(|| std::thread::sleep(std::time::Duration::from_millis(2)));
+        std::thread::sleep(std::time::Duration::from_millis(2));
         pool.broadcast(|_| {
+            let _ = std::thread::current();
             IS_POOL_WORKER.with(|w| w.set(true));
             ENABLED.with(|x| x.set(true));
         });
@@ -334,6 +338,7 @@ fn ordered_byte_inputs_do_not_allocate() {
                 b
             })
             .collect();
+        pool.install(|| tessera_order::par_sort_bytes(&mut distinct));
         assert_eq!(
             measure_pool(&mut || tessera_order::par_sort_bytes(&mut distinct)),
             0

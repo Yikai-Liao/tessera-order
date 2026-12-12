@@ -1140,14 +1140,25 @@ mod tests {
         // before invoking the tie callback once per merged equal-prefix band.
         let n_pref = if cfg!(miri) { 128 } else { 9_000 };
         let mut pref_rows: Vec<(u64, u32, usize)> = (0..n_pref)
-            .map(|i| ((i as u64 / 4) * 2, (3 - (i % 4)) as u32, i))
+            .map(|i| ((i as u64 / 4) * 2, 10 + (3 - (i % 4)) as u32, i))
             .collect();
         for t in 0..16usize {
-            pref_rows.push(((t as u64) * 4, 100 + (15 - t) as u32, n_pref + t));
+            pref_rows.push(((t as u64) * 4, (t % 3) as u32, n_pref + t));
         }
         let mut expected_rows = pref_rows.clone();
         expected_rows.sort_by_key(|r| (r.0, r.1));
-        crate::sort_by_prefix(&mut pref_rows, |r| r.0, |band| band.sort_by_key(|r| r.1));
+        let mut zero_calls: Vec<Vec<usize>> = Vec::new();
+        crate::sort_by_prefix(
+            &mut pref_rows,
+            |r| r.0,
+            |band| {
+                if band[0].0 == 0 {
+                    zero_calls.push(band.iter().map(|r| r.2).collect());
+                }
+                band.sort_by_key(|r| r.1);
+            },
+        );
+        assert_eq!(zero_calls, alloc::vec![alloc::vec![0, 1, 2, 3, n_pref]]);
         assert_eq!(pref_rows, expected_rows);
 
         // 3. Inconsistent changing keys across `finish_ordered_prefix` preserve every record.

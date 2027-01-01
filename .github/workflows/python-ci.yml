@@ -22,7 +22,7 @@ jobs:
         with:
           workspaces: "python -> target"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.11"
           save-cache: ${{ github.ref == 'refs/heads/main' }}

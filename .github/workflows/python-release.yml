@@ -84,7 +84,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       # Linux build interpreters live inside the manylinux container.
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         if: runner.os != 'Linux'
         with:
           python-version: ${{ matrix.wheel.python-version }}
